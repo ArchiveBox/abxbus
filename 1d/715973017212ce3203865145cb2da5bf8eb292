@@ -1,0 +1,19 @@
+abxbus-rust/src/event_bus.rs
+  s_10bc94d001be49::t_1526160f7adb62 61-63,634,770,777,815,823,854,2020,2026,2031,2866-2871,2892-2901,2949
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1d715973017212ce3203865145cb2da5bf8eb292",
+  "prompts": {},
+  "sessions": {
+    "s_10bc94d001be49": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a11f62-2c55-7051-a677-585a21b42fb4",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
