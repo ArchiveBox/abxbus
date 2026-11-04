@@ -1,0 +1,21 @@
+abxbus-ts/src/jsonschema.ts
+  s_10bc94d001be49::t_45df91285facfe 23-26,33-44,125,127,135-146,151-173
+abxbus-ts/tests/EventResult.test.ts
+  s_10bc94d001be49::t_e400e336a3fe15 845-892
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cc79357bbbcc9bcbeef5c13396fe0e0b0aea009a",
+  "prompts": {},
+  "sessions": {
+    "s_10bc94d001be49": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a11f62-2c55-7051-a677-585a21b42fb4",
+        "model": "gpt-6-luna"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
