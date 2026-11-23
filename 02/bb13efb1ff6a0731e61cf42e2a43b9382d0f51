@@ -1,0 +1,26 @@
+tests/test_otel_export.py
+  s_55271d4b6e4f8d::t_9531d4cbe7fbc5 5,16-22,30,33-34,36-37,40
+  s_55271d4b6e4f8d::t_9c35b613219196 1-4,6-15,23-29,31-32,35,38-39,41-53
+pyproject.toml
+  s_55271d4b6e4f8d::t_9c35b613219196 54
+abxbus/middlewares.py
+  s_55271d4b6e4f8d::t_78fcb71274d6f2 291-295
+uv.lock
+  s_55271d4b6e4f8d::t_3756c9ee9f0857 2,42,79,616-642
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "02bb13efb1ff6a0731e61cf42e2a43b9382d0f51",
+  "prompts": {},
+  "sessions": {
+    "s_55271d4b6e4f8d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20714-61b0-7151-b14b-b9a2f252856b",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
