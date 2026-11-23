@@ -1,0 +1,27 @@
+abxbus/middlewares.py
+  s_55271d4b6e4f8d::t_188516ac40aa4c 10,128,252-253,267-268,297,308-310,333-335
+  s_55271d4b6e4f8d::t_bdf90ba904c716 127,302-307,311-312,337-340
+  s_55271d4b6e4f8d::t_911436e0e702c7 299
+tests/test_otel_export.py
+  s_55271d4b6e4f8d::t_9831fcbe269099 78-80,102-107,111-112,115
+  s_55271d4b6e4f8d::t_19b19a425a2de8 76-77,81-101,108-110,113-114,116-119,128
+  s_55271d4b6e4f8d::t_5e5b0b399f1128 123-125,129-165
+  s_55271d4b6e4f8d::t_776fd78bda39d6 120-122
+  s_55271d4b6e4f8d::t_9b263d0f03d9c5 126-127
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e2df553d8d12a5d0394b68edc2002881eb2bd660",
+  "prompts": {},
+  "sessions": {
+    "s_55271d4b6e4f8d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20714-61b0-7151-b14b-b9a2f252856b",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
