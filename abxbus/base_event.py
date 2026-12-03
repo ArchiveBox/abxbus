@@ -159,7 +159,7 @@ def _normalize_any_dict(value: Any) -> dict[str, Any]:
 def _normalize_any_list(value: Any) -> list[Any]:
     if isinstance(value, list):
         value_any = _as_any(value)
-        return [item for item in value_any]
+        return [*value_any]
     return []
 
 
