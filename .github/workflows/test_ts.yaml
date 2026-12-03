@@ -5,7 +5,7 @@ on:
 
 jobs:
   find_ts_tests:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       TS_TASKS: ${{ steps.lsgrep.outputs.TS_TASKS }}
       # [{ "kind": "test" | "example", "name": "eventbus_basics" }, ...]
@@ -47,7 +47,7 @@ jobs:
   tests:
     needs:
       - find_ts_tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -192,7 +192,7 @@ jobs:
 
   coverage:
     needs: tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -307,7 +307,7 @@ jobs:
           echo "[Download TypeScript HTML coverage artifact (ts-coverage-report)](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/${{ steps.upload_ts_coverage_report.outputs.artifact-id }})" >> "$GITHUB_STEP_SUMMARY"
 
   perf:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       perf_stats: ${{ steps.export_perf.outputs.perf_stats }}
     defaults:

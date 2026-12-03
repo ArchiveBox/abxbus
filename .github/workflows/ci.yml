@@ -33,7 +33,7 @@ jobs:
   release-artifacts:
     name: Build and verify release artifacts
     needs: [pre-commit, python, typescript, go, rust]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

@@ -7,7 +7,7 @@ on:
 
 jobs:
   discover_python:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       PYTHON_TASKS: ${{ steps.discover.outputs.PYTHON_TASKS }}
     steps:
@@ -27,10 +27,10 @@ jobs:
           from pathlib import Path
 
           targets = (
-              {"os": "ubuntu-24.04", "os_name": "linux", "python": "3.11"},
-              {"os": "ubuntu-24.04", "os_name": "linux", "python": "3.12"},
-              {"os": "ubuntu-24.04", "os_name": "linux", "python": "3.13"},
-              {"os": "ubuntu-24.04", "os_name": "linux", "python": "3.14"},
+              {"os": "ubuntu-26.04", "os_name": "linux", "python": "3.11"},
+              {"os": "ubuntu-26.04", "os_name": "linux", "python": "3.12"},
+              {"os": "ubuntu-26.04", "os_name": "linux", "python": "3.13"},
+              {"os": "ubuntu-26.04", "os_name": "linux", "python": "3.14"},
               {"os": "macos-15", "os_name": "macOS", "python": "3.11"},
               {"os": "macos-15", "os_name": "macOS", "python": "3.12"},
               {"os": "macos-15", "os_name": "macOS", "python": "3.13"},
@@ -230,7 +230,7 @@ jobs:
 
   coverage:
     needs: tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

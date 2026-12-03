@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   find_rust_tests:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       RUST_TASKS: ${{ steps.lsgrep.outputs.RUST_TASKS }}
       # [{ "kind": "lib" | "test" | "bin", "name": "test_eventbus" }, ...]
@@ -51,7 +51,7 @@ jobs:
   tests:
     needs:
       - find_rust_tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
