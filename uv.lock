@@ -4,7 +4,7 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "abxbus"
-version = "2.5.99"
+version = "2.5.100"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },
