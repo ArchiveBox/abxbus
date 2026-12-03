@@ -33,6 +33,10 @@ jobs:
       ready: ${{ steps.verified.outputs.ready }}
       candidate_run_id: ${{ steps.verified.outputs.candidate_run_id }}
     steps:
+      - name: Set up Node.js 26
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -83,6 +87,10 @@ jobs:
     runs-on: ubuntu-26.04
     permissions: {}
     steps:
+      - name: Set up Node.js 26
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - name: Dispatch the OIDC-compatible publish workflow
         env:
           GH_TOKEN: ${{ secrets.RELEASE_GH_TOKEN }}
@@ -111,6 +119,11 @@ jobs:
       RELEASE_SHA: ${{ inputs.release_sha }}
       RELEASE_BRANCH: main
     steps:
+      # Select Node before job commands; restore package caches after checkout.
+      - name: Set up Node.js 26
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '26'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
