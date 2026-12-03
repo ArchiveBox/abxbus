@@ -1,0 +1,37 @@
+.github/workflows/ci.yml
+  s_1cccbdc93e7585::t_e4445b7418d5f3 38-42
+.github/workflows/claude.yml
+  s_1cccbdc93e7585::t_0f8bc60802f745 25-28
+.github/workflows/docs.yml
+  s_1cccbdc93e7585::t_edb122b7b80520 23-26,35-39,80-83
+.github/workflows/pre-commit-hooks.yaml
+  s_1cccbdc93e7585::t_741dd478da8f3b 10-14
+.github/workflows/release-candidate.yml
+  s_1cccbdc93e7585::t_8f5ab95e4deb28 20-24
+.github/workflows/release.yml
+  s_1cccbdc93e7585::t_b16bfca703a0d4 36-39,90-93,122-126
+.github/workflows/test_go.yaml
+  s_1cccbdc93e7585::t_ab90f52b7dd1a3 18-21,84-88
+.github/workflows/test_py.yaml
+  s_1cccbdc93e7585::t_7add57810d3f89 14-17,85-89,244-247
+.github/workflows/test_rust.yaml
+  s_1cccbdc93e7585::t_8d933c2dc3a40c 18-21,74-77
+.github/workflows/test_ts.yaml
+  s_1cccbdc93e7585::t_13d897eb13bc3f 15-18,68-72,206-210,331-335
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "880b4a211666ddadf486cab543d738d4f535875b",
+  "prompts": {},
+  "sessions": {
+    "s_1cccbdc93e7585": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22c67-b0ab-77c1-addc-8c01d1cdde40",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
