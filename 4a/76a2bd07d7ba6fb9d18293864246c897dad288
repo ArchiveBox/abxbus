@@ -1,0 +1,21 @@
+.github/workflows/test_go.yaml
+  s_1cccbdc93e7585::t_af86102363dee1 127
+.github/workflows/test_py.yaml
+  s_1cccbdc93e7585::t_591d213444dd0a 136
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4a76a2bd07d7ba6fb9d18293864246c897dad288",
+  "prompts": {},
+  "sessions": {
+    "s_1cccbdc93e7585": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22c67-b0ab-77c1-addc-8c01d1cdde40",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
