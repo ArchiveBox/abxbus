@@ -1186,8 +1186,12 @@ async def test_max_history_none_single_bus_stress_matrix(event_handler_concurren
     gc.collect()
     before_mb = get_memory_usage_mb()
     try:
-        phase1 = await dispatch_and_measure(bus, SimpleEvent, total_events=1_500, batch_size=120)
-        phase2 = await dispatch_and_measure(bus, SimpleEvent, total_events=1_500, batch_size=120)
+        # One full GC pauses an entire batch of 120 waiters. With 1,500 events
+        # that single pause covers 8% of samples and determines p95 by itself.
+        # Measure larger phases so p95 describes sustained dispatch, while also
+        # exercising more retained history under the same memory/time limits.
+        phase1 = await dispatch_and_measure(bus, SimpleEvent, total_events=10_000, batch_size=120)
+        phase2 = await dispatch_and_measure(bus, SimpleEvent, total_events=10_000, batch_size=120)
         done_mb = get_memory_usage_mb()
         gc.collect()
         gc_mb = get_memory_usage_mb()
@@ -1197,13 +1201,13 @@ async def test_max_history_none_single_bus_stress_matrix(event_handler_concurren
 
     done_delta = done_mb - before_mb
     gc_delta = gc_mb - before_mb
-    per_event_mb = max(gc_delta, 0.0) / 3_000
+    per_event_mb = max(gc_delta, 0.0) / 20_000
     hard_floor = 220.0
     min_fraction = 0.55
     regression_floor = throughput_regression_floor(phase1[0], min_fraction=min_fraction, hard_floor=170.0)
 
-    assert processed == 3_000
-    assert history_size == 3_000
+    assert processed == 20_000
+    assert history_size == 20_000
     assert phase1[0] >= hard_floor
     assert phase2[0] >= regression_floor
     assert phase2[2] <= phase1[2] / min_fraction
