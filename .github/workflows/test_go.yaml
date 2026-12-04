@@ -15,10 +15,6 @@ jobs:
       GO_TEST_TASKS: ${{ steps.lsgrep.outputs.GO_TEST_TASKS }}
       # [{ "kind": "test", "name": "eventbus", ... }, ...]
     steps:
-      - name: Set up Node.js 26
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '26'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: lsgrep
         run: |
@@ -121,11 +117,17 @@ jobs:
         with:
           version: 10.33.2
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Locate package cache
+        if: ${{ (matrix.task.kind == 'test' && matrix.task.name == 'cross_runtime_roundtrip') }}
+        id: package-cache
+        shell: bash
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: Cache pnpm downloads
+        if: ${{ (matrix.task.kind == 'test' && matrix.task.name == 'cross_runtime_roundtrip') }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          node-version: 26
-          cache: ${{ (matrix.task.kind == 'test' && matrix.task.name == 'cross_runtime_roundtrip') && 'pnpm' || '' }}
-          cache-dependency-path: abxbus-ts/pnpm-lock.yaml
+          path: ${{ steps.package-cache.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ hashFiles('abxbus-ts/pnpm-lock.yaml') }}
 
       - name: Install Go cross-runtime test dependencies
         if: matrix.task.kind == 'test' && matrix.task.name == 'cross_runtime_roundtrip'
