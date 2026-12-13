@@ -724,6 +724,11 @@ export const runCleanupEquivalence = async (input) => {
     destroyMode: false,
   })
 
+  // An idle runtime need not schedule GC just because a timer is running.
+  // Collect after the workload's turn so the registry measures reachability, not idle GC scheduling.
+  await hooks.sleep(0)
+  maybeForceGc(hooks)
+
   const scopeCollectionAttempts = hooks.runtimeName === 'deno' ? 500 : 150
   let scopeCollected = await waitForRegistrySize(hooks, EventBus, baselineRegistrySize, scopeCollectionAttempts)
   let scopeEquivalentByState = false

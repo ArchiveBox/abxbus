@@ -24,7 +24,7 @@ test.describe('browser runtime perf', () => {
     <script type="importmap">
       {
         "imports": {
-          "uuid": "/node_modules/uuid/dist/esm-browser/index.js",
+          "uuid": "/node_modules/uuid/dist/index.js",
           "zod": "/node_modules/zod/index.js"
         }
       }
@@ -96,6 +96,7 @@ test.describe('browser runtime perf', () => {
           now: () => performance.now(),
           sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
           log: (message) => logs.push(message),
+          forceGc: () => globalThis.gc(),
           limits: {
             singleRunMs: 30_000,
             worstCaseMs: 60_000,

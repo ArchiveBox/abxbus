@@ -18,6 +18,7 @@ const nodePerfInput = {
   sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
   log: (message: string) => console.log(message),
   getMemoryUsage: () => process.memoryUsage(),
+  forceGc: () => globalThis.gc!(),
   limits: {
     singleRunMs: 30_000,
     worstCaseMs: 60_000,

@@ -7,13 +7,10 @@ module.exports = {
       name: 'browser-perf',
       use: {
         browserName: 'chromium',
-        ...(executablePath
-          ? {
-              launchOptions: {
-                executablePath,
-              },
-            }
-          : {}),
+        launchOptions: {
+          ...(executablePath ? { executablePath } : {}),
+          args: ['--js-flags=--expose-gc'],
+        },
       },
     },
   ],
