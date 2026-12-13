@@ -346,6 +346,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - name: Run TypeScript runtime perf
+        shell: bash
         run: pnpm run perf | tee ts_perf.log
       - name: Export TypeScript perf stats
         id: export_perf
