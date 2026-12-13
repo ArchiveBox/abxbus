@@ -1,3 +1,3 @@
 package abxbus
 
-const Version = "2.5.104"
+const Version = "2.5.105"
