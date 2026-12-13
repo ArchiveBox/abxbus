@@ -437,6 +437,8 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
             try:
                 asyncio.get_running_loop()
                 self._handler_completed_signal = asyncio.Event()
+                if self.status in ('completed', 'error'):
+                    self._handler_completed_signal.set()
             except RuntimeError:
                 pass
         return self._handler_completed_signal
@@ -534,8 +536,9 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
             self.started_at = monotonic_datetime()
         if self.status in ('completed', 'error') and not self.completed_at:
             self.completed_at = monotonic_datetime()
-            if self.handler_completed_signal:
-                self.handler_completed_signal.set()
+            # Completion without a waiter should not retain a signal in event history.
+            if self._handler_completed_signal is not None:
+                self._handler_completed_signal.set()
         if self.status in ('completed', 'error') and self._event_results_changed_signal is not None:
             self._event_results_changed_signal.set()
         return self

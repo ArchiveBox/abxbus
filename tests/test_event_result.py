@@ -1815,3 +1815,58 @@ if TYPE_CHECKING:
     assert_type(_subclass_ok, EventHandler)
     # 4) base-class pattern rejects subclass-only handler
     _bus.on(_EventTypeA, _handler_for_specific_subclass)  # type: ignore
+
+
+class ResultSignalEvent(BaseEvent[int]):
+    fail: bool = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('early_wait', [False, True])
+@pytest.mark.parametrize('fail', [False, True])
+async def test_terminal_result_notification_is_allocated_only_for_waiters(early_wait: bool, fail: bool) -> None:
+    bus = EventBus(name='ResultSignalTest', middlewares=[])
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def handler(event: ResultSignalEvent) -> int:
+        started.set()
+        await finish.wait()
+        if event.fail:
+            raise ValueError('handler failed')
+        return 42
+
+    bus.on(ResultSignalEvent, handler)
+    pending = None
+    try:
+        event = bus.emit(ResultSignalEvent(fail=fail))
+        await asyncio.wait_for(started.wait(), 2)
+        result = next(iter(event.event_results.values()))
+        if early_wait:
+
+            async def wait_for_result() -> int | BaseEvent[Any] | None:
+                return await result
+
+            pending = asyncio.create_task(wait_for_result())
+            await asyncio.sleep(0)
+            assert not pending.done()
+            assert result.handler_completed_signal is not None
+            assert not result.handler_completed_signal.is_set()
+        finish.set()
+        await event.wait(timeout=2)
+        if not early_wait:
+            # At this point no caller has asked for the asyncio signal yet.
+            assert result._handler_completed_signal is None  # pyright: ignore[reportPrivateUsage]
+        if fail:
+            with pytest.raises(ValueError, match='handler failed'):
+                await asyncio.wait_for(pending if pending is not None else asyncio.ensure_future(result), 2)
+        else:
+            assert await asyncio.wait_for(pending if pending is not None else asyncio.ensure_future(result), 2) == 42
+        assert result.handler_completed_signal is not None
+        assert result.handler_completed_signal.is_set()
+    finally:
+        finish.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await bus.destroy(clear=True)
