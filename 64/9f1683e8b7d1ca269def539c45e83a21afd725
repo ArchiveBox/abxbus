@@ -1,0 +1,16 @@
+abxbus/base_event.py
+  h_923c208e183a7b 440-441,539-541
+tests/test_event_result.py
+  h_923c208e183a7b 1818-1872
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "649f1683e8b7d1ca269def539c45e83a21afd725",
+  "prompts": {},
+  "humans": {
+    "h_923c208e183a7b": {
+      "author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
