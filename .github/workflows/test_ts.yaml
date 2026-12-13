@@ -361,7 +361,7 @@ jobs:
           stat_lines = [
               line
               for line in lines
-              if re.match(r"^\[(node|bun|deno|browser)\]\s.+:\s.*latency=", line)
+              if re.match(r"^\[(node|bun|deno|chromium-js)\]\s.+:\s.*latency=", line)
           ]
 
           if not stat_lines:
