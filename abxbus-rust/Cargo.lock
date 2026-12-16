@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abxbus"
-version = "2.5.108"
+version = "2.5.109"
 dependencies = [
  "chrono",
  "dcontext",
