@@ -1,0 +1,19 @@
+tests/test_cross_runtime_roundtrip.py
+  s_14a81addcc3034::t_635d5abc447b99 1460-1462,1467,1781-1784
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "65ca8f56c12973c6583b64386d5cb969630bb96b",
+  "prompts": {},
+  "sessions": {
+    "s_14a81addcc3034": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a272da-a93e-7a50-9678-5a975c6579ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
