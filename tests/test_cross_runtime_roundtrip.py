@@ -1457,12 +1457,14 @@ def _normalize_roundtrip_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def _running_process(command: list[str], *, cwd: Path | None = None) -> AsyncGenerator[subprocess.Popen[str]]:
+async def _running_process(
+    command: list[str], *, cwd: Path | None = None, stderr: int | None = subprocess.STDOUT
+) -> AsyncGenerator[subprocess.Popen[str]]:
     process = subprocess.Popen(
         command,
         cwd=str(cwd) if cwd else None,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=stderr,
         text=True,
     )
     try:
@@ -1776,8 +1778,10 @@ async def test_jsonl_event_bridge_all_runtime_live_pairs(tmp_path: Path) -> None
     await sender.start()
     try:
         async with (
-            _running_process([*python_worker, str(worker_config)]) as python,
-            _running_process([*node_worker, str(worker_config)], cwd=node_root) as node,
+            # These workers speak JSONL on stdout. Keep diagnostics such as
+            # Node's EnvHttpProxyAgent warning on pytest's captured stderr.
+            _running_process([*python_worker, str(worker_config)], stderr=None) as python,
+            _running_process([*node_worker, str(worker_config)], cwd=node_root, stderr=None) as node,
             _running_process([str(go_listener), 'jsonl-listener', str(go_config)]) as go,
             _running_process([str(rust_listener), 'jsonl-listener', str(rust_config)]) as rust,
         ):
