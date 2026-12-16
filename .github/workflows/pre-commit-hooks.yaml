@@ -3,10 +3,24 @@ name: pre-commit-hooks
 on:
   workflow_call:
 
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   pre-commit-hooks:
     runs-on: ubuntu-26.04
     steps:
+      - name: Set up archivebox-proxy
+        if: github.repository == 'ArchiveBox/abxbus' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
+        with:
+          browser: ${{ runner.os == 'macOS' }}
+          proxy: ${{ vars.ARCHIVEBOX_PROXY_TAILNET_URL }}
+          ca: ${{ vars.ARCHIVEBOX_PROXY_CA }}
+          tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
+          tailscale-client-id: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_CLIENT_ID }}
+          tailscale-audience: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_AUDIENCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6

@@ -3,6 +3,10 @@ name: test-ts
 on:
   workflow_call:
 
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   find_ts_tests:
     runs-on: ubuntu-26.04
@@ -61,6 +65,17 @@ jobs:
       run:
         working-directory: abxbus-ts
     steps:
+      - &proxy
+        name: Set up archivebox-proxy
+        if: github.repository == 'ArchiveBox/abxbus' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
+        with:
+          browser: ${{ runner.os == 'macOS' }}
+          proxy: ${{ vars.ARCHIVEBOX_PROXY_TAILNET_URL }}
+          ca: ${{ vars.ARCHIVEBOX_PROXY_CA }}
+          tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
+          tailscale-client-id: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_CLIENT_ID }}
+          tailscale-audience: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_AUDIENCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check that the previous step managed to find some tasks for us to run
@@ -198,6 +213,7 @@ jobs:
     needs: tests
     runs-on: ubuntu-26.04
     steps:
+      - *proxy
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -322,6 +338,7 @@ jobs:
       run:
         working-directory: abxbus-ts
     steps:
+      - *proxy
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
