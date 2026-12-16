@@ -1,0 +1,19 @@
+pyproject.toml
+  s_2b6e772b367da7::t_8070236ab6a6c8 74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "aa25cb26b53dc3929f36b802f7b7cbe1ff54d15e",
+  "prompts": {},
+  "sessions": {
+    "s_2b6e772b367da7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27e23-0cc6-7c21-be92-d65ff493f7c4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
