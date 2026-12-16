@@ -1262,8 +1262,11 @@ async def test_max_history_none_forwarding_chain_stress_matrix(event_handler_con
     gc.collect()
     before_mb = get_memory_usage_mb()
     try:
-        phase1 = await dispatch_and_measure(source_bus, SimpleEvent, total_events=900, batch_size=100)
-        phase2 = await dispatch_and_measure(source_bus, SimpleEvent, total_events=900, batch_size=100)
+        # As in the single-bus test, measure sustained dispatch. With only
+        # nine batches, one slow batch can determine p95 for a whole phase.
+        # Keep all three histories under the same memory and latency limits.
+        phase1 = await dispatch_and_measure(source_bus, SimpleEvent, total_events=5_000, batch_size=100)
+        phase2 = await dispatch_and_measure(source_bus, SimpleEvent, total_events=5_000, batch_size=100)
         done_mb = get_memory_usage_mb()
         gc.collect()
         gc_mb = get_memory_usage_mb()
@@ -1281,10 +1284,10 @@ async def test_max_history_none_forwarding_chain_stress_matrix(event_handler_con
     min_fraction = 0.55
     regression_floor = throughput_regression_floor(phase1[0], min_fraction=min_fraction, hard_floor=130.0)
 
-    assert sink_count == 1_800
-    assert source_hist == 1_800
-    assert middle_hist == 1_800
-    assert sink_hist == 1_800
+    assert sink_count == 10_000
+    assert source_hist == 10_000
+    assert middle_hist == 10_000
+    assert sink_hist == 10_000
     assert phase1[0] >= hard_floor
     assert phase2[0] >= regression_floor
     assert phase2[2] <= phase1[2] / min_fraction
