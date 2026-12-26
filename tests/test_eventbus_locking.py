@@ -1982,3 +1982,37 @@ class TestSyncRetryApiParity:
 if __name__ == '__main__':
     # Run the tests
     pytest.main([__file__, '-v'])
+
+
+@pytest.mark.asyncio
+async def test_now_processes_late_forward_while_parent_owns_serial_bus() -> None:
+    source = EventBus(event_concurrency='parallel')
+    target = EventBus(event_concurrency='bus-serial')
+    order: list[str] = []
+
+    async def parent(_: ParentEvent) -> str:
+        target.emit(SiblingEvent())
+        await source.emit(ChildEvent()).now(timeout=2)
+        order.append('parent')
+        return 'parent'
+
+    async def forward(event: ChildEvent) -> str:
+        # Cross the old polling limit before forwarding to the busy bus.
+        # Its runloop cannot consume the child until the parent returns.
+        for _ in range(1100):
+            await asyncio.sleep(0)
+        target.emit(event)
+        return 'forwarded'
+
+    source.on(ChildEvent, forward)
+    target.on(ParentEvent, parent)
+    target.on(ChildEvent, lambda _: order.append('child'))
+    target.on(SiblingEvent, lambda _: order.append('sibling'))
+    try:
+        result = await target.emit(ParentEvent()).wait(timeout=4)
+        assert await result.event_result() == 'parent'
+        await target.wait_until_idle(timeout=2)
+        assert order == ['child', 'parent', 'sibling']
+    finally:
+        await source.destroy(clear=True)
+        await target.destroy(clear=True)

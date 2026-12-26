@@ -1349,6 +1349,9 @@ class EventBus:
         if self.pending_event_queue:
             try:
                 self.pending_event_queue.put_nowait(event)
+                # A late forward can unblock an active now() on another bus.
+                if changed := event._event_results_changed_signal:  # pyright: ignore[reportPrivateUsage]
+                    changed.set()
                 # Only add to history after successfully queuing
                 self.event_history[event.event_id] = event
                 self.in_flight_event_ids.add(event.event_id)

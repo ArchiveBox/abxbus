@@ -1010,17 +1010,13 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         The loop continues until the event's completion signal is set, which
         happens after all handlers on all buses have completed.
         """
-        max_iterations = 1000  # Prevent infinite loops
-        iterations = 0
-
         # Cache the signal - in async context it will always be created
         completed_signal = self.event_completed_signal
         assert completed_signal is not None, 'event_completed_signal should exist in async context'
         claimed_processed_bus_ids: set[int] = set()
         current_loop = asyncio.get_running_loop()
         try:
-            while not completed_signal.is_set() and iterations < max_iterations:
-                iterations += 1
+            while not completed_signal.is_set():
                 processed_any = False
 
                 # Look for this specific event in all bus queues and process it
@@ -1069,18 +1065,18 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                     break
 
                 if not processed_any:
-                    # Event not in any queue, yield control and wait
-                    await asyncio.sleep(0)
-
-            if not completed_signal.is_set() and (
-                self.event_status == EventStatus.STARTED
-                or any(bus.is_event_inflight_or_queued(self.event_id) for bus in self._iter_eventbuses_for_registry() if bus)
-            ):
-                await completed_signal.wait()
+                    # A parallel handler already owns this event. Sleep until
+                    # completion or a forward that may need to jump a serial
+                    # queue held by our parent. Nothing awaits between the
+                    # unsuccessful scan and registering this waiter.
+                    if self._event_results_changed_signal is None:
+                        self._event_results_changed_signal = asyncio.Event()
+                    self._event_results_changed_signal.clear()
+                    await self._event_results_changed_signal.wait()
 
         except asyncio.CancelledError:
             if logger.isEnabledFor(logging.DEBUG):
-                logger.debug('Polling loop cancelled for %s', self)
+                logger.debug('Event processing cancelled for %s', self)
             raise
 
     async def _wait_for_completion_inside_handler(self) -> None:
@@ -1796,6 +1792,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             self._event_is_complete_flag = True
             if completed_signal is not None:
                 completed_signal.set()
+            if self._event_results_changed_signal is not None:
+                self._event_results_changed_signal.set()
             self._event_dispatch_context = None
             return
 
