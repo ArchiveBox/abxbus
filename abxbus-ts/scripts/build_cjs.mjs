@@ -16,6 +16,8 @@ await build({
   entryPoints: entries,
   bundle: false,
   format: 'cjs',
+  // createRequire needs the CommonJS module path when import.meta is unavailable.
+  define: { 'import.meta.url': '__filename' },
   platform: 'neutral',
   target: 'es2022',
   sourcemap: true,

@@ -347,10 +347,7 @@ class EventHandler(BaseModel):
         """Return the normalized async callable view of `handler`."""
         if self.handler is None:
             return None
-        return cast(
-            NormalizedEventHandlerCallable[Any],
-            _normalize_handler_callable(cast(Callable[[Any], object], self.handler)),
-        )
+        return _normalize_handler_callable(self.handler)
 
     def compute_handler_id(self) -> str:
         """Match TS handler-id algorithm: uuidv5(seed, HANDLER_ID_NAMESPACE)."""

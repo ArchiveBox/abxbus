@@ -890,7 +890,7 @@ class TestErrorHandling:
 
         event = await eventbus.emit(UserActionEvent(action='test', user_id='e692b6cb-ae63-773b-8557-3218f7ce5ced'))
 
-        with pytest.raises(ExceptionGroup) as exc_info:
+        with pytest.RaisesGroup(ValueError, RuntimeError) as exc_info:
             await event.event_result()
 
         grouped_errors = exc_info.value.exceptions

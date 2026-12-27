@@ -114,13 +114,28 @@ fn test_log_tree_first_mode_control_cancellations_use_cancelled_icon() {
             ..EventBusOptions::default()
         },
     );
-    bus.on_raw("CancelledLogEvent", "fast_handler", |_event| async move {
-        thread::sleep(Duration::from_millis(5));
-        Ok(json!("fast result"))
+    // Pending handlers are cancelled, started handlers are aborted. Wait until
+    // the slow handler has started so this test always exercises the latter.
+    let (started_tx, started_rx) = mpsc::channel();
+    let started_rx = Arc::new(Mutex::new(started_rx));
+    bus.on_raw("CancelledLogEvent", "fast_handler", move |_event| {
+        let started_rx = started_rx.clone();
+        async move {
+            started_rx
+                .lock()
+                .expect("start lock")
+                .recv_timeout(Duration::from_secs(1))
+                .expect("slow handler should start");
+            Ok(json!("fast result"))
+        }
     });
-    bus.on_raw("CancelledLogEvent", "slow_handler", |_event| async move {
-        thread::sleep(Duration::from_millis(100));
-        Ok(json!("slow result"))
+    bus.on_raw("CancelledLogEvent", "slow_handler", move |_event| {
+        let started_tx = started_tx.clone();
+        async move {
+            started_tx.send(()).expect("notify fast handler");
+            thread::sleep(Duration::from_millis(100));
+            Ok(json!("slow result"))
+        }
     });
 
     let event = CancelledLogEvent {

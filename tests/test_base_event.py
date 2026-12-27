@@ -749,7 +749,7 @@ async def test_event_result_raises_processing_error_group_after_completion():
 
     event = bus.emit(ErrorEvent())
     await event.now()
-    with pytest.raises(ExceptionGroup, match='had 2 handler error'):
+    with pytest.RaisesGroup(ValueError, RuntimeError, match='had 2 handler error'):
         await event.event_result()
 
     assert event.event_status == 'completed'

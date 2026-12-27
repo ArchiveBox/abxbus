@@ -87,7 +87,7 @@ jobs:
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
-          version: 10.33.2
+          version: 12.31.0
 
       - name: Locate package cache
         id: package-cache
@@ -154,7 +154,7 @@ jobs:
 
       - name: Install optional Tachyon peer dependency
         if: matrix.task.kind == 'test' && (matrix.task.name == 'bridges' || matrix.task.name == 'cross_runtime_roundtrip')
-        run: pnpm add --save-dev --lockfile=false --config.frozen-lockfile=false @tachyon-ipc/core@0.5.0
+        run: pnpm add --save-dev --lockfile=false --config.frozen-lockfile=false @tachyon-ipc/core@0.5.1
 
       - name: Build @tachyon-ipc/core native binding
         if: matrix.task.kind == 'test' && (matrix.task.name == 'bridges' || matrix.task.name == 'cross_runtime_roundtrip')
@@ -168,7 +168,7 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         if: matrix.task.kind == 'test' && (matrix.task.name == 'cross_runtime_roundtrip' || matrix.task.name == 'EventBus_locking')
         with:
-          version: "0.13.5"
+          version: "0.14.0"
           enable-cache: false
           activate-environment: true
 
@@ -218,7 +218,7 @@ jobs:
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
-          version: 10.33.2
+          version: 12.31.0
 
       - name: Locate package cache
         id: package-cache
@@ -343,7 +343,7 @@ jobs:
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
-          version: 10.33.2
+          version: 12.31.0
 
       - name: Locate package cache
         id: package-cache

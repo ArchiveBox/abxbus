@@ -460,7 +460,7 @@ async def test_event_now_default_error_policy() -> None:
     all_error_bus.on(CompletionEvent, fail_one)
     all_error_bus.on(CompletionEvent, fail_two)
     try:
-        with pytest.raises(ExceptionGroup, match='2 handler error'):
+        with pytest.RaisesGroup(RuntimeError, RuntimeError, match='2 handler error'):
             event = await all_error_bus.emit(CompletionEvent()).now()
             await event.event_result()
     finally:

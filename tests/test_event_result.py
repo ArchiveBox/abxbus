@@ -136,12 +136,12 @@ async def test_event_result_all_error_options_contract():
 
     event = await bus.emit(AllErrorEvent()).now()
 
-    with pytest.raises(ExceptionGroup) as result_errors:
+    with pytest.RaisesGroup(ValueError, RuntimeError) as result_errors:
         await event.event_result()
     assert len(result_errors.value.exceptions) == 2
     assert {str(error) for error in result_errors.value.exceptions} == {'first failure', 'second failure'}
 
-    with pytest.raises(ExceptionGroup) as list_errors:
+    with pytest.RaisesGroup(ValueError, RuntimeError) as list_errors:
         await event.event_results_list()
     assert len(list_errors.value.exceptions) == 2
     assert {str(error) for error in list_errors.value.exceptions} == {'first failure', 'second failure'}
@@ -154,14 +154,14 @@ async def test_event_result_all_error_options_contract():
     with pytest.raises(ValueError, match='Expected at least one handler'):
         await event.event_results_list(raise_if_any=False, raise_if_none=True)
 
-    with pytest.raises(ExceptionGroup):
+    with pytest.RaisesGroup(ValueError, RuntimeError):
         await event.event_result(raise_if_any=True, raise_if_none=False)
-    with pytest.raises(ExceptionGroup):
+    with pytest.RaisesGroup(ValueError, RuntimeError):
         await event.event_results_list(raise_if_any=True, raise_if_none=False)
 
-    with pytest.raises(ExceptionGroup):
+    with pytest.RaisesGroup(ValueError, RuntimeError):
         await event.event_result(raise_if_any=True, raise_if_none=True)
-    with pytest.raises(ExceptionGroup):
+    with pytest.RaisesGroup(ValueError, RuntimeError):
         await event.event_results_list(raise_if_any=True, raise_if_none=True)
 
     await bus.destroy(clear=True)
@@ -233,7 +233,7 @@ async def test_event_result_error_shapes_use_single_exception_or_group():
         await single_event.event_result()
 
     multi_event = await bus.emit(MultiErrorEvent()).now()
-    with pytest.raises(ExceptionGroup, match='had 2 handler error') as exc_info:
+    with pytest.RaisesGroup(ValueError, RuntimeError, match='had 2 handler error') as exc_info:
         await multi_event.event_result()
     assert {type(error) for error in exc_info.value.exceptions} == {ValueError, RuntimeError}
 

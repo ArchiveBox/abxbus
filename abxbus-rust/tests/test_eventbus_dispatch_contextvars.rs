@@ -12,7 +12,7 @@ use abxbus::{
     types::EventHandlerConcurrencyMode,
 };
 use dcontext::{
-    enter_named_scope, get_context_option, set_context, try_initialize, RegistryBuilder,
+    get_context_variable, push_scope, set_context_variable, try_initialize, RegistryBuilder,
 };
 use futures::executor::block_on;
 use serde_json::json;
@@ -59,21 +59,21 @@ fn reset_contextvars() {
 
 fn set_context_str(key: &'static str, value: &str) {
     ensure_contextvars();
-    set_context(key, value.to_string());
+    set_context_variable(key, value.to_string());
 }
 
 fn with_context<R>(entries: &[(&'static str, &str)], run: impl FnOnce() -> R) -> R {
     ensure_contextvars();
-    let _guard = enter_named_scope("abxbus-test-context");
+    let _guard = push_scope("abxbus-test-context");
     for (key, value) in entries {
-        set_context(key, value.to_string());
+        set_context_variable(key, value.to_string());
     }
     run()
 }
 
 fn context_str(key: &'static str) -> String {
     ensure_contextvars();
-    get_context_option::<String>(key).unwrap_or_else(|| "<unset>".to_string())
+    get_context_variable::<String>(key).unwrap_or_else(|| "<unset>".to_string())
 }
 
 #[test]

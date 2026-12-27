@@ -22,7 +22,7 @@ import {
   type TimeInput,
   type Tracer,
 } from '@opentelemetry/api'
-import { BasicTracerProvider, SimpleSpanProcessor, type ReadableSpan, type SpanExporter } from '@opentelemetry/sdk-trace-base'
+import { TracerProvider, SimpleSpanProcessor, type ReadableSpan, type SpanExporter } from '@opentelemetry/sdk-trace'
 
 import type { EventBusMiddleware } from '../src/EventBusMiddleware.js'
 import { OtelTracingMiddleware, type OtelTracingSpanFactoryInput } from '../src/OtelTracingMiddleware.js'
@@ -2308,7 +2308,7 @@ test('bridge and optional middleware dependencies are optional peers in package.
     '@opentelemetry/api',
     '@opentelemetry/exporter-trace-otlp-http',
     '@opentelemetry/resources',
-    '@opentelemetry/sdk-trace-base',
+    '@opentelemetry/sdk-trace',
   ]) {
     assert.equal(Object.hasOwn(dependencies, package_name), false)
     assert.equal(Object.hasOwn(peer_dependencies, package_name), true)
@@ -2817,8 +2817,8 @@ test('OtelTracingMiddleware span_provider creates SDK spans with abxbus span con
     },
     shutdown: async () => undefined,
   }
-  const provider = new BasicTracerProvider({
-    spanProcessors: [new SimpleSpanProcessor(exporter)],
+  const provider = new TracerProvider({
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
   })
   const bus = new EventBus('OtelTracingProviderBus', {
     middlewares: [

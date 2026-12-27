@@ -69,6 +69,11 @@ repos:
       - id: check-ast
       - id: check-toml
       - id: check-yaml
+        exclude: ^abxbus-ts/pnpm-lock\.yaml$
+      # pnpm 12 writes package-manager and package resolutions as separate YAML documents.
+      - id: check-yaml
+        files: ^abxbus-ts/pnpm-lock\.yaml$
+        args: [--allow-multiple-documents]
       - id: check-json
       - id: check-merge-conflict
       # check for bad files and folders

@@ -291,8 +291,13 @@ fn multiprocess_lock_prefix(key: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     let digest = hasher.finalize();
-    let hex = format!("{digest:x}");
-    hex[..40].to_string()
+    // All runtimes use the same first 20 bytes to locate the semaphore.
+    use std::fmt::Write as _;
+    let mut prefix = String::with_capacity(40);
+    for byte in &digest[..20] {
+        write!(&mut prefix, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    prefix
 }
 
 #[cfg(unix)]

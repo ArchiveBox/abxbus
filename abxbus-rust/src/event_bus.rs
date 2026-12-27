@@ -2453,7 +2453,7 @@ impl EventBus {
     }
 
     fn capture_context_snapshot() -> Option<dcontext::ContextSnapshot> {
-        (!dcontext::scope_chain().is_empty()).then(dcontext::snapshot)
+        (!dcontext::scope_chain().is_empty()).then(dcontext::capture)
     }
 
     pub async fn find(
@@ -3713,7 +3713,7 @@ impl EventBus {
             call_started = false;
             Err("timeout".to_string())
         } else if inline_call && call_timeout.is_none() {
-            let _context_guard = context_snapshot.map(dcontext::attach);
+            let _context_guard = context_snapshot.map(dcontext::attach_snapshot);
             let response = call(event_clone).await;
             Self::clear_handler_context_stale(&event_id_for_call, &handler_id_for_call);
             Ok(response)
@@ -3728,7 +3728,7 @@ impl EventBus {
                 .event_concurrency
                 .unwrap_or(self.event_concurrency);
             Self::handler_call_executor().spawn(move || {
-                let _context_guard = context_snapshot.map(dcontext::attach);
+                let _context_guard = context_snapshot.map(dcontext::attach_snapshot);
                 CURRENT_BUS_ID.with(|id| *id.borrow_mut() = Some(context_bus_id));
                 CURRENT_EVENT_ID.with(|id| *id.borrow_mut() = Some(context_event_id.clone()));
                 CURRENT_HANDLER_ID.with(|id| *id.borrow_mut() = Some(context_handler_id.clone()));

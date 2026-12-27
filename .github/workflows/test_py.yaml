@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          version: "0.13.5"
+          version: "0.14.0"
           enable-cache: false
       - name: Discover Python tests and examples
         id: discover
@@ -120,7 +120,7 @@ jobs:
         if: matrix.task.needs_cross_runtime
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          toolchain: 1.99.1
+          toolchain: 1.101.0
 
       - name: Cache Cargo for cross-runtime tests
         if: matrix.task.needs_cross_runtime
@@ -130,14 +130,14 @@ jobs:
 
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          version: "0.13.5"
+          version: "0.14.0"
           enable-cache: false
           activate-environment: true
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         if: matrix.task.needs_cross_runtime
         with:
-          version: 10.33.2
+          version: 12.31.0
 
       - name: Locate package cache
         if: ${{ (matrix.task.needs_cross_runtime) }}
@@ -255,7 +255,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          version: "0.13.5"
+          version: "0.14.0"
           enable-cache: false
           activate-environment: true
 

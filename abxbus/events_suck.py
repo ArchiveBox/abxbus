@@ -110,7 +110,9 @@ def _make_event_class(event_name: str, func: Callable[..., Any]) -> EventClass:
             namespace[param.name] = None
     namespace['__annotations__'] = annotations
     try:
-        event_base = cast(type[Any], BaseEvent[return_annotation])
+        # A recursive annotation can produce a Pydantic reference rather than a subclass.
+        specialized = BaseEvent.__class_getitem__(return_annotation)
+        event_base = specialized if isinstance(specialized, type) else BaseEvent
     except Exception:
         event_base = BaseEvent
     event_cls = types.new_class(event_name, (event_base,), exec_body=lambda ns: ns.update(namespace))

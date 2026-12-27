@@ -710,10 +710,11 @@ def pydantic_model_from_json_schema(result_type: Any) -> Any:
         items_schema = _as_string_key_dict(schema.get('items'))
         if items_schema is None:
             return _nullable_type(list[Any], nullable=nullable)
+        # The schema supplies the type at runtime, just as it does for tuples above.
         item_type = _resolve_schema(items_schema)
         if schema.get('uniqueItems') is True:
-            return _nullable_type(set[item_type], nullable=nullable)
-        return _nullable_type(list[item_type], nullable=nullable)
+            return _nullable_type(set.__class_getitem__(item_type), nullable=nullable)
+        return _nullable_type(list.__class_getitem__(item_type), nullable=nullable)
 
     def _resolve_object_schema(schema: dict[str, Any], *, nullable: bool) -> Any:
         properties = _as_string_key_dict(schema.get('properties'))
@@ -731,7 +732,7 @@ def pydantic_model_from_json_schema(result_type: Any) -> Any:
         additional_properties = _as_string_key_dict(schema.get('additionalProperties'))
         if additional_properties is not None:
             value_type = _resolve_schema(additional_properties)
-            return _nullable_type(dict[str, value_type], nullable=nullable)
+            return _nullable_type(dict.__class_getitem__((str, value_type)), nullable=nullable)
         return _nullable_type(dict[str, Any], nullable=nullable)
 
     def _resolve_schema(schema_raw: Any) -> Any:
