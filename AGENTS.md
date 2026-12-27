@@ -5,7 +5,7 @@
 ## Shared Standards
 
 - Use `uv` and `uv run` for Python commands. Do not use system `python`, direct `.venv/bin/python`, or `pip` commands.
-- Prefer existing repo patterns, helper APIs, fixtures, scripts, and command surfaces.
+- Prefer existing repo patterns, helper APIs, fixtures, scripts, and CLI commands.
 - Keep edits focused and minimal. Do not add wrappers, shims, aliases, or extra abstraction layers unless the current code path requires them.
 - Do not weaken assertions, skip tests, xfail tests, or accept flaky behavior.
 - No mocks, monkeypatches, fakes, simulated buses, fake handlers, or direct shortcuts around user-facing flows.
@@ -13,7 +13,7 @@
 - Assertions must verify real correctness: event ordering, event history, handler results, timeouts, cancellation, side effects, and emitted records.
 - Start behavior fixes with a red failing test when a test is requested or practical.
 - Trace root causes from observed behavior. Do not paper over failures with retries, wider timeouts, broad fallbacks, or looser assertions.
-- Read `README.md` for the full event API, runtime matrix, bridge, and language-specific surface.
+- Read `README.md` for `EventBus`, `BaseEvent`, the runtime matrix, event bridges, and examples in Python, TypeScript, Rust, and Go.
 
 ## Development Setup
 

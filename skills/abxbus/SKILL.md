@@ -17,7 +17,7 @@ description: Use this when working on typed events, event bus execution, event h
 - Use real events, real buses, real handlers, real async execution, real subprocesses when relevant, and real files.
 - Do not mock, monkeypatch, fake, simulate, skip, xfail, or weaken tests.
 - Verify event ordering, event history, handler results, timeouts, cancellation, emitted records, and side effects.
-- Read `README.md` for the full event API, runtime matrix, bridge, and language-specific surface.
+- Read `README.md` for `EventBus`, `BaseEvent`, the runtime matrix, event bridges, and examples in Python, TypeScript, Rust, and Go.
 
 ## Development Setup
 
