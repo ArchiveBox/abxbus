@@ -1697,8 +1697,24 @@ macro_rules! _inner_event_parse {
                 $crate::typed::TypedEventObject::_inner_event(self).to_json_value()
             }
 
+            pub fn to_json_value_with_mode(&self, mode: &str) -> Result<$crate::serde_json::Value, String> {
+                $crate::typed::TypedEventObject::_inner_event(self).to_json_value_with_mode(mode)
+            }
+
+            pub fn event_flat(&self) -> $crate::serde_json::Map<String, $crate::serde_json::Value> {
+                $crate::typed::TypedEventObject::_inner_event(self).event_flat()
+            }
+
             pub fn event_payload(&self) -> $crate::serde_json::Map<String, $crate::serde_json::Value> {
                 $crate::typed::TypedEventObject::_inner_event(self).event_payload()
+            }
+
+            pub fn event_metadata(&self) -> $crate::serde_json::Map<String, $crate::serde_json::Value> {
+                $crate::typed::TypedEventObject::_inner_event(self).event_metadata()
+            }
+
+            pub fn event_tidy(&self) -> Result<$crate::serde_json::Map<String, $crate::serde_json::Value>, String> {
+                $crate::typed::TypedEventObject::_inner_event(self).event_tidy()
             }
 
             pub async fn now(&self) -> Result<Self, String> {

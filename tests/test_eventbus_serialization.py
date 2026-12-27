@@ -308,6 +308,28 @@ def test_baseevent_model_validate_roundtrips_runtime_json_shape() -> None:
     assert 'event_id' not in event.event_payload()
     assert 'event_ttl' not in event.event_payload()
     assert 'event_payload' not in event_payload
+    assert event.event_flat() == event_payload
+    assert event.event_json() == event_payload
+    assert event.event_json('flat') == event_payload
+    assert event.event_json('data') == event.event_payload()
+
+    metadata = event.event_metadata()
+    assert metadata['event_id'] == event.event_id
+    assert metadata['event_type'] == 'SerializableEvent'
+    assert metadata['event_results'] == event_payload['event_results']
+    assert all(key.startswith('event_') for key in metadata)
+    assert event.event_json('metadata') == metadata
+
+    tidy_payload = event.event_tidy()
+    assert 'event_id' not in tidy_payload
+    assert tidy_payload['value'] == 'roundtrip'
+    assert tidy_payload['future_unrecognized_field'] == {'nested': ['kept']}
+    assert tidy_payload['metadata'] == metadata
+    assert event.event_json('tidy') == tidy_payload
+
+    restored_from_tidy = BaseEvent.event_from_json(tidy_payload).event_flat()
+    assert _json_shape(restored_from_tidy) == _json_shape(event_payload)
+    assert restored_from_tidy == event_payload
 
     restored_payload = BaseEvent.model_validate(event_payload).model_dump(mode='json')
     assert _json_shape(restored_payload) == _json_shape(event_payload)

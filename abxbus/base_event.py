@@ -968,6 +968,54 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             payload.update({key: value for key, value in self.model_extra.items() if not key.startswith('event_')})
         return payload
 
+    def event_flat(self) -> dict[str, Any]:
+        """Return a fresh flat event dict containing event_* metadata and payload fields."""
+        return self.model_dump(mode='json')
+
+    def event_metadata(self) -> dict[str, Any]:
+        """Return a fresh dict containing only event_* metadata fields."""
+        return {key: value for key, value in self.event_flat().items() if key.startswith('event_')}
+
+    def event_tidy(self) -> dict[str, Any]:
+        """Return payload fields at the root with event_* metadata nested under metadata."""
+        flat = self.event_flat()
+        payload = {key: value for key, value in flat.items() if not key.startswith('event_')}
+        if 'metadata' in payload:
+            raise ValueError('event_tidy() cannot nest event metadata because payload already contains "metadata"')
+        return {**payload, 'metadata': {key: value for key, value in flat.items() if key.startswith('event_')}}
+
+    def event_json(self, mode: Literal['flat', 'data', 'metadata', 'tidy'] = 'flat') -> dict[str, Any]:
+        """Return event JSON in the requested shape; flat remains the default wire format."""
+        if mode == 'flat':
+            return self.event_flat()
+        if mode == 'data':
+            return {key: value for key, value in self.event_flat().items() if not key.startswith('event_')}
+        if mode == 'metadata':
+            return self.event_metadata()
+        if mode == 'tidy':
+            return self.event_tidy()
+        raise ValueError(f'Unsupported event_json mode: {mode!r}')
+
+    @classmethod
+    def event_from_json(cls, data: Any) -> Self:
+        """Load an event from flat, data-only, metadata-only, or tidy event JSON."""
+        # Only the explicit JSON reader may unpack a tidy event. Regular
+        # constructors accept arbitrary user payloads named metadata.
+        if isinstance(data, dict):
+            record = _normalize_any_dict(data)
+            raw = record.get('metadata')
+            if (
+                isinstance(raw, dict)
+                and 'event_id' in raw
+                and 'event_type' in raw
+                and not any(k.startswith('event_') for k in record)
+            ):
+                metadata = _normalize_any_dict(raw)
+                if all(k.startswith('event_') for k in metadata):
+                    del record['metadata']
+                    data = {**record, **metadata}
+        return cls.model_validate(data)
+
     def _remove_self_from_queue(self, bus: 'EventBus') -> bool:
         """Remove this event from the bus's queue if present. Returns True if removed."""
         return bus.remove_event_from_pending_queue(self)

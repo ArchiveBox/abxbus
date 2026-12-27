@@ -2675,6 +2675,45 @@ fn test_baseevent_reset_returns_a_fresh_pending_event_that_can_be_redispatched()
     assert!(reset.to_json_value().get("event_extra_payload").is_none());
     assert!(reset.to_json_value().get("event_payload").is_none());
 
+    let flat = reset.event_flat();
+    assert_eq!(Value::Object(flat.clone()), reset.to_json_value());
+    assert_eq!(
+        reset.to_json_value_with_mode("flat").unwrap(),
+        reset.to_json_value()
+    );
+    assert_eq!(
+        reset.to_json_value_with_mode("data").unwrap(),
+        Value::Object(reset.event_payload())
+    );
+
+    let metadata = reset.event_metadata();
+    assert_eq!(
+        metadata.get("event_id"),
+        Some(&json!(reset.inner.lock().event_id.clone()))
+    );
+    assert_eq!(
+        metadata.get("event_type"),
+        Some(&json!("BaseEventResetEvent"))
+    );
+    assert!(metadata.keys().all(|key| key.starts_with("event_")));
+    assert_eq!(
+        reset.to_json_value_with_mode("metadata").unwrap(),
+        Value::Object(metadata.clone())
+    );
+
+    let tidy = reset.event_tidy().unwrap();
+    assert!(!tidy.contains_key("event_id"));
+    assert_eq!(tidy.get("value"), Some(&json!(1)));
+    assert_eq!(tidy.get("metadata"), Some(&Value::Object(metadata)));
+    assert_eq!(
+        reset.to_json_value_with_mode("tidy").unwrap(),
+        Value::Object(tidy.clone())
+    );
+    assert_eq!(
+        BaseEvent::from_json_value(Value::Object(tidy)).to_json_value(),
+        Value::Object(flat)
+    );
+
     let forwarded = bus_b.emit_base(reset);
     let _ = block_on(forwarded.now());
     assert_eq!(forwarded.inner.lock().event_status, EventStatus::Completed);

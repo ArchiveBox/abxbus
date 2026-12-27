@@ -1,5 +1,6 @@
 export { BaseEvent, BaseEventSchema } from './BaseEvent.js'
 export type {
+  EventJSONMode,
   EventPayloadFields,
   EventResetOptions,
   EventResultInclude,

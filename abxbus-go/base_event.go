@@ -67,6 +67,15 @@ type BaseEvent struct {
 	done_once         sync.Once
 }
 
+type EventJSONMode string
+
+const (
+	EventJSONModeFlat     EventJSONMode = "flat"
+	EventJSONModeData     EventJSONMode = "data"
+	EventJSONModeMetadata EventJSONMode = "metadata"
+	EventJSONModeTidy     EventJSONMode = "tidy"
+)
+
 type EventWaitOptions struct {
 	Timeout     *float64
 	FirstResult bool
@@ -225,6 +234,32 @@ func (e *BaseEvent) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return err
 	}
+	// Keep flat wire records byte-for-byte intact unless the entire event
+	// envelope is nested. User payloads may themselves contain metadata.
+	if metadata, ok := record["metadata"].(map[string]any); ok && metadata["event_id"] != nil && metadata["event_type"] != nil {
+		tidy := true
+		for k := range record {
+			if strings.HasPrefix(k, "event_") {
+				tidy = false
+			}
+		}
+		for k := range metadata {
+			if !strings.HasPrefix(k, "event_") {
+				tidy = false
+			}
+		}
+		if tidy {
+			delete(record, "metadata")
+			for k, v := range metadata {
+				record[k] = v
+			}
+			encoded, err := json.Marshal(record)
+			if err != nil {
+				return err
+			}
+			data = encoded
+		}
+	}
 	if _, ok := record["event_extra_payload"]; ok {
 		return errors.New("event jsons must be flat; event_extra_payload is runtime-only and must not appear on the wire")
 	}
@@ -355,6 +390,45 @@ func (e *BaseEvent) UnmarshalJSON(data []byte) error {
 
 func (e *BaseEvent) ToJSON() ([]byte, error) { return json.Marshal(e) }
 
+func (e *BaseEvent) ToJSONWithMode(mode EventJSONMode) ([]byte, error) {
+	switch mode {
+	case EventJSONModeFlat:
+		return json.Marshal(e)
+	case EventJSONModeData:
+		payload, err := e.EventPayload()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(payload)
+	case EventJSONModeMetadata:
+		metadata, err := e.EventMetadata()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(metadata)
+	case EventJSONModeTidy:
+		tidy, err := e.EventTidy()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(tidy)
+	default:
+		return nil, fmt.Errorf("unsupported event json mode: %q", mode)
+	}
+}
+
+func (e *BaseEvent) EventFlat() (map[string]any, error) {
+	data, err := json.Marshal(e)
+	if err != nil {
+		return nil, err
+	}
+	var flat map[string]any
+	if err := json.Unmarshal(data, &flat); err != nil {
+		return nil, err
+	}
+	return flat, nil
+}
+
 func (e *BaseEvent) EventPayload() (map[string]any, error) {
 	payload := make(map[string]any, len(e.EventExtraPayload))
 	for key, value := range e.EventExtraPayload {
@@ -363,6 +437,36 @@ func (e *BaseEvent) EventPayload() (map[string]any, error) {
 		}
 		payload[key] = value
 	}
+	return payload, nil
+}
+
+func (e *BaseEvent) EventMetadata() (map[string]any, error) {
+	flat, err := e.EventFlat()
+	if err != nil {
+		return nil, err
+	}
+	metadata := make(map[string]any)
+	for key, value := range flat {
+		if strings.HasPrefix(key, "event_") {
+			metadata[key] = value
+		}
+	}
+	return metadata, nil
+}
+
+func (e *BaseEvent) EventTidy() (map[string]any, error) {
+	payload, err := e.EventPayload()
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := payload["metadata"]; ok {
+		return nil, errors.New(`EventTidy cannot nest event metadata because payload already contains "metadata"`)
+	}
+	metadata, err := e.EventMetadata()
+	if err != nil {
+		return nil, err
+	}
+	payload["metadata"] = metadata
 	return payload, nil
 }
 

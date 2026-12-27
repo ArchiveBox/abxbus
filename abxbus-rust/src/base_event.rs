@@ -210,6 +210,23 @@ fn take_option_value(payload: &mut Map<String, Value>, key: &str) -> Option<Valu
     }
 }
 
+fn normalize_event_json_object(object: &mut Map<String, Value>) {
+    // A flat event may already have its own metadata payload.
+    if object.keys().any(|k| k.starts_with("event_")) {
+        return;
+    }
+    if let Some(Value::Object(metadata)) = object.get("metadata") {
+        if metadata.contains_key("event_id")
+            && metadata.contains_key("event_type")
+            && metadata.keys().all(|k| k.starts_with("event_"))
+        {
+            if let Some(Value::Object(fields)) = object.remove("metadata") {
+                object.extend(fields);
+            }
+        }
+    }
+}
+
 impl Serialize for BaseEvent {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -840,6 +857,23 @@ impl BaseEvent {
         value
     }
 
+    pub fn to_json_value_with_mode(&self, mode: &str) -> Result<Value, String> {
+        match mode {
+            "flat" => Ok(Value::Object(self.event_flat())),
+            "data" => Ok(Value::Object(self.event_payload())),
+            "metadata" => Ok(Value::Object(self.event_metadata())),
+            "tidy" => self.event_tidy().map(Value::Object),
+            other => Err(format!("Unsupported event json mode: {other}")),
+        }
+    }
+
+    pub fn event_flat(&self) -> Map<String, Value> {
+        match self.to_json_value() {
+            Value::Object(object) => object,
+            _ => Map::new(),
+        }
+    }
+
     pub fn event_payload(&self) -> Map<String, Value> {
         self.inner
             .lock()
@@ -848,6 +882,22 @@ impl BaseEvent {
             .filter(|(key, _)| !key.starts_with("event_"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
+    }
+
+    pub fn event_metadata(&self) -> Map<String, Value> {
+        self.event_flat()
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("event_"))
+            .collect()
+    }
+
+    pub fn event_tidy(&self) -> Result<Map<String, Value>, String> {
+        let mut payload = self.event_payload();
+        if payload.contains_key("metadata") {
+            return Err("event_tidy() cannot replace an existing metadata payload".into());
+        }
+        payload.insert("metadata".to_string(), Value::Object(self.event_metadata()));
+        Ok(payload)
     }
 
     pub fn event_errors(&self) -> Vec<String> {
@@ -922,6 +972,7 @@ impl BaseEvent {
     pub(crate) fn try_from_json_value(mut value: Value) -> Result<Arc<Self>, String> {
         let mut event_result_order = Vec::new();
         if let Value::Object(ref mut object) = value {
+            normalize_event_json_object(object);
             if !object.contains_key("event_version") {
                 object.insert(
                     "event_version".to_string(),

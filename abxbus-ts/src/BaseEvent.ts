@@ -63,6 +63,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+function normalizeEventJSONRecord(record: Record<string, unknown>): Record<string, unknown> {
+  const metadata = record.metadata
+  // Flat wire records can have a user-owned metadata payload.
+  if (
+    !isRecord(metadata) ||
+    !('event_id' in metadata) ||
+    !('event_type' in metadata) ||
+    Object.keys(record).some((key) => key.startsWith('event_')) ||
+    !Object.keys(metadata).every((key) => key.startsWith('event_'))
+  ) {
+    return record
+  }
+  const normalized = { ...record }
+  delete normalized.metadata
+  return { ...normalized, ...metadata }
+}
+
 function isZodObjectSchema(value: unknown): value is z.ZodObject<z.ZodRawShape> {
   return (
     isZodSchema(value) &&
@@ -133,6 +150,7 @@ type AnyEventSchema = z.ZodObject<z.ZodRawShape>
 
 export type BaseEventData = z.infer<typeof BaseEventSchema>
 export type BaseEventJSON = BaseEventData & Record<string, unknown>
+export type EventJSONMode = 'flat' | 'data' | 'metadata' | 'tidy'
 type BaseEventFieldName =
   | 'event_id'
   | 'event_created_at'
@@ -850,7 +868,7 @@ export class BaseEvent {
       const parsed = decodeEventSchema(event_parse_schema, data)
       return new this(parsed) as InstanceType<T>
     }
-    const record = { ...(data as Record<string, unknown>) }
+    const record = normalizeEventJSONRecord({ ...(data as Record<string, unknown>) })
     if (this === BaseEvent) {
       const event_type = record.event_type
       if (typeof event_type === 'string') {
@@ -881,7 +899,7 @@ export class BaseEvent {
     return data.map((item) => BaseEvent.fromJSON(item))
   }
 
-  toJSON(): BaseEventJSON {
+  event_flat(): BaseEventJSON {
     const record: Record<string, unknown> = {}
     for (const [key, value] of Object.entries(this as unknown as Record<string, unknown>)) {
       if (key.startsWith('_') || key === 'bus' || key === 'event_bus' || key === 'event_schema' || key === 'event_results') continue
@@ -969,7 +987,38 @@ export class BaseEvent {
   }
 
   event_payload(): EventPayloadFields<this> {
-    return Object.fromEntries(Object.entries(this.toJSON()).filter(([key]) => !key.startsWith('event_'))) as EventPayloadFields<this>
+    return Object.fromEntries(Object.entries(this.event_flat()).filter(([key]) => !key.startsWith('event_'))) as EventPayloadFields<this>
+  }
+
+  event_metadata(): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(this.event_flat()).filter(([key]) => key.startsWith('event_')))
+  }
+
+  event_tidy(): Record<string, unknown> {
+    const payload = this.event_payload() as Record<string, unknown>
+    if (Object.prototype.hasOwnProperty.call(payload, 'metadata')) {
+      throw new Error('event_tidy() cannot nest event metadata because payload already contains "metadata"')
+    }
+    return { ...payload, metadata: this.event_metadata() }
+  }
+
+  // JSON.stringify passes the containing property name to toJSON. Selecting
+  // a mode there would silently truncate events stored under a "data" key.
+  toJSON(): BaseEventJSON {
+    return this.event_flat()
+  }
+
+  event_json(mode: EventJSONMode = 'flat'): Record<string, unknown> {
+    if (mode === 'data') {
+      return this.event_payload() as Record<string, unknown>
+    }
+    if (mode === 'metadata') {
+      return this.event_metadata()
+    }
+    if (mode === 'tidy') {
+      return this.event_tidy()
+    }
+    return this.event_flat()
   }
 
   _createSlowEventWarningTimer(

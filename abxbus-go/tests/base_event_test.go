@@ -1,6 +1,7 @@
 package abxbus_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1093,6 +1094,71 @@ func TestBaseEventJSONFlattenedPayload(t *testing.T) {
 	}
 	if _, ok := eventPayload["event_ttl"]; ok {
 		t.Fatalf("EventPayload must exclude event_ttl: %#v", eventPayload)
+	}
+	eventFlat, err := restored.EventFlat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(eventFlat, obj) {
+		t.Fatalf("EventFlat mismatch:\nflat=%#v\nobj=%#v", eventFlat, obj)
+	}
+	flatJSON, err := restored.ToJSONWithMode(abxbus.EventJSONModeFlat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(flatJSON, data) {
+		t.Fatalf("flat mode changed default json:\nflat=%s\ndefault=%s", flatJSON, data)
+	}
+	dataJSON, err := restored.ToJSONWithMode(abxbus.EventJSONModeData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dataPayload map[string]any
+	if err := json.Unmarshal(dataJSON, &dataPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(dataPayload, eventPayload) {
+		t.Fatalf("data mode mismatch:\ndata=%#v\npayload=%#v", dataPayload, eventPayload)
+	}
+	metadata, err := restored.EventMetadata()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata["event_id"] != obj["event_id"] || metadata["event_type"] != "JSONEvent" {
+		t.Fatalf("metadata missing event fields: %#v", metadata)
+	}
+	for key := range metadata {
+		if !strings.HasPrefix(key, "event_") {
+			t.Fatalf("metadata included payload key %q: %#v", key, metadata)
+		}
+	}
+	tidy, err := restored.EventTidy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tidy["event_id"]; ok {
+		t.Fatalf("tidy payload must not include root event_id: %#v", tidy)
+	}
+	if tidy["x"].(float64) != 1 {
+		t.Fatalf("tidy payload missing x: %#v", tidy)
+	}
+	if !reflect.DeepEqual(tidy["metadata"], metadata) {
+		t.Fatalf("tidy metadata mismatch: %#v", tidy)
+	}
+	tidyJSON, err := restored.ToJSONWithMode(abxbus.EventJSONModeTidy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredFromTidy, err := abxbus.BaseEventFromJSON(tidyJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredFromTidyFlat, err := restoredFromTidy.EventFlat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(restoredFromTidyFlat, obj) {
+		t.Fatalf("tidy roundtrip mismatch:\nrestored=%#v\noriginal=%#v", restoredFromTidyFlat, obj)
 	}
 	eventPayload["x"] = float64(99)
 	freshPayload, err := restored.EventPayload()
