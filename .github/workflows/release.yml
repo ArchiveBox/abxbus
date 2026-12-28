@@ -22,6 +22,11 @@ concurrency:
   group: release-main
   cancel-in-progress: false
 
+env:
+  # Use a separate key pair to identify AWS activity from this repository.
+  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
+
 jobs:
   candidate:
     if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'
@@ -222,4 +227,6 @@ jobs:
       upstream_artifact_name: release-artifacts-${{ inputs.release_sha }}
       upstream_run_id: ${{ inputs.candidate_run_id }}
     secrets:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
       release_token: ${{ secrets.RELEASE_GH_TOKEN }}
