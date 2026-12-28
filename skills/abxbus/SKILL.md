@@ -11,13 +11,9 @@ description: Use this when working on typed events, event bus execution, event h
 
 ## Shared Rules
 
-- Keep this repo on branch `main`.
-- Use `uv` and `uv run` for Python commands.
-- Do not use system `python`, direct `.venv/bin/python`, or `pip` commands.
-- Use real events, real buses, real handlers, real async execution, real subprocesses when relevant, and real files.
-- Do not mock, monkeypatch, fake, simulate, skip, xfail, or weaken tests.
-- Verify event ordering, event history, handler results, timeouts, cancellation, emitted records, and side effects.
-- Read `README.md` for `EventBus`, `BaseEvent`, the runtime matrix, event bridges, and examples in Python, TypeScript, Rust, and Go.
+Before starting, read and follow the full `AGENTS.md` in this repo’s root.
+
+For event handling in callers, see [abx-dl](https://github.com/ArchiveBox/abx-dl/blob/main/skills/abx-dl/SKILL.md) for hook execution and [archivebox](https://github.com/ArchiveBox/ArchiveBox/blob/dev/skills/archivebox/SKILL.md) for crawls.
 
 ## Development Setup
 
