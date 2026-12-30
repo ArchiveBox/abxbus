@@ -87,7 +87,9 @@ jobs:
               })
               task["files"].append(str(path))
 
-          matrix = list(groups.values())
+          # macOS has fewer slots than jobs. Install the bridge toolchains
+          # in the first wave so the coverage job isn't waiting on them.
+          matrix = sorted(groups.values(), key=lambda task: (not task["needs_cross_runtime"], task["path"] == "tests"))
           assigned = Counter(path for task in matrix for path in task["files"])
           expected = Counter(str(path) for _, path in discovered)
           if assigned != expected:
@@ -215,11 +217,24 @@ jobs:
         if: matrix.task.needs_cross_runtime
         run: CC=gcc-14 CXX=g++-14 uv pip install --no-cache tachyon-ipc
 
-      - name: Build TypeScript ESM bundle for cross-runtime roundtrip tests
+      - name: Build cross-runtime test dependencies
         if: matrix.task.needs_cross_runtime
+        shell: bash
         run: |
-          pnpm --dir abxbus-ts install --frozen-lockfile
-          pnpm --dir abxbus-ts run build
+          # The first Rust and Go roundtrips otherwise compile serially
+          # inside pytest. These builds have independent output directories.
+          # Collect every status so one successful build cannot mask another.
+          cargo build --locked --manifest-path abxbus-rust/Cargo.toml --bin abxbus-rust-roundtrip &
+          rust=$!
+          (cd abxbus-go && go build -o "$RUNNER_TEMP/roundtrip_cli" ./tests/roundtrip_cli) &
+          go=$!
+          (pnpm --dir abxbus-ts install --frozen-lockfile && pnpm --dir abxbus-ts run build) &
+          ts=$!
+          status=0
+          for pid in "$rust" "$go" "$ts"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
       - name: Verify bridge optional Python deps
         if: matrix.task.needs_cross_runtime

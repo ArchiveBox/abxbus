@@ -21,43 +21,13 @@ env:
   AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
 
 jobs:
-  pre-commit:
-    uses: ./.github/workflows/pre-commit-hooks.yaml
-    secrets:
-      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
-      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
-
-  python:
-    uses: ./.github/workflows/test_py.yaml
-    secrets:
-      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
-      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
-
-  typescript:
-    uses: ./.github/workflows/test_ts.yaml
-    secrets:
-      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
-      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
-
-  go:
-    uses: ./.github/workflows/test_go.yaml
-    secrets:
-      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
-      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
-
-  rust:
-    uses: ./.github/workflows/test_rust.yaml
-    secrets:
-      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
-      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
-
-  release-artifacts:
-    name: Build and verify release artifacts
-    # The smoke tests build from this checkout and consume no test outputs.
-    # release.yml still requires successful CI and release-candidate runs at this SHA.
+  prepare:
     runs-on: ubuntu-26.04
+    outputs:
+      run_tests: ${{ github.event_name != 'push' || steps.version.outputs.action == 'ready' || steps.version.outputs.action == 'reserve' }}
     steps:
-      - name: Set up archivebox-proxy
+      - &proxy
+        name: Set up archivebox-proxy
         if: github.repository == 'ArchiveBox/abxbus' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
         with:
@@ -67,6 +37,68 @@ jobs:
           tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
           tailscale-client-id: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_CLIENT_ID }}
           tailscale-audience: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_AUDIENCE }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Release candidate pushes a replacement commit for occupied versions.
+      # Starting two matrices makes the new SHA wait for runner cancellation.
+      - id: version
+        if: github.event_name == 'push'
+        uses: ArchiveBox/monorepo/.github/actions/prepare-release-version@main
+        with:
+          package: abxbus
+          branch: main
+          tag-prefix: ""
+          version-scheme: patch
+          plan-only: "true"
+
+  pre-commit:
+    needs: prepare
+    if: needs.prepare.outputs.run_tests == 'true'
+    uses: ./.github/workflows/pre-commit-hooks.yaml
+    secrets:
+      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
+
+  python:
+    needs: prepare
+    if: needs.prepare.outputs.run_tests == 'true'
+    uses: ./.github/workflows/test_py.yaml
+    secrets:
+      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
+
+  typescript:
+    needs: prepare
+    if: needs.prepare.outputs.run_tests == 'true'
+    uses: ./.github/workflows/test_ts.yaml
+    secrets:
+      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
+
+  go:
+    needs: prepare
+    if: needs.prepare.outputs.run_tests == 'true'
+    uses: ./.github/workflows/test_go.yaml
+    secrets:
+      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
+
+  rust:
+    needs: prepare
+    if: needs.prepare.outputs.run_tests == 'true'
+    uses: ./.github/workflows/test_rust.yaml
+    secrets:
+      AWS_ACCESS_KEY_ID_ABXBUS: ${{ secrets.AWS_ACCESS_KEY_ID_ABXBUS }}
+      AWS_SECRET_ACCESS_KEY_ABXBUS: ${{ secrets.AWS_SECRET_ACCESS_KEY_ABXBUS }}
+
+  release-artifacts:
+    needs: prepare
+    if: needs.prepare.outputs.run_tests == 'true'
+    name: Build and verify release artifacts
+    # The smoke tests build from this checkout and consume no test outputs.
+    # release.yml still requires successful CI and release-candidate runs at this SHA.
+    runs-on: ubuntu-26.04
+    steps:
+      - *proxy
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
