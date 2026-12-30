@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       GO_TASKS: ${{ steps.lsgrep.outputs.GO_TASKS }}
-      # [{ "kind": "test", "name": "eventbus", "package": "./tests", "test_regex": "^(TestEventBus)$" }, ...]
       GO_TEST_TASKS: ${{ steps.lsgrep.outputs.GO_TEST_TASKS }}
       # [{ "kind": "test", "name": "eventbus", ... }, ...]
     steps:
@@ -60,7 +59,16 @@ jobs:
           )"
 
           echo "GO_TEST_TASKS=${GO_TEST_TASKS}" >> "$GITHUB_OUTPUT"
-          echo "GO_TASKS=${GO_TEST_TASKS}" >> "$GITHUB_OUTPUT"
+          # A cold build of the same package dominated each short test. Reuse
+          # the build cache while preserving one fresh process per test file.
+          # The benchmarks and the cross-runtime build each need their own runner.
+          GO_TASKS="$(jq -c '
+            group_by([.package, (if .name == "cross_runtime_roundtrip" or .name == "eventbus_performance" then .name else "" end)])
+            | map({kind: "test", package: .[0].package,
+                   name: (if length == 1 then .[0].name else .[0].package end),
+                   patterns: (map(.test_regex) | join("\n"))})
+          ' <<< "$GO_TEST_TASKS")"
+          echo "GO_TASKS=$GO_TASKS" >> "$GITHUB_OUTPUT"
           echo "$GO_TEST_TASKS"
       - name: Check that at least one test file is found
         env:
@@ -79,10 +87,6 @@ jobs:
       fail-fast: false
       matrix:
         task: ${{ fromJson(needs.find_go_tests.outputs.GO_TASKS || '[{"kind":"error","name":"FAILED_TO_DISCOVER_TASKS"}]') }}
-        # autodiscovers files in abxbus-go/**/*_test.go
-        # - { kind: "test", name: "eventbus", package: "./tests", test_regex: "^(TestEventBus)$" }
-        # - { kind: "test", name: "jsonschema", package: "./jsonschema", test_regex: "^(TestInferSchema)$" }
-        # ... and more
     name: go-${{ matrix.task.kind }}-${{ matrix.task.name }}
     defaults:
       run:
@@ -157,5 +161,13 @@ jobs:
           uv sync --no-cache --dev --all-extras --no-extra tachyon
           pnpm --dir abxbus-ts install --frozen-lockfile
 
-      - name: Run Go test file
-        run: go test ${{ matrix.task.package }} -run '${{ matrix.task.test_regex }}' -p 1 -count=1 -timeout=600s
+      - name: Run Go test files
+        env:
+          PACKAGE: ${{ matrix.task.package }}
+          PATTERNS: ${{ matrix.task.patterns }}
+        run: |
+          status=0
+          while IFS= read -r pattern; do
+            go test "$PACKAGE" -run "$pattern" -p 1 -count=1 -timeout=600s || status=1
+          done <<< "$PATTERNS"
+          exit "$status"

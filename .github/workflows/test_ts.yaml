@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       TS_TASKS: ${{ steps.lsgrep.outputs.TS_TASKS }}
-      # [{ "kind": "test" | "example", "name": "eventbus_basics" }, ...]
       TS_TEST_TASKS: ${{ steps.lsgrep.outputs.TS_TEST_TASKS }}
       # [{ "kind": "test", "name": "eventbus_basics" }, ...]
     steps:
@@ -49,7 +48,14 @@ jobs:
           TS_TASKS="$(jq -cn --argjson tests "$TS_TEST_TASKS" --argjson examples "$TS_EXAMPLE_TASKS" '$tests + $examples')"
 
           echo "TS_TEST_TASKS=${TS_TEST_TASKS}" >> "$GITHUB_OUTPUT"
-          echo "TS_TASKS=${TS_TASKS}" >> "$GITHUB_OUTPUT"
+          # Most files only need pnpm. Keep tests that provision bridge
+          # services, Redis or other runtimes on their own runners.
+          TS_TASKS="$(jq -c '
+            group_by([.kind, (if .kind == "test" and (.name | IN("bridges", "cross_runtime_roundtrip", "RedisEventBridge_routing", "EventBus_locking")) then .name else "" end)])
+            | map({kind: .[0].kind, name: (if length == 1 then .[0].name else "all" end),
+                   files: (map(.name) | join("\n"))})
+          ' <<< "$TS_TASKS")"
+          echo "TS_TASKS=$TS_TASKS" >> "$GITHUB_OUTPUT"
           echo "$TS_TASKS"
       - name: Check that at least one test file is found
         run: |
@@ -66,10 +72,6 @@ jobs:
       fail-fast: false
       matrix:
         task: ${{ fromJson(needs.find_ts_tests.outputs.TS_TASKS || '[{"kind":"error","name":"FAILED_TO_DISCOVER_TASKS"}]') }}
-        # autodiscovers all files in abxbus-ts/tests/*.test.ts and abxbus-ts/examples/*.ts
-        # - { kind: "test", name: "eventbus_basics" }
-        # - { kind: "example", name: "simple" }
-        # ... and more
     name: ts-${{ matrix.task.kind }}-${{ matrix.task.name }}
     defaults:
       run:
@@ -214,12 +216,24 @@ jobs:
         run: |
           rm -rf .v8-coverage
           mkdir -p .v8-coverage
-      - name: Run test with coverage
-        if: matrix.task.kind == 'test'
-        run: NODE_V8_COVERAGE=.v8-coverage NODE_OPTIONS='--expose-gc' node --expose-gc --test --experimental-test-coverage --import tsx tests/${{ matrix.task.name }}.test.ts
-      - name: Run example
-        if: matrix.task.kind == 'example'
-        run: NODE_V8_COVERAGE=.v8-coverage NODE_OPTIONS='--expose-gc' node --expose-gc --import tsx examples/${{ matrix.task.name }}.ts
+      - name: Run tests and examples with coverage
+        env:
+          FILES: ${{ matrix.task.files }}
+          KIND: ${{ matrix.task.kind }}
+          NODE_V8_COVERAGE: .v8-coverage
+          NODE_OPTIONS: --expose-gc
+        run: |
+          # Keep process isolation and collect coverage for all files even
+          # when an earlier test failed, just like fail-fast: false above.
+          status=0
+          while IFS= read -r file; do
+            if [[ "$KIND" == test ]]; then
+              node --expose-gc --test --experimental-test-coverage --import tsx "tests/$file.test.ts" || status=1
+            else
+              node --expose-gc --import tsx "examples/$file.ts" || status=1
+            fi
+          done <<< "$FILES"
+          exit "$status"
       - name: Upload raw coverage data
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       RUST_TASKS: ${{ steps.lsgrep.outputs.RUST_TASKS }}
-      # [{ "kind": "lib" | "test" | "bin", "name": "test_eventbus" }, ...]
       RUST_TEST_TASKS: ${{ steps.lsgrep.outputs.RUST_TEST_TASKS }}
       # [{ "kind": "test", "name": "test_eventbus" }, ...]
     steps:
@@ -50,7 +49,15 @@ jobs:
           RUST_TASKS="$(jq -cn --argjson lib "$RUST_LIB_TASKS" --argjson tests "$RUST_TEST_TASKS" --argjson bins "$RUST_BIN_TASKS" '$lib + $tests + $bins')"
 
           echo "RUST_TEST_TASKS=${RUST_TEST_TASKS}" >> "$GITHUB_OUTPUT"
-          echo "RUST_TASKS=${RUST_TASKS}" >> "$GITHUB_OUTPUT"
+          # Compile dependencies once for ordinary integration tests. Cargo
+          # runs each target in a separate process, even with one invocation.
+          # Keep the timed benchmark isolated and Go setup on its own runner.
+          RUST_TASKS="$(jq -c '
+            group_by([.kind, (if .kind != "test" or .name == "test_cross_runtime_roundtrip" or .name == "test_eventbus_performance" then .name else "" end)])
+            | map({kind: .[0].kind, name: (if length == 1 then .[0].name else "integration" end),
+                   targets: (map(.name) | join("\n"))})
+          ' <<< "$RUST_TASKS")"
+          echo "RUST_TASKS=$RUST_TASKS" >> "$GITHUB_OUTPUT"
           echo "$RUST_TASKS"
       - name: Check that at least one test file is found
         run: |
@@ -67,11 +74,6 @@ jobs:
       fail-fast: false
       matrix:
         task: ${{ fromJson(needs.find_rust_tests.outputs.RUST_TASKS || '[{"kind":"error","name":"FAILED_TO_DISCOVER_TASKS"}]') }}
-        # autodiscovers files in abxbus-rust/tests/*.rs and abxbus-rust/src/bin/*.rs
-        # - { kind: "lib", name: "lib" }
-        # - { kind: "test", name: "test_eventbus" }
-        # - { kind: "bin", name: "abxbus-rust-roundtrip" }
-        # ... and more
     name: rust-${{ matrix.task.kind }}-${{ matrix.task.name }}
     timeout-minutes: 10
     defaults:
@@ -119,9 +121,16 @@ jobs:
         if: matrix.task.kind == 'lib'
         run: cargo test --locked --all-features --lib -- --nocapture --test-threads=1
 
-      - name: Run Rust integration test
+      - name: Run Rust integration tests
         if: matrix.task.kind == 'test'
-        run: cargo test --locked --all-features --test ${{ matrix.task.name }} -- --nocapture --test-threads=1
+        env:
+          TARGETS: ${{ matrix.task.targets }}
+        run: |
+          args=()
+          while IFS= read -r target; do
+            args+=(--test "$target")
+          done <<< "$TARGETS"
+          cargo test --locked --all-features --no-fail-fast "${args[@]}" -- --nocapture --test-threads=1
 
       - name: Run Rust binary tests
         if: matrix.task.kind == 'bin'

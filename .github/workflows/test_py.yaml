@@ -66,20 +66,30 @@ jobs:
           if not discovered or not all(path.is_file() for _, path in discovered):
               raise SystemExit("Python test/example discovery produced a missing or empty task list")
 
-          matrix = []
+          # Assign each file to the same interpreter as before grouping. Ordinary
+          # files can share a setup, while timed runs need idle machines and
+          # cross-runtime and Redis tests need extra dependencies.
+          groups = {}
           for (kind, path), target in zip(discovered, cycle(targets), strict=False):
-              matrix.append(
-                  {
-                      "id": f"{kind}-{path.stem}",
-                      "kind": kind,
-                      "path": str(path),
-                      "needs_cross_runtime": path == Path("tests/test_cross_runtime_roundtrip.py"),
-                      **target,
-                  },
-              )
+              dedicated = kind == "runtime" or path.name in {
+                  "test_cross_runtime_roundtrip.py",
+                  "test_eventbus_performance.py",
+                  "test_redis_bridge_routing.py",
+              }
+              label = str(path) if dedicated else "tests"
+              key = target["os"], target["python"], label
+              task = groups.setdefault(key, {
+                  "id": f"{kind}-{path.stem}" if dedicated else "tests",
+                  "path": label,
+                  "files": [],
+                  "needs_cross_runtime": path == Path("tests/test_cross_runtime_roundtrip.py"),
+                  **target,
+              })
+              task["files"].append(str(path))
 
-          assigned = Counter((item["kind"], item["path"]) for item in matrix)
-          expected = Counter((kind, str(path)) for kind, path in discovered)
+          matrix = list(groups.values())
+          assigned = Counter(path for task in matrix for path in task["files"])
+          expected = Counter(str(path) for _, path in discovered)
           if assigned != expected:
               raise SystemExit("Every Python test, example, and runtime task must be assigned exactly once")
           if {(item["os"], item["python"]) for item in matrix} != {
@@ -87,6 +97,8 @@ jobs:
           }:
               raise SystemExit("Python tasks must cover every supported OS/Python cell")
 
+          for task in matrix:
+              task["files"] = "\n".join(task["files"])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"PYTHON_TASKS={json.dumps(matrix, separators=(',', ':'))}\n")
           PY
@@ -220,20 +232,26 @@ jobs:
           print('optional bridge deps import OK')
           PY
 
-      - name: Run discovered test with coverage
-        if: matrix.task.kind == 'test'
-        run: uv run --no-cache coverage run --parallel-mode --source=abxbus -m pytest "${{ matrix.task.path }}"
-
-      - name: Run discovered example with coverage
-        if: matrix.task.kind == 'example'
-        run: uv run --no-cache coverage run --parallel-mode --source=abxbus "${{ matrix.task.path }}"
-
-      - name: Run discovered performance runtime with coverage
-        if: matrix.task.kind == 'runtime'
+      - name: Run discovered tests and examples with coverage
+        env:
+          FILES: ${{ matrix.task.files }}
         run: |
+          # Keep each process and coverage file independent. A failure must
+          # still allow the remaining files in this job to report results.
           set -o pipefail
-          uv run --no-cache coverage run --parallel-mode --source=abxbus "${{ matrix.task.path }}" | tee python_perf.log
-          cat python_perf.log >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          while IFS= read -r file; do
+            case "$file" in
+              tests/performance_runtime.py)
+                uv run --no-cache coverage run --parallel-mode --source=abxbus "$file" | tee python_perf.log || status=1
+                cat python_perf.log >> "$GITHUB_STEP_SUMMARY"
+                ;;
+              tests/*) uv run --no-cache coverage run --parallel-mode --source=abxbus -m pytest "$file" || status=1 ;;
+              examples/*) uv run --no-cache coverage run --parallel-mode --source=abxbus "$file" || status=1 ;;
+              *) exit 1 ;;
+            esac
+          done <<< "$FILES"
+          exit "$status"
 
       - name: Check coverage files
         if: always()

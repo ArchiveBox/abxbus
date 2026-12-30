@@ -53,7 +53,8 @@ jobs:
 
   release-artifacts:
     name: Build and verify release artifacts
-    needs: [pre-commit, python, typescript, go, rust]
+    # The smoke tests build from this checkout and consume no test outputs.
+    # release.yml still requires successful CI and release-candidate runs at this SHA.
     runs-on: ubuntu-26.04
     steps:
       - name: Set up archivebox-proxy
