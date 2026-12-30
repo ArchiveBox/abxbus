@@ -1,6 +1,6 @@
 {
   "name": "abxbus",
-  "version": "2.5.116",
+  "version": "2.5.117",
   "description": "Event bus library for browsers and ESM Node.js",
   "type": "module",
   "sideEffects": false,
