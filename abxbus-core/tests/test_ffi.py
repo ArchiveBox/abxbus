@@ -113,5 +113,6 @@ def test_python_typescript_go_tachyon():
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert completed.event_id == event.event_id
         assert sorted(asyncio.run(completed.event_results_list())) == [8, 14]
+        assert sorted(emit('event_results_list', event_id=event.event_id)['results']) == [8, 14]
         for child in (ts, worker):
             assert child.wait(timeout=10) == 0

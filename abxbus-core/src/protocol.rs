@@ -1,5 +1,7 @@
 use abxbus::{
-    base_event::EventWaitOptions, event_bus::EventBusOptions, event_handler::EventHandlerOptions,
+    base_event::{EventResultOptions, EventWaitOptions},
+    event_bus::EventBusOptions,
+    event_handler::EventHandlerOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -51,6 +53,16 @@ pub enum HostToCoreMessage {
     GetEvent {
         event_id: String,
     },
+    EventResult {
+        event_id: String,
+        #[serde(default)]
+        options: EventResultOptions,
+    },
+    EventResultsList {
+        event_id: String,
+        #[serde(default)]
+        options: EventResultOptions,
+    },
     ReleaseEvent {
         event_id: String,
     },
@@ -100,6 +112,12 @@ pub enum CoreToHostMessage {
     },
     EventSnapshot {
         event: Value,
+    },
+    EventResult {
+        result: Option<Value>,
+    },
+    EventResultsList {
+        results: Vec<Value>,
     },
     EventList {
         events: Vec<Value>,

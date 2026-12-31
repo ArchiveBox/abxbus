@@ -4,7 +4,7 @@ use abxbus::{
     event_bus::{EventBus, EventBusOptions},
     event_result::EventResultStatus,
 };
-use crossbeam_channel::{bounded, Receiver, Sender};
+use async_channel::{unbounded, Receiver, Sender};
 use futures::{
     channel::oneshot,
     executor::block_on,
@@ -26,11 +26,18 @@ pub trait EventStore: Send + Sync {
     fn register_bus(&self, name: String, options: EventBusOptions)
         -> Result<Arc<EventBus>, String>;
     fn unregister_bus(&self, bus_id: &str);
+    fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String>;
+}
+
+struct RegisteredBus {
+    options: EventBusOptions,
+    bus: Arc<EventBus>,
+    refs: usize,
 }
 
 #[derive(Default)]
 pub struct InMemoryStore {
-    buses: Mutex<HashMap<String, (EventBusOptions, Arc<EventBus>, usize)>>,
+    buses: Mutex<HashMap<String, RegisteredBus>>,
 }
 
 impl EventStore for InMemoryStore {
@@ -40,37 +47,48 @@ impl EventStore for InMemoryStore {
         options: EventBusOptions,
     ) -> Result<Arc<EventBus>, String> {
         let mut buses = self.buses.lock();
-        if let Some((existing, bus, refs)) = buses.get_mut(&name) {
-            if existing != &options {
+        if let Some(existing) = buses.get_mut(&name) {
+            if existing.options != options {
                 return Err("conflicting options for shared bus".into());
             }
-            *refs += 1;
-            return Ok(bus.clone());
+            existing.refs += 1;
+            return Ok(existing.bus.clone());
         }
         if options
             .id
             .as_ref()
-            .is_some_and(|id| buses.values().any(|(_, bus, _)| &bus.id == id))
+            .is_some_and(|id| buses.values().any(|entry| &entry.bus.id == id))
         {
             return Err("bus id already registered".into());
         }
         let bus = EventBus::new_with_options(Some(name.clone()), options.clone());
-        buses.insert(name, (options, bus.clone(), 1));
+        buses.insert(
+            name,
+            RegisteredBus {
+                options,
+                bus: bus.clone(),
+                refs: 1,
+            },
+        );
         Ok(bus)
     }
 
     fn unregister_bus(&self, bus_id: &str) {
         let mut buses = self.buses.lock();
-        buses.retain(|_, (_, bus, refs)| {
-            if bus.id != bus_id {
+        buses.retain(|_, entry| {
+            if entry.bus.id != bus_id {
                 return true;
             }
-            *refs -= 1;
-            if *refs == 0 {
-                bus.destroy();
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                entry.bus.destroy();
             }
-            *refs != 0
+            entry.refs != 0
         });
+    }
+
+    fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+        bus.emit_shared(event)
     }
 }
 
@@ -92,12 +110,13 @@ impl<S: EventStore + 'static> Core<S> {
     }
 
     pub fn connect(self: &Arc<Self>) -> Arc<Session<S>> {
-        let (tx, rx) = bounded(1024);
+        let (tx, rx) = unbounded();
         Arc::new(Session {
             core: self.clone(),
             state: Mutex::default(),
             tx,
             rx,
+            closed: event_listener::Event::new(),
         })
     }
 }
@@ -125,6 +144,7 @@ pub struct Session<S: EventStore = InMemoryStore> {
     state: Mutex<State>,
     tx: Sender<u64>,
     rx: Receiver<u64>,
+    closed: event_listener::Event,
 }
 
 fn duration(seconds: f64) -> Result<Duration, String> {
@@ -159,7 +179,8 @@ impl<S: EventStore> Session<S> {
         for id in state.buses.keys().cloned().collect::<Vec<_>>() {
             let _ = self.detach(&mut state, &id);
         }
-        let _ = self.tx.try_send(0);
+        self.tx.close();
+        self.closed.notify(usize::MAX);
     }
 }
 
@@ -180,11 +201,19 @@ impl<S: EventStore + 'static> Session<S> {
     }
 
     fn event(&self, id: &str) -> Result<Arc<BaseEvent>, String> {
-        self.state
-            .lock()
+        let state = self.state.lock();
+        state
             .events
             .get(id)
             .cloned()
+            .or_else(|| state.buses.values().find_map(|bus| bus.event_by_id(id)))
+            .or_else(|| {
+                state
+                    .invocations
+                    .values()
+                    .find(|call| call.event.inner.lock().event_id == id)
+                    .map(|call| call.event.clone())
+            })
             .ok_or_else(|| "unknown event".into())
     }
 
@@ -214,7 +243,7 @@ impl<S: EventStore + 'static> Session<S> {
                 );
                 if host.tx.try_send(id).is_err() {
                     state.invocations.remove(&id);
-                    return Err("host inbox full".into());
+                    return Err("session closed".into());
                 }
                 id
             };
@@ -241,17 +270,23 @@ impl<S: EventStore + 'static> Session<S> {
         })
     }
 
-    fn next(&self, timeout: Option<f64>) -> Result<Reply, String> {
-        let start = std::time::Instant::now();
-        let limit = timeout.map(duration).transpose()?;
+    async fn next(&self, timeout: Option<f64>) -> Result<Reply, String> {
+        let deadline = timeout
+            .map(duration)
+            .transpose()?
+            .map(futures_timer::Delay::new);
+        futures::pin_mut!(deadline);
         loop {
-            let id = match limit {
-                Some(limit) => match self.rx.recv_timeout(limit.saturating_sub(start.elapsed())) {
-                    Ok(id) => id,
-                    Err(_) => return Ok(Reply::NoWork),
+            let receive = self.rx.recv();
+            futures::pin_mut!(receive);
+            let id = match deadline.as_mut().as_pin_mut() {
+                Some(limit) => match select(receive, limit).await {
+                    Either::Left((id, _)) => id,
+                    Either::Right(_) => return Ok(Reply::NoWork),
                 },
-                None => self.rx.recv().map_err(|_| "session closed")?,
-            };
+                None => receive.await,
+            }
+            .map_err(|_| "session closed")?;
             let state = self.state.lock();
             if state.closed {
                 return Err("session closed".into());
@@ -278,12 +313,31 @@ impl<S: EventStore + 'static> Session<S> {
     }
 
     pub fn dispatch(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
+        block_on(self.dispatch_async(request))
+    }
+
+    pub async fn dispatch_async(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
+        // Subscribe before checking state: disconnect must also wake a wait
+        // whose event is owned by another live session.
+        let closed = self.closed.listen();
         if self.state.lock().closed {
             return Err("session closed".into());
         }
+        let operation = self.apply(request);
+        futures::pin_mut!(operation);
+        match select(operation, closed).await {
+            Either::Left((reply, _)) => reply,
+            Either::Right(_) => Err("session closed".into()),
+        }
+    }
+
+    async fn apply(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
         match request {
             Request::RegisterBus { name, options } => {
                 let mut state = self.state.lock();
+                if state.closed {
+                    return Err("session closed".into());
+                }
                 let bus = self.core.store.register_bus(name, options)?;
                 let bus_id = bus.id.clone();
                 if state.buses.insert(bus_id.clone(), bus).is_some() {
@@ -303,15 +357,27 @@ impl<S: EventStore + 'static> Session<S> {
             } => {
                 let mut state = self.state.lock();
                 let bus = state.buses.get(&bus_id).ok_or("unknown bus")?;
+                // The remote host supplies its own source location; detecting
+                // one here would identify session.rs as the handler.
+                options.detect_handler_file_path = Some(false);
+                let registered = options
+                    .handler_registered_at
+                    .get_or_insert_with(abxbus::base_event::now_iso);
                 let id = options
                     .id
-                    .get_or_insert_with(abxbus::id::uuid_v7_string)
+                    .get_or_insert_with(|| {
+                        abxbus::id::compute_handler_id(
+                            &bus_id,
+                            &handler_name,
+                            options.handler_file_path.as_deref(),
+                            registered,
+                            &event_pattern,
+                        )
+                    })
                     .clone();
                 let mut owners = self.core.handlers.lock();
                 let key = (bus_id.clone(), id.clone());
-                if owners.contains(&key)
-                    || state.handlers.contains_key(&(bus_id.clone(), id.clone()))
-                {
+                if owners.contains(&key) {
                     return Err("handler already registered".into());
                 }
                 let session = Arc::downgrade(self);
@@ -347,15 +413,29 @@ impl<S: EventStore + 'static> Session<S> {
                 if state.events.contains_key(&event_id) {
                     return Err("duplicate event id".into());
                 }
-                state.events.insert(event_id.clone(), bus.emit_base(event));
+                let event = self.core.store.emit_event(&bus, event)?;
+                state.events.insert(event_id.clone(), event);
                 Ok(Reply::EventEmitted { event_id })
             }
             Request::ForwardEvent { bus_id, event_id } => {
-                self.bus(&bus_id)?.emit_base(self.event(&event_id)?);
+                let bus = self.bus(&bus_id)?;
+                self.core.store.emit_event(&bus, self.event(&event_id)?)?;
                 Ok(Reply::EventEmitted { event_id })
             }
             Request::GetEvent { event_id } => Ok(Reply::EventSnapshot {
                 event: self.event(&event_id)?.to_json_value(),
+            }),
+            Request::EventResult { event_id, options } => Ok(Reply::EventResult {
+                result: self
+                    .event(&event_id)?
+                    .event_result_with_options(options)
+                    .await?,
+            }),
+            Request::EventResultsList { event_id, options } => Ok(Reply::EventResultsList {
+                results: self
+                    .event(&event_id)?
+                    .event_results_list_with_options(options)
+                    .await?,
             }),
             Request::ReleaseEvent { event_id } => {
                 self.state
@@ -378,9 +458,9 @@ impl<S: EventStore + 'static> Session<S> {
                     duration(timeout)?;
                 }
                 if matches!(request, Request::AwaitEvent { .. }) {
-                    block_on(event.now_with_options(options.clone()))?;
+                    event.now_with_options(options.clone()).await?;
                 } else {
-                    block_on(event.wait_with_options(options.clone()))?;
+                    event.wait_with_options(options.clone()).await?;
                 }
                 Ok(Reply::EventSnapshot {
                     event: event.to_json_value(),
@@ -391,7 +471,7 @@ impl<S: EventStore + 'static> Session<S> {
                     duration(timeout)?;
                 }
                 Ok(Reply::BusIdle {
-                    idle: block_on(self.bus(&bus_id)?.wait_until_idle(timeout)),
+                    idle: self.bus(&bus_id)?.wait_until_idle(timeout).await,
                 })
             }
             Request::Filter {
@@ -399,16 +479,15 @@ impl<S: EventStore + 'static> Session<S> {
                 event_pattern,
                 limit,
             } => {
-                let events =
-                    block_on(
-                        self.bus(&bus_id)?
-                            .filter(&event_pattern, true, None, None, limit),
-                    );
+                let events = self
+                    .bus(&bus_id)?
+                    .filter(&event_pattern, true, None, None, limit)
+                    .await;
                 Ok(Reply::EventList {
                     events: events.iter().map(|e| e.to_json_value()).collect(),
                 })
             }
-            Request::WaitInvocation { timeout } => self.next(timeout),
+            Request::WaitInvocation { timeout } => self.next(timeout).await,
             Request::HandlerOutcome {
                 invocation_id,
                 outcome,

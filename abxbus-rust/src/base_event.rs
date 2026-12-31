@@ -85,9 +85,13 @@ pub struct EventWaitOptions {
     pub first_result: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EventResultOptions {
     pub raise_if_any: bool,
     pub raise_if_none: bool,
+    // An include callback belongs to its runtime, not the event wire format.
+    #[serde(skip)]
     pub include: Option<EventResultInclude>,
 }
 

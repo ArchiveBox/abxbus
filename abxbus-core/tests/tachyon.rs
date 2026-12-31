@@ -1,5 +1,3 @@
-#![cfg(feature = "tachyon")]
-
 use abxbus_core::{
     abxbus::base_event::EventWaitOptions,
     protocol::{CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request},
@@ -21,8 +19,7 @@ impl Drop for Daemon {
     }
 }
 
-#[test]
-fn shared_bus_large_event_and_disconnect() {
+fn start() -> (tempfile::TempDir, Daemon, std::path::PathBuf) {
     // Use a short private directory: the per-session ring sockets also have
     // to fit in sockaddr_un on Darwin.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -39,6 +36,92 @@ fn shared_bus_large_event_and_disconnect() {
         .read_line(&mut ready)
         .unwrap();
     assert!(ready.contains("listening"));
+    (dir, daemon, path)
+}
+
+#[test]
+fn emitting_and_handling_on_the_same_connection() {
+    let (_dir, _daemon, path) = start();
+    let host = TachyonTransport::connect(&path).unwrap();
+    let Reply::BusRegistered { bus_id } = host
+        .request(Request::RegisterBus {
+            name: "CrossRuntime".into(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("no bus")
+    };
+    let Reply::HandlerRegistered { handler_id } = host
+        .request(Request::RegisterHandler {
+            bus_id: bus_id.clone(),
+            event_pattern: "PyTsIntResultEvent".into(),
+            handler_name: "double".into(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("no handler")
+    };
+    let Reply::EventEmitted { event_id } = host
+        .request(Request::EmitEvent {
+            bus_id,
+            event: json!({"event_type":"PyTsIntResultEvent", "value":7, "label":"parent"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .unwrap()
+    else {
+        panic!("no event")
+    };
+    // Both waits need an outcome. Serializing the transport until the first
+    // wait returns would deadlock even without a nested handler.
+    {
+        let wait = || {
+            host.request_async(Request::WaitEventCompleted {
+                event_id: event_id.clone(),
+                options: EventWaitOptions {
+                    timeout: Some(3.),
+                    ..Default::default()
+                },
+            })
+        };
+        let a = wait();
+        let b = wait();
+        let Reply::InvokeHandler {
+            invocation_id,
+            event,
+            ..
+        } = host
+            .request(Request::WaitInvocation { timeout: Some(3.) })
+            .unwrap()
+        else {
+            panic!("no invocation")
+        };
+        host.request(Request::HandlerOutcome {
+            invocation_id,
+            outcome: HandlerOutcome::Completed {
+                result: (event["value"].as_i64().unwrap() * 2).into(),
+            },
+        })
+        .unwrap();
+        for waiter in [a, b] {
+            let Reply::EventSnapshot { event } = futures::executor::block_on(waiter).unwrap()
+            else {
+                panic!("no snapshot")
+            };
+            assert_eq!(event["event_results"][&handler_id]["result"], 14);
+        }
+    }
+    let waiting = host.request_async(Request::WaitInvocation { timeout: None });
+    host.request(Request::CloseSession).unwrap();
+    assert!(futures::executor::block_on(waiting).is_err());
+}
+
+#[test]
+fn shared_bus_large_event_and_disconnect() {
+    let (_dir, daemon, path) = start();
     let connect = || {
         let host = TachyonTransport::connect(&path).unwrap();
         let Reply::BusRegistered { bus_id } = host
@@ -66,27 +149,34 @@ fn shared_bus_large_event_and_disconnect() {
     else {
         panic!("no handler")
     };
-    let emit =
-        |label: &str| {
-            let Reply::EventEmitted { event_id } = caller.request(Request::EmitEvent {
-            bus_id: bus_id.clone(),
-            event: json!({"event_type":"PyTsIntResultEvent","event_result_type":{"type":"integer"},
-                          "label":label,"value":7}).as_object().unwrap().clone()
-        }).unwrap() else { panic!("no event") };
-            let Reply::InvokeHandler {
-                invocation_id,
-                event,
-                ..
-            } = worker
-                .request(Request::WaitInvocation { timeout: Some(5.) })
-                .unwrap()
-            else {
-                panic!("no invocation")
-            };
-            assert_eq!(event["event_id"], event_id);
-            assert_eq!(event["label"], label);
-            (event_id, invocation_id, event["value"].as_i64().unwrap())
+    let emit = |label: &str| {
+        let event = json!({
+            "event_type":"PyTsIntResultEvent","event_result_type":{"type":"integer"},
+            "label":label, "value":7
+        });
+        let Reply::EventEmitted { event_id } = caller
+            .request(Request::EmitEvent {
+                bus_id: bus_id.clone(),
+                event: event.as_object().unwrap().clone(),
+            })
+            .unwrap()
+        else {
+            panic!("no event")
         };
+        let Reply::InvokeHandler {
+            invocation_id,
+            event,
+            ..
+        } = worker
+            .request(Request::WaitInvocation { timeout: Some(5.) })
+            .unwrap()
+        else {
+            panic!("no invocation")
+        };
+        assert_eq!(event["event_id"], event_id);
+        assert_eq!(event["label"], label);
+        (event_id, invocation_id, event["value"].as_i64().unwrap())
+    };
     let wait = |event_id| {
         let Reply::EventSnapshot { event } = caller
             .request(Request::WaitEventCompleted {

@@ -12,14 +12,20 @@ crate-type = ["rlib", "cdylib"]
 name = "abxbusd"
 required-features = ["tachyon"]
 
+[[test]]
+name = "tachyon"
+required-features = ["tachyon"]
+
 [features]
 default = []
 tachyon = ["dep:tachyon-ipc", "dep:rmp-serde"]
 
 [dependencies]
-crossbeam-channel = "0.5"
+async-channel = "2"
+event-listener = "5"
+futures-timer = "3"
 abxbus = { path = "../abxbus-rust" }
-futures = "0.3.32"
+futures = { version = "0.3.32", features = ["thread-pool"] }
 parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

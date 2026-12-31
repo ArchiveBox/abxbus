@@ -101,6 +101,74 @@ fn wait(host: &Arc<Session>, id: &str, first_result: bool) -> Value {
 }
 
 #[test]
+fn separate_cores_with_same_bus_name() {
+    let (first, a) = attach(&Arc::new(Core::new(InMemoryStore::default())), "Isolated");
+    let (second, b) = attach(&Arc::new(Core::new(InMemoryStore::default())), "Isolated");
+    assert_ne!(a, b);
+    let event = emit(&second, &b);
+    assert!(first
+        .dispatch(Request::GetEvent {
+            event_id: event.clone()
+        })
+        .is_err());
+    assert_eq!(wait(&second, &event, false)["event_id"], event);
+}
+
+#[test]
+fn multiple_hosts_reference_one_event_on_an_attached_bus() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let (caller, id) = attach(&core, "Shared");
+    let (worker, _) = attach(&core, "Shared");
+    let (other, _) = attach(&core, "Other");
+    let handler = register(&worker, &id, "double");
+    let event_id = emit(&caller, &id);
+    let invocation = receive(&worker, &handler);
+    let get = || Request::GetEvent {
+        event_id: event_id.clone(),
+    };
+    let Reply::EventSnapshot { event } = worker.dispatch(get()).unwrap() else {
+        panic!("missing event")
+    };
+    assert_eq!(event["event_status"], "started");
+    assert!(other.dispatch(get()).is_err());
+    let duplicate = Request::EmitEvent {
+        bus_id: id,
+        event: json!({
+            "event_type":"PyTsIntResultEvent", "event_id":event_id, "value":9, "label":"parent"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    };
+    assert!(worker.dispatch(duplicate).is_err());
+    worker.dispatch(outcome(invocation, 14)).unwrap();
+    // Outcome submission wakes the runner. As on main, a read during
+    // Started may legitimately see only a subset of the results.
+    let completed = wait(&caller, &event_id, false);
+    assert_eq!(completed["event_results"][&handler]["result"], 14);
+    let Reply::EventResult { result } = caller
+        .dispatch(Request::EventResult {
+            event_id: event_id.clone(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("missing result")
+    };
+    assert_eq!(result, Some(json!(14)));
+    let Reply::EventResultsList { results } = caller
+        .dispatch(Request::EventResultsList {
+            event_id,
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("missing results")
+    };
+    assert_eq!(results, vec![json!(14)]);
+}
+
+#[test]
 fn first_result_only_releases_the_waiter() {
     let core = Arc::new(Core::new(InMemoryStore::default()));
     let (caller, id) = attach(&core, "FirstResult");

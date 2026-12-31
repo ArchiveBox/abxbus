@@ -71,6 +71,7 @@ struct BusRuntime {
     active_event_ids: Mutex<HashSet<String>>,
     processing_event_ids: Mutex<HashSet<String>>,
     events: Mutex<HashMap<String, Arc<BaseEvent>>>,
+    shared_emit: Mutex<()>,
     event_contexts: Mutex<HashMap<String, dcontext::ContextSnapshot>>,
     event_context_count: AtomicUsize,
     history_order: Mutex<VecDeque<String>>,
@@ -645,6 +646,7 @@ impl EventBus {
                 active_event_ids: Mutex::new(HashSet::new()),
                 processing_event_ids: Mutex::new(HashSet::new()),
                 events: Mutex::new(HashMap::new()),
+                shared_emit: Mutex::new(()),
                 event_contexts: Mutex::new(HashMap::new()),
                 event_context_count: AtomicUsize::new(0),
                 history_order: Mutex::new(VecDeque::new()),
@@ -889,6 +891,13 @@ impl EventBus {
 
     pub fn event_history_size(&self) -> usize {
         self.runtime.history_order.lock().len()
+    }
+
+    // A session can only resolve events on buses it has joined, not via
+    // the process-wide event_for_event_id lookup.
+    #[doc(hidden)]
+    pub fn event_by_id(&self, event_id: &str) -> Option<Arc<BaseEvent>> {
+        self.runtime.events.lock().get(event_id).cloned()
     }
 
     pub fn is_idle_and_queue_empty(&self) -> bool {
@@ -1599,6 +1608,22 @@ impl EventBus {
     pub fn emit_base(&self, event: Arc<BaseEvent>) -> Arc<BaseEvent> {
         self.raise_if_terminal_destroyed();
         self.enqueue_base(event)
+    }
+
+    // Only shared sessions can concurrently submit independent copies of
+    // one event. Fence identity and insertion on the actual native bus, not
+    // its name (which can be disambiguated when several cores coexist).
+    #[doc(hidden)]
+    pub fn emit_shared(&self, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+        let _guard = self.runtime.shared_emit.lock();
+        let id = event.inner.lock().event_id.clone();
+        if self
+            .event_by_id(&id)
+            .is_some_and(|existing| !Arc::ptr_eq(&existing, &event))
+        {
+            return Err("duplicate event id".into());
+        }
+        Ok(self.emit_base(event))
     }
 
     pub fn emit_child_base(&self, event: Arc<BaseEvent>) -> Arc<BaseEvent> {
