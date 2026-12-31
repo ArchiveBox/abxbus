@@ -11,6 +11,23 @@ pub use session::{Core, EventStore, InMemoryStore, Session};
 use protocol::{CoreToHostMessage, HostToCoreMessage};
 use std::sync::Arc;
 
+#[cfg(feature = "python")]
+#[pyo3::pymodule]
+mod _core {
+    use pyo3::prelude::*;
+
+    #[pyfunction]
+    fn dispatch(
+        parallel: bool,
+        first: bool,
+        remaining: usize,
+        completed: bool,
+        result: bool,
+    ) -> u32 {
+        abxbus::dispatch::dispatch(parallel, first, remaining, completed, result) as u32
+    }
+}
+
 /// Both transports consume exactly the same operations. There is no codec or
 /// socket between an embedded Rust host and the scheduler.
 pub trait Transport: Send + Sync {

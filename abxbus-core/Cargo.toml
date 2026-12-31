@@ -18,9 +18,11 @@ required-features = ["tachyon"]
 
 [features]
 default = []
+python = ["dep:pyo3"]
 tachyon = ["dep:tachyon-ipc", "dep:rmp-serde"]
 
 [dependencies]
+pyo3 = { version = "0.29", optional = true, features = ["abi3-py311", "extension-module"] }
 async-channel = "2"
 event-listener = "5"
 futures-timer = "3"

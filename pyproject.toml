@@ -71,22 +71,15 @@ dev = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.11.11,<0.14.0"]
-build-backend = "uv_build"
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
 
-[tool.uv.build-backend]
-module-name = "abxbus"
-module-root = "."
-source-exclude = [
-    "/examples",
-    "/tests",
-    "/abxbus-ts",
-    "/test.sh",
-    "/.github",
-    "/.pytest_cache",
-    "/.cursor",
-    "/.claude",
-]
+[tool.maturin]
+module-name = "abxbus._core"
+manifest-path = "abxbus-core/Cargo.toml"
+python-source = "."
+features = ["python"]
+bindings = "pyo3"
 
 [tool.codespell]
 ignore-words-list = "abx,abxbus,bu,wit,dont,cant,wont,re-use,re-used,re-using,re-usable,thats,doesnt"

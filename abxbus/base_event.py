@@ -26,6 +26,7 @@ from pydantic import (
 from typing_extensions import TypeVar  # needed to get TypeVar(default=...) above python 3.11
 from uuid_extensions import uuid7str
 
+from abxbus import _core
 from abxbus.event_handler import (
     ContravariantEventHandlerCallable,
     EventHandler,
@@ -118,6 +119,10 @@ class EventHandlerConcurrencyMode(StrEnum):
 class EventHandlerCompletionMode(StrEnum):
     ALL = 'all'
     FIRST = 'first'
+
+
+# Values of abxbus::dispatch::Dispatch in the embedded extension.
+_COMPLETE, _INVOKE, _PARALLEL, _RACE, _CANCEL = range(5)
 
 
 class EventConcurrencyMode(StrEnum):
@@ -1501,104 +1506,67 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             for pending_result in pending_results.values():
                 await eventbus.on_event_result_change(self, pending_result, EventStatus.PENDING)
 
-        completion_mode = self.event_handler_completion or eventbus.event_handler_completion
-        concurrency_mode = self.event_handler_concurrency or eventbus.event_handler_concurrency
-        handler_items = list(applicable_handlers.items())
-
-        if concurrency_mode == EventHandlerConcurrencyMode.PARALLEL:
-            if completion_mode == EventHandlerCompletionMode.FIRST:
-                handler_tasks: dict[asyncio.Task[Any], PythonIdStr] = {}
-                local_handler_ids: set[PythonIdStr] = set(applicable_handlers.keys())
-                for handler_id, handler_entry in applicable_handlers.items():
-                    handler_tasks[asyncio.create_task(eventbus._run_handler(self, handler_entry, timeout=timeout))] = handler_id  # pyright: ignore[reportPrivateUsage]
-
-                pending_tasks: set[asyncio.Task[Any]] = set(handler_tasks.keys())
-                winner_handler_id: PythonIdStr | None = None
-
+        first = (self.event_handler_completion or eventbus.event_handler_completion) == EventHandlerCompletionMode.FIRST
+        parallel = (self.event_handler_concurrency or eventbus.event_handler_concurrency) == EventHandlerConcurrencyMode.PARALLEL
+        count = len(applicable_handlers)
+        action = _core.dispatch(parallel, first, count, False, False)
+        run = eventbus._run_handler  # pyright: ignore[reportPrivateUsage]
+        if action == _INVOKE:
+            for index, (handler_id, entry) in enumerate(applicable_handlers.items()):
                 try:
-                    while pending_tasks:
-                        done_tasks, pending_tasks = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_COMPLETED)
-                        for done_task in done_tasks:
-                            try:
-                                await done_task
-                            except Exception:
-                                pass
-
-                            done_handler_id = handler_tasks[done_task]
-                            completed_result = self.event_results.get(done_handler_id)
-                            if completed_result is not None and self._is_first_mode_winning_result(completed_result):
-                                winner_handler_id = done_handler_id
-                                break
-
-                        if winner_handler_id is not None:
-                            break
-
-                    if winner_handler_id is not None:
-                        for pending_task in pending_tasks:
-                            pending_task.cancel('first result resolved')
-                        if pending_tasks:
-                            await asyncio.gather(*pending_tasks, return_exceptions=True)
-
-                        for handler_id, event_result in self.event_results.items():
-                            if handler_id not in local_handler_ids or handler_id == winner_handler_id:
-                                continue
-                            await self._mark_remaining_first_mode_result_cancelled(event_result, eventbus=eventbus)
-                    elif pending_tasks:
-                        await asyncio.gather(*pending_tasks, return_exceptions=True)
-                except asyncio.CancelledError:
-                    for pending_task in pending_tasks:
-                        pending_task.cancel()
-                    if pending_tasks:
-                        await asyncio.gather(*pending_tasks, return_exceptions=True)
-                    raise
-                return
-
-            parallel_tasks = [
-                asyncio.create_task(eventbus._run_handler(self, handler_entry, timeout=timeout))  # pyright: ignore[reportPrivateUsage]
-                for _, handler_entry in handler_items
-            ]
-            try:
-                for task in parallel_tasks:
-                    try:
-                        await task
-                    except Exception:
-                        pass
-            except asyncio.CancelledError:
-                for task in parallel_tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*parallel_tasks, return_exceptions=True)
-                raise
+                    await run(self, entry, timeout=timeout)
+                except Exception:
+                    logger.debug('Handler %s failed', handler_id, exc_info=True)
+                result = self.event_results.get(handler_id)
+                included = result is not None and self._is_first_mode_winning_result(result)
+                action = _core.dispatch(False, first, count - index - 1, True, included)
+                if action == _CANCEL:
+                    for remaining in list(applicable_handlers)[index + 1 :]:
+                        if remaining in self.event_results:
+                            await self._mark_remaining_first_mode_result_cancelled(
+                                self.event_results[remaining], eventbus=eventbus
+                            )
+                    return
             return
 
-        for index, (handler_id, handler_entry) in enumerate(handler_items):
-            try:
-                await eventbus._run_handler(self, handler_entry, timeout=timeout)  # pyright: ignore[reportPrivateUsage]
-            except Exception as e:
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        '❌ %s Handler %s#%s(%s) failed with %s: %s',
-                        eventbus,
-                        handler_entry.handler_name,
-                        handler_entry.id[-4:],
-                        self,
-                        type(e).__name__,
-                        e,
-                    )
-
-            if completion_mode != EventHandlerCompletionMode.FIRST:
-                continue
-
-            completed_result = self.event_results.get(handler_id)
-            if completed_result is None or not self._is_first_mode_winning_result(completed_result):
-                continue
-
-            for remaining_handler_id, _ in handler_items[index + 1 :]:
-                remaining_result = self.event_results.get(remaining_handler_id)
-                if remaining_result is None:
-                    continue
-                await self._mark_remaining_first_mode_result_cancelled(remaining_result, eventbus=eventbus)
-            break
+        tasks = {
+            asyncio.create_task(run(self, entry, timeout=timeout)): handler_id
+            for handler_id, entry in applicable_handlers.items()
+        }
+        # The Rust decision controls cancellation. Keep real asyncio Tasks so
+        # native handlers see cancellation and finish their finally blocks.
+        try:
+            if action == _PARALLEL:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                return
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                winner = None
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+                    result = self.event_results.get(tasks[task])
+                    included = result is not None and self._is_first_mode_winning_result(result)
+                    if _core.dispatch(True, first, len(pending), True, included) == _CANCEL:
+                        winner = tasks[task]
+                if winner is not None:
+                    for task in pending:
+                        task.cancel('first result resolved')
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    for handler_id in applicable_handlers:
+                        if handler_id != winner and handler_id in self.event_results:
+                            await self._mark_remaining_first_mode_result_cancelled(
+                                self.event_results[handler_id], eventbus=eventbus
+                            )
+                    return
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     @staticmethod
     def _event_result_is_truthy(result: Any, event_result: 'EventResult[Any]') -> bool:

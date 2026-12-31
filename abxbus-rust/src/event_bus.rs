@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     base_event::{now_iso, BaseEvent, BaseEventData},
+    dispatch::{dispatch, Dispatch},
     event_handler::{
         validate_optional_seconds_nonnegative, EventHandler, EventHandlerCallable,
         EventHandlerOptions,
@@ -3072,8 +3073,12 @@ impl EventBus {
 
         self.create_pending_handler_results(&event, &handlers, event_timeout);
 
-        match handler_concurrency {
-            EventHandlerConcurrencyMode::Serial => {
+        let parallel = handler_concurrency == EventHandlerConcurrencyMode::Parallel;
+        let first = handler_completion == EventHandlerCompletionMode::First;
+        match dispatch(parallel, first, handlers.len(), false, false) {
+            Dispatch::Complete => {}
+            Dispatch::Cancel => unreachable!("no outcome before invocation"),
+            Dispatch::Invoke => {
                 for (index, handler) in handlers.iter().cloned().enumerate() {
                     let timed_out = self
                         .run_handler_with_context(
@@ -3088,22 +3093,22 @@ impl EventBus {
                         self.cancel_remaining_timeout_results(&event, &handlers[index + 1..]);
                         break;
                     }
-                    if self.handler_completion_for_event(&event)
-                        == EventHandlerCompletionMode::First
+                    let remaining = &handlers[index + 1..];
+                    if dispatch(
+                        false,
+                        first,
+                        remaining.len(),
+                        true,
+                        first && self.winning_handler_id(&event).is_some(),
+                    ) == Dispatch::Cancel
                     {
-                        let winner_id = self.winning_handler_id(&event);
-                        if winner_id.is_some() {
-                            self.cancel_remaining_first_mode_results(
-                                &event,
-                                &handlers[index + 1..],
-                            );
-                            break;
-                        }
+                        self.cancel_remaining_first_mode_results(&event, remaining);
+                        break;
                     }
                 }
             }
-            EventHandlerConcurrencyMode::Parallel => {
-                if handler_completion == EventHandlerCompletionMode::First {
+            action @ (Dispatch::Parallel | Dispatch::Race) => {
+                if action == Dispatch::Race {
                     let (tx, rx) = std_mpsc::channel();
                     let handler_count = handlers.len();
                     for handler in handlers {

@@ -17,6 +17,21 @@ import { toJsonSchema, type JsonSchema } from './jsonschema.js'
 import { isZodSchema, normalizeEventResultType } from './types.js'
 import type { EventHandlerCallable, EventResultType } from './types.js'
 import { monotonicDatetime } from './helpers.js'
+import { wasm } from './dispatch_wasm.js'
+
+// The same synchronous Rust entry point works in Node, Bun, Deno and
+// browsers. It imports no host functions or shared mutable memory.
+const dispatchModule = new WebAssembly.Module(Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0)))
+const dispatch = new WebAssembly.Instance(dispatchModule).exports.abxbus_dispatch as (
+  parallel: boolean,
+  first: boolean,
+  remaining: number,
+  completed: boolean,
+  result: boolean
+) => number
+const INVOKE = 1
+const RACE = 3
+const CANCEL = 4
 
 const RESERVED_USER_EVENT_FIELDS = new Set([
   'bus',
@@ -1159,14 +1174,6 @@ export class BaseEvent {
     return include(event_result.result, event_result)
   }
 
-  private _markFirstModeWinnerIfNeeded(original: BaseEvent, entry: EventResult, first_state: { found: boolean }): void {
-    if (first_state.found || !this._isFirstModeWinningResult(entry)) {
-      return
-    }
-    first_state.found = true
-    original._markRemainingFirstModeResultCancelled(entry)
-  }
-
   private async _runHandlerWithLock(original: BaseEvent, entry: EventResult): Promise<void> {
     if (!this.event_bus) {
       throw new Error('event has no bus attached')
@@ -1192,32 +1199,34 @@ export class BaseEvent {
     if (pending_results.length === 0) {
       return
     }
-    const resolved_completion = original.event_handler_completion ?? this.event_bus?.event_handler_completion ?? 'all'
-    if (resolved_completion === 'first') {
-      if (original._getHandlerLock(original.event_handler_concurrency ?? this.event_bus?.event_handler_concurrency ?? 'serial') !== null) {
-        for (const entry of pending_results) {
-          await this._runHandlerWithLock(original, entry)
-          if (!this._isFirstModeWinningResult(entry)) {
-            continue
-          }
+    const parallel = (original.event_handler_concurrency ?? this.event_bus?.event_handler_concurrency) === 'parallel'
+    const first = (original.event_handler_completion ?? this.event_bus?.event_handler_completion) === 'first'
+    const action = dispatch(parallel, first, pending_results.length, false, false)
+    if (action === INVOKE) {
+      for (const [index, entry] of pending_results.entries()) {
+        await this._runHandlerWithLock(original, entry)
+        if (dispatch(false, first, pending_results.length - index - 1, true, this._isFirstModeWinningResult(entry)) === CANCEL) {
           original._markRemainingFirstModeResultCancelled(entry)
-          break
+          return
         }
-        return
       }
-      const first_state = { found: false }
-      const handler_promises = pending_results.map((entry) => this._runHandlerWithLock(original, entry))
-      const monitored = pending_results.map((entry, index) =>
-        handler_promises[index].then(() => {
-          this._markFirstModeWinnerIfNeeded(original, entry, first_state)
-        })
-      )
-      await Promise.all(monitored)
       return
-    } else {
-      const handler_promises = pending_results.map((entry) => this._runHandlerWithLock(original, entry))
-      await Promise.all(handler_promises)
     }
+    const calls = pending_results.map((entry) => this._runHandlerWithLock(original, entry))
+    if (action === RACE) {
+      await Promise.all(
+        calls.map((call, index) =>
+          call.then(() => {
+            const entry = pending_results[index]
+            if (dispatch(true, first, 0, true, this._isFirstModeWinningResult(entry)) === CANCEL) {
+              original._markRemainingFirstModeResultCancelled(entry)
+            }
+          })
+        )
+      )
+      return
+    }
+    await Promise.all(calls)
   }
 
   _getHandlerLock(default_concurrency?: EventHandlerConcurrencyMode): AsyncLock | null {

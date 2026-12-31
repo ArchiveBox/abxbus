@@ -1416,129 +1416,86 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	if concurrency == "" {
 		concurrency = bus.EventHandlerConcurrency
 	}
-	if completion == EventHandlerCompletionFirst && concurrency == EventHandlerConcurrencySerial {
+	fn := dispatchModule.ExportedFunction("abxbus_dispatch")
+	first := completion == EventHandlerCompletionFirst
+	action := dispatch(fn, concurrency == EventHandlerConcurrencyParallel, first, len(handlers), nil)
+	if action == dispatchInvoke {
 		for i, h := range handlers {
 			if err := runSingleHandler(ctx, bus, e, h, results[i], signalFirstHandlerStarted); err != nil {
 				return err
 			}
-			status, result, _, _ := results[i].snapshot()
-			if status == EventResultCompleted && result != nil && !isBaseEventResult(result) {
-				for j := i + 1; j < len(results); j++ {
-					nextStatus, _, _, _ := results[j].snapshot()
-					if nextStatus == EventResultPending {
-						if results[j].replaceError((&EventHandlerCancelledError{Message: "Cancelled pending handler due to first-completion mode"}).Error()) {
-							bus.notifyEventResultChange(e, results[j], "completed")
-						}
-					}
-				}
+			if dispatch(fn, false, first, len(handlers)-i-1, results[i]) == dispatchCancel {
+				e.cancelRemainingHandlers(bus, results[i+1:])
 				return nil
 			}
 		}
 		return nil
 	}
-	if concurrency == EventHandlerConcurrencySerial {
-		for i, h := range handlers {
-			if err := runSingleHandler(ctx, bus, e, h, results[i], signalFirstHandlerStarted); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	run_ctx := ctx
-	var cancel context.CancelFunc
-	if completion == EventHandlerCompletionFirst {
-		run_ctx, cancel = context.WithCancel(ctx)
-		run_ctx = context.WithValue(run_ctx, handlerCancelReasonContextKey{}, "first-completion")
+
+	runCtx := ctx
+	if action == dispatchRace {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithCancel(ctx)
+		runCtx = context.WithValue(runCtx, handlerCancelReasonContextKey{}, "first-completion")
 		defer cancel()
 	}
-	err_ch := make(chan error, len(handlers))
-	wg := sync.WaitGroup{}
+	// Buffer one completion per native callback: the caller can finish
+	// before losers unwind, and no sender may then wait on a dead receiver.
+	type outcome struct {
+		result *EventResult
+		err    error
+	}
+	outcomes := make(chan outcome, len(handlers))
 	for i, h := range handlers {
-		wg.Add(1)
-		go func(h *EventHandler, r *EventResult) {
-			defer wg.Done()
-			if err := runSingleHandler(run_ctx, bus, e, h, r, signalFirstHandlerStarted); err != nil {
-				err_ch <- err
-			}
-		}(h, results[i])
+		go func() {
+			result := results[i]
+			outcomes <- outcome{result, runSingleHandler(runCtx, bus, e, h, result, signalFirstHandlerStarted)}
+		}()
 	}
-	if completion == EventHandlerCompletionFirst {
-		all_done := make(chan struct{})
-		go func() { wg.Wait(); close(all_done) }()
-		completionSignal := make(chan struct{}, len(results))
+	var firstError error
+	for i := range handlers {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case done := <-outcomes:
+			if action == dispatchRace && dispatch(fn, true, first, len(handlers)-i-1, done.result) == dispatchCancel {
+				e.cancelRemainingHandlers(bus, results)
+				return nil
+			}
+			if firstError == nil {
+				firstError = done.err
+			}
+		}
+	}
+	if action == dispatchRace {
 		for _, result := range results {
-			go func(result *EventResult) {
-				<-result.done_ch
-				select {
-				case completionSignal <- struct{}{}:
-				default:
-				}
-			}(result)
-		}
-		hasSuccessfulResult := func() bool {
-			for _, result := range results {
-				status, value, _, _ := result.snapshot()
-				if status == EventResultCompleted && value != nil && !isBaseEventResult(value) {
-					return true
-				}
-			}
-			return false
-		}
-		firstResultError := func() error {
-			for _, result := range results {
-				status, _, errValue, _ := result.snapshot()
-				if status == EventResultError {
-					return errors.New(toErrorString(errValue))
-				}
-			}
-			return nil
-		}
-		for {
-			if hasSuccessfulResult() {
-				// Publish terminal loser records before cancellation becomes visible
-				// to handlers or the event can be reported complete.
-				for _, result := range results {
-					status, _, _, _ := result.snapshot()
-					var cancellation error
-					if status == EventResultPending {
-						cancellation = &EventHandlerCancelledError{Message: "Cancelled pending handler due to first-completion mode"}
-					} else if status == EventResultStarted {
-						cancellation = &EventHandlerAbortedError{Message: "Aborted running handler due to first-completion mode"}
-					} else {
-						continue
-					}
-					if result.markError(cancellation) {
-						bus.notifyEventResultChange(e, result, "completed")
-					}
-				}
-				if cancel != nil {
-					cancel()
-				}
-				return nil
-			}
-			select {
-			case <-completionSignal:
-			case <-all_done:
-				if hasSuccessfulResult() {
-					return nil
-				}
-				if err := firstResultError(); err != nil {
-					return err
-				}
-				return nil
-			case <-run_ctx.Done():
-				return run_ctx.Err()
-			case <-err_ch:
+			status, _, failure, _ := result.snapshot()
+			if status == EventResultError {
+				return errors.New(toErrorString(failure))
 			}
 		}
 	}
-	wg.Wait()
-	select {
-	case err := <-err_ch:
-		return err
-	default:
+	return firstError
+}
+
+// Publish terminal loser records before cancellation becomes visible to a
+// handler reading its own result from ctx.Done().
+func (e *BaseEvent) cancelRemainingHandlers(bus *EventBus, results []*EventResult) {
+	for _, result := range results {
+		status, _, _, _ := result.snapshot()
+		var cancellation error
+		switch status {
+		case EventResultPending:
+			cancellation = &EventHandlerCancelledError{Message: "Cancelled pending handler due to first-completion mode"}
+		case EventResultStarted:
+			cancellation = &EventHandlerAbortedError{Message: "Aborted running handler due to first-completion mode"}
+		default:
+			continue
+		}
+		if result.markError(cancellation) {
+			bus.notifyEventResultChange(e, result, "completed")
+		}
 	}
-	return nil
 }
 
 func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, handler *EventHandler, result *EventResult, signalFirstHandlerStarted func()) error {

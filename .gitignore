@@ -23,6 +23,8 @@ CLAUDE.local.md
 dist/
 node_modules/
 target/
+abxbus/_core*.so
+abxbus/_core*.pyd
 
 # Coverage files
 .coverage

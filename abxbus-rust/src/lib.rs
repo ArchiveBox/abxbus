@@ -1,4 +1,6 @@
 pub mod base_event;
+#[doc(hidden)]
+pub mod dispatch;
 pub mod event_bus;
 pub mod event_handler;
 pub mod event_result;
