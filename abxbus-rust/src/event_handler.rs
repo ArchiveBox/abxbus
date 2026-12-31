@@ -9,7 +9,8 @@ pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Se
 pub type EventHandlerCallable =
     Arc<dyn Fn(Arc<BaseEvent>) -> HandlerFuture + Send + Sync + 'static>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EventHandlerOptions {
     pub id: Option<String>,
     pub handler_file_path: Option<String>,

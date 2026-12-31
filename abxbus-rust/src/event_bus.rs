@@ -11,6 +11,7 @@ use std::{
 use event_listener::Event;
 use futures::executor::block_on;
 use futures_timer::Delay;
+use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde::{Serialize, Serializer};
 use serde_json::{json, Map, Value};
@@ -215,7 +216,9 @@ pub struct EventBus {
     pub event_handler_detect_file_paths: bool,
     pub max_handler_recursion_depth: usize,
     pub locks: Arc<LockManager>,
-    handlers: Arc<Mutex<HashMap<String, Vec<EventHandler>>>>,
+    // Re-registering an id must preserve its position. Scanning every earlier
+    // registration here made registering N distinct handlers quadratic.
+    handlers: Arc<Mutex<HashMap<String, IndexMap<String, EventHandler>>>>,
     runtime: Arc<BusRuntime>,
     bus_serial_lock: Arc<ReentrantLock>,
 }
@@ -229,7 +232,8 @@ impl Serialize for EventBus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct EventBusOptions {
     pub id: Option<String>,
     pub max_history_size: Option<usize>,
@@ -921,7 +925,7 @@ impl EventBus {
 
         let mut handler_entries: Vec<_> = handlers_by_pattern
             .values()
-            .flat_map(|entries| entries.iter().cloned())
+            .flat_map(|entries| entries.values().cloned())
             .collect();
         handler_entries.sort_by(|left, right| {
             left.handler_registered_at
@@ -936,12 +940,12 @@ impl EventBus {
         pattern_entries.sort_by(|left, right| {
             let left_registered_at = left
                 .1
-                .iter()
+                .values()
                 .map(|handler| &handler.handler_registered_at)
                 .min();
             let right_registered_at = right
                 .1
-                .iter()
+                .values()
                 .map(|handler| &handler.handler_registered_at)
                 .min();
             left_registered_at
@@ -949,10 +953,7 @@ impl EventBus {
                 .then_with(|| left.0.cmp(&right.0))
         });
         for (pattern, entries) in pattern_entries {
-            let ids = entries
-                .into_iter()
-                .map(|handler| Value::String(handler.id))
-                .collect();
+            let ids = entries.into_keys().map(Value::String).collect();
             handlers_by_key.insert(pattern, Value::Array(ids));
         }
 
@@ -1380,7 +1381,10 @@ impl EventBus {
                     };
                     for handler_id in ids.iter().filter_map(Value::as_str) {
                         if let Some(handler) = handlers_by_id.get(handler_id).cloned() {
-                            handlers.entry(pattern.clone()).or_default().push(handler);
+                            handlers
+                                .entry(pattern.clone())
+                                .or_default()
+                                .insert(handler.id.clone(), handler);
                         }
                     }
                 }
@@ -1389,7 +1393,7 @@ impl EventBus {
                     handlers
                         .entry(handler.event_pattern.clone())
                         .or_default()
-                        .push(handler);
+                        .insert(handler.id.clone(), handler);
                 }
             }
         }
@@ -1410,16 +1414,11 @@ impl EventBus {
                 for result in event.inner.lock().event_results.values() {
                     let handler = result.handler.clone();
                     let mut handlers = bus.handlers.lock();
-                    let exists = handlers
-                        .get(&handler.event_pattern)
-                        .map(|entries| entries.iter().any(|entry| entry.id == handler.id))
-                        .unwrap_or(false);
-                    if !exists {
-                        handlers
-                            .entry(handler.event_pattern.clone())
-                            .or_default()
-                            .push(handler);
-                    }
+                    handlers
+                        .entry(handler.event_pattern.clone())
+                        .or_default()
+                        .entry(handler.id.clone())
+                        .or_insert(handler);
                 }
                 let event_id = event.inner.lock().event_id.clone();
                 bus.runtime
@@ -1574,11 +1573,7 @@ impl EventBus {
         );
         let mut handlers = self.handlers.lock();
         let entries = handlers.entry(pattern.to_string()).or_default();
-        if let Some(existing) = entries.iter_mut().find(|handler| handler.id == entry.id) {
-            *existing = entry.clone();
-        } else {
-            entries.push(entry.clone());
-        }
+        entries.insert(entry.id.clone(), entry.clone());
         entry
     }
 
@@ -1587,7 +1582,7 @@ impl EventBus {
         let mut handlers = self.handlers.lock();
         if let Some(list) = handlers.get_mut(pattern) {
             if let Some(handler_id) = handler_id {
-                list.retain(|handler| handler.id != handler_id);
+                list.shift_remove(handler_id);
             } else {
                 list.clear();
             }
@@ -2281,7 +2276,7 @@ impl EventBus {
         }
         self.handlers.lock().values().any(|handlers| {
             handlers
-                .iter()
+                .values()
                 .any(|handler| handler.handler_result_ttl.is_some_and(|ttl| ttl >= 0.0))
         })
     }
@@ -3033,13 +3028,15 @@ impl EventBus {
         }
 
         let event_type = event.inner.lock().event_type.clone();
-        let mut handlers = self
-            .handlers
-            .lock()
-            .get(&event_type)
-            .cloned()
-            .unwrap_or_default();
-        handlers.extend(self.handlers.lock().get("*").cloned().unwrap_or_default());
+        let handlers: Vec<_> = {
+            let registry = self.handlers.lock();
+            [event_type.as_str(), "*"]
+                .into_iter()
+                .filter_map(|pattern| registry.get(pattern))
+                .flat_map(IndexMap::values)
+                .cloned()
+                .collect()
+        };
 
         let handler_concurrency = event
             .inner

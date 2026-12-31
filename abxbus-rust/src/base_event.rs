@@ -78,7 +78,8 @@ impl Default for EventResetOptions {
 
 pub type EventResultInclude = Arc<dyn Fn(Option<&Value>, &EventResult) -> bool + Send + Sync>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EventWaitOptions {
     pub timeout: Option<f64>,
     pub first_result: bool,
@@ -835,6 +836,35 @@ impl BaseEvent {
             completed: Event::new(),
             runtime_eventbus_id: Mutex::new(None),
         })
+    }
+
+    // An invocation needs the event payload and execution options, not a
+    // clone of the entire result map for every sibling handler.
+    pub fn to_invocation_json(&self) -> Value {
+        let data = self.inner.lock();
+        let mut value = Value::Object(data.event_extra_payload.clone());
+        let metadata = serde_json::json!({
+            "event_id": data.event_id, "event_type": data.event_type,
+            "event_version": data.event_version, "event_path": data.event_path,
+            "event_created_at": data.event_created_at, "event_status": data.event_status,
+            "event_started_at": data.event_started_at, "event_completed_at": data.event_completed_at,
+            "event_timeout": data.event_timeout, "event_slow_timeout": data.event_slow_timeout,
+            "event_handler_timeout": data.event_handler_timeout,
+            "event_handler_slow_timeout": data.event_handler_slow_timeout,
+            "event_concurrency": data.event_concurrency,
+            "event_handler_concurrency": data.event_handler_concurrency,
+            "event_handler_completion": data.event_handler_completion,
+            "event_parent_id": data.event_parent_id,
+            "event_emitted_by_handler_id": data.event_emitted_by_handler_id,
+            "event_blocks_parent_completion": data.event_blocks_parent_completion,
+            "event_ttl": data.event_ttl, "event_result_ttl": data.event_result_ttl,
+            "event_result_type": data.event_result_type,
+            "event_pending_bus_count": data.event_pending_bus_count,
+        });
+        if let Value::Object(fields) = metadata {
+            value.as_object_mut().unwrap().extend(fields);
+        }
+        value
     }
 
     pub fn to_json_value(&self) -> Value {

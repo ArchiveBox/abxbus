@@ -10,6 +10,7 @@ documentation = "https://docs.rs/abxbus"
 readme = "README.md"
 
 [dependencies]
+indexmap = "2.15.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order"] }
 uuid = { version = "1.23.1", features = ["v4", "v5", "v7", "serde"] }
