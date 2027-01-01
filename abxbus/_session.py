@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from collections.abc import Iterator
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic_core import to_json
@@ -20,7 +20,7 @@ from abxbus.event_handler import (
     EventHandlerTimeoutError,
 )
 from abxbus.event_history import EventHistory
-from abxbus.jsonschema import validate_result_against_type
+from abxbus.helpers import CleanShutdownQueue
 
 if TYPE_CHECKING:
     from abxbus.event_bus import EventBus
@@ -99,6 +99,23 @@ class _EventHistory(EventHistory[BaseEvent[Any]]):
 
     def items(self):
         return self.copy().items()
+
+
+class _PendingEventQueue(CleanShutdownQueue[BaseEvent[Any]]):
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.session = session
+
+    def qsize(self) -> int:
+        reply = self.session.request('pending_event_queue', bus_id=self.session.bus.id, ids_only=True)
+        return len(reply['event_ids'])
+
+    def iter_items(self) -> tuple[BaseEvent[Any], ...]:
+        reply = self.session.request('pending_event_queue', bus_id=self.session.bus.id)
+        return tuple(self.session.hydrate(event) for event in reply['events'])
+
+    def empty(self) -> bool:
+        return self.qsize() == 0
 
 
 class Session:
@@ -190,7 +207,9 @@ class Session:
 
     def start(self) -> None:
         if self.event_types and self.listener is None:
-            self.listener = asyncio.create_task(self.listen())
+            # A remote emitter must not inherit the context of whoever
+            # happened to register the first handler on this connection.
+            self.listener = asyncio.create_task(self.listen(), context=Context())
 
     def register(self, handler: EventHandler, pattern: str | type[BaseEvent[Any]]) -> None:
         self.request(
@@ -239,7 +258,12 @@ class Session:
                     continue
                 # Only process calls claimed by the daemon. A callback may await
                 # another invocation on this connection, so keep receiving.
-                task = asyncio.create_task(self.invoke(call))
+                owner = self.transport.resolve_event(call['handle'])
+                context = owner._get_dispatch_context() if owner is not None else None  # pyright: ignore[reportPrivateUsage]
+                # Siblings may mutate independent ContextVars concurrently.
+                task = asyncio.create_task(self.invoke(call, owner), context=context.copy() if context is not None else Context())
+                # The receive loop can be idle indefinitely after this call.
+                del owner, context
                 self.calls[key] = task
                 task.add_done_callback(lambda _, key=key: self.calls.pop(key))
         except RuntimeError:
@@ -248,7 +272,7 @@ class Session:
                 task.cancel()
             raise
 
-    async def invoke(self, call: dict[str, Any]) -> None:
+    async def invoke(self, call: dict[str, Any], owner: BaseEvent[Any] | None) -> None:
         handler_id = call['handler_id']
         self.invocation.set(call['invocation_id'])
         try:
@@ -258,7 +282,6 @@ class Session:
             current = event.event_results[handler_id]
             current.handler = handler
             current.result_type = event.event_result_type
-            owner = self.transport.resolve_event(call['handle'])
             if owner is not None and owner.event_status != EventStatus.COMPLETED:
                 owner.event_results[handler_id] = current
 
@@ -280,10 +303,15 @@ class Session:
                     raise current.error
                 finally:
                     current._publish_result = None  # pyright: ignore[reportPrivateUsage]
-                if result is not None and not isinstance(result, BaseEvent) and event.event_result_type is not None:
-                    result = validate_result_against_type(event.event_result_type, result)
+                # Use the same schema conversion and exception as local
+                # invocation, without publishing tentative completion.
+                current.update(result=result)
+                if current.error is not None:
+                    raise current.error
                 reply = self.submit(
-                    'handler_outcome', invocation_id=call['invocation_id'], outcome={'status': 'completed', 'result': result}
+                    'handler_outcome',
+                    invocation_id=call['invocation_id'],
+                    outcome={'status': 'completed', 'result': current.result},
                 )
         except Exception as exc:
             reply = self.submit(
@@ -300,6 +328,8 @@ class Session:
 
     def emit(self, event: BaseEvent[Any]) -> None:
         self.start()
+        if self.bus.pending_event_queue is None:
+            self.bus.pending_event_queue = _PendingEventQueue(self)
         source = event._session  # pyright: ignore[reportPrivateUsage]
         if source is not None and not source.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
             # Forward the daemon's original event. Only the original emitter
@@ -398,6 +428,7 @@ class Session:
             if field != 'event_result_type':
                 setattr(event, field, getattr(snapshot, field))
         if snapshot.event_status == EventStatus.COMPLETED:
+            event._set_dispatch_context(None)  # pyright: ignore[reportPrivateUsage]
             if expired := reply.get('expired'):
                 for entry in event.event_results.values():
                     if entry.id in expired:
@@ -414,6 +445,7 @@ class Session:
         if not clear:
             detached.update(history.items())
         self.bus.event_history = detached
+        self.bus.pending_event_queue = None
         current = asyncio.current_task()
         if self.listener is not None:
             self.listener.cancel()

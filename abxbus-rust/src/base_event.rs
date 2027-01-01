@@ -80,6 +80,10 @@ pub struct BaseEvent {
     handle: std::sync::OnceLock<uuid::Uuid>,
     #[doc(hidden)]
     pub integer_fields: std::sync::OnceLock<Vec<String>>,
+    // A threaded client can receive an invocation before emit returns its
+    // daemon handle. Carry an opaque reference, never native context values.
+    #[doc(hidden)]
+    pub dispatch_context: std::sync::OnceLock<String>,
     #[cfg(all(unix, feature = "tachyon"))]
     pub(crate) shared_handle: std::sync::OnceLock<crate::event_bus::shared::EventHandle>,
 }
@@ -373,6 +377,7 @@ impl BaseEvent {
             first_snapshot: Default::default(),
             handle: Default::default(),
             integer_fields: Default::default(),
+            dispatch_context: Default::default(),
             #[cfg(all(unix, feature = "tachyon"))]
             shared_handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
@@ -880,6 +885,7 @@ impl BaseEvent {
             first_snapshot: Default::default(),
             handle: Default::default(),
             integer_fields: Default::default(),
+            dispatch_context: Default::default(),
             #[cfg(all(unix, feature = "tachyon"))]
             shared_handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
@@ -1253,6 +1259,7 @@ impl BaseEvent {
             first_snapshot: Default::default(),
             handle: Default::default(),
             integer_fields: Default::default(),
+            dispatch_context: Default::default(),
             #[cfg(all(unix, feature = "tachyon"))]
             shared_handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),

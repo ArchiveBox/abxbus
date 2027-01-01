@@ -118,6 +118,7 @@ fn emitting_and_handling_on_the_same_connection() {
     };
     let Reply::EventEmitted { event_id, .. } = host
         .request(Request::EmitEvent {
+            dispatch_context: None,
             integer_fields: vec![],
             bus_id,
             event: json!({"event_type":"PyTsIntResultEvent", "value":7, "label":"parent"})
@@ -201,6 +202,7 @@ fn future_find_and_filter_share_the_emitting_connection() {
     for value in [7, 8] {
         let Reply::EventEmitted { event_id, .. } = host
             .request(Request::EmitEvent {
+                dispatch_context: None,
                 integer_fields: vec![],
                 bus_id: bus_id.clone(),
                 event: json!({"event_type":"PyTsIntResultEvent", "value":value})
@@ -259,6 +261,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let emit = |value| {
         let Reply::EventEmitted { event_id, .. } = host
             .request(Request::EmitEvent {
+                dispatch_context: None,
                 integer_fields: vec![],
                 bus_id: bus_id.clone(),
                 event: json!({"event_type":"PyTsIntResultEvent", "value":value})
@@ -357,6 +360,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     };
     let Reply::EventEmitted { event_id, .. } = host
         .request(Request::EmitEvent {
+            dispatch_context: None,
             integer_fields: vec![],
             bus_id,
             event: json!({"event_type":"PyTsIntResultEvent","value":7,"label":"parent"})
@@ -375,6 +379,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
         panic!("no invocation")
     };
     let emit_child = || Request::EmitChild {
+        dispatch_context: None,
         integer_fields: vec![],
         invocation_id,
         event: json!({"event_type":"PyTsIntResultEvent","value":14,"label":"child"})
@@ -488,6 +493,7 @@ fn shared_bus_large_event_and_disconnect() {
         });
         let Reply::EventEmitted { event_id, .. } = caller
             .request(Request::EmitEvent {
+                dispatch_context: None,
                 integer_fields: vec![],
                 bus_id: bus_id.clone(),
                 event: event.as_object().unwrap().clone(),

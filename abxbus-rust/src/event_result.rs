@@ -418,8 +418,10 @@ impl EventResult {
             "TimeoutError",
             "Exception",
         ] {
-            let prefix = format!("{error_type}: ");
-            if let Some(message) = raw_message.strip_prefix(&prefix) {
+            if let Some(message) = raw_message
+                .strip_prefix(error_type)
+                .and_then(|bytes| bytes.strip_prefix(": "))
+            {
                 return (error_type, message);
             }
         }

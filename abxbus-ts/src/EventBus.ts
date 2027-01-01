@@ -210,6 +210,7 @@ export class EventBus {
   private readonly queue = new PendingEventQueue<BaseEvent>()
 
   get pending_event_queue(): BaseEvent[] {
+    if (this._session) return this._session.pendingEvents()
     return this.queue.items
   }
 

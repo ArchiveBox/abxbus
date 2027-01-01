@@ -1196,14 +1196,14 @@ class EventBus:
         if current_handler_context_is_stale():
             return event
 
-        if self._session is not None:
-            self._session.emit(event)
-            return event
-
         # Capture emit-time context for propagation to handlers (GitHub issue #20)
         # This ensures ContextVars set before emit() are accessible in handlers
         if event._get_dispatch_context() is None:  # pyright: ignore[reportPrivateUsage]
             event._set_dispatch_context(contextvars.copy_context())  # pyright: ignore[reportPrivateUsage]
+
+        if self._session is not None:
+            self._session.emit(event)
+            return event
 
         should_skip_handler_execution = event._should_skip_handler_execution()  # pyright: ignore[reportPrivateUsage]
 
@@ -1696,16 +1696,19 @@ class EventBus:
                 self.middlewares.clear()
             return
 
-        queue_size = self.pending_event_queue.qsize() if self.pending_event_queue else 0
-        has_inflight = self._has_inflight_events_fast()
-        if queue_size or has_inflight:
-            logger.debug(
-                '⚠️ %s destroying with pending events: queue=%d inflight=%s history=%d',
-                self,
-                queue_size,
-                has_inflight,
-                len(self.event_history),
-            )
+        # A disconnected session still needs to cancel and join local
+        # callbacks. Never issue a remote read just to log shutdown.
+        if self._session is None and logger.isEnabledFor(logging.DEBUG):
+            queue_size = self.pending_event_queue.qsize() if self.pending_event_queue else 0
+            has_inflight = self._has_inflight_events_fast()
+            if queue_size or has_inflight:
+                logger.debug(
+                    '⚠️ %s destroying with pending events: queue=%d inflight=%s history=%d',
+                    self,
+                    queue_size,
+                    has_inflight,
+                    len(self.event_history),
+                )
 
         # Signal shutdown
         self._runloop.destroy()

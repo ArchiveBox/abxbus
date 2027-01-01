@@ -102,12 +102,14 @@ pub enum HostToCoreMessage {
         event_result_ttl: Option<f64>,
     },
     EmitEvent {
+        dispatch_context: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integer_fields: Vec<String>,
         bus_id: String,
         event: Map<String, Value>,
     },
     EmitChild {
+        dispatch_context: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integer_fields: Vec<String>,
         invocation_id: u64,
@@ -135,6 +137,11 @@ pub enum HostToCoreMessage {
     EventChildren {
         bus_id: String,
         event_id: String,
+    },
+    PendingEventQueue {
+        bus_id: String,
+        #[serde(default)]
+        ids_only: bool,
     },
     EventHistory {
         bus_id: String,
@@ -241,6 +248,8 @@ pub enum CoreToHostMessage {
         event_emitted_by_handler_id: Option<String>,
     },
     InvokeHandler {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_context: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integer_fields: Vec<String>,
         invocation_id: u64,

@@ -4,7 +4,7 @@ import type { EventBus } from './EventBus.js'
 import { EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerTimeoutError, type EventHandler } from './EventHandler.js'
 import { EventResult } from './EventResult.js'
 import { RetryTimeoutError } from './retry.js'
-import { createAsyncLocalStorage } from './async_context.js'
+import { _runWithAsyncContext, createAsyncLocalStorage } from './async_context.js'
 import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
 
 type Reply = {
@@ -133,6 +133,16 @@ export class Session {
       const event = hydrate(BaseEvent.fromJSON(record))
       event.event_bus = this.bus
       return event as T
+    })
+  }
+
+  pendingEvents(): BaseEvent[] {
+    if (this.closed) return []
+    const reply = this.transport.request({ type: 'pending_event_queue', bus_id: this.bus.id })
+    return reply.events.map((record) => {
+      const event = hydrate(BaseEvent.fromJSON(record))
+      event.event_bus = this.bus
+      return event
     })
   }
 
@@ -267,7 +277,11 @@ export class Session {
       if (owner && owner.event_status !== 'completed') owner.event_results.set(handler.id, result)
       const abort = result._markStarted(false)
       const scoped = this.bus._getEventProxyScopedToThisBus(event, result)
-      const value = await Promise.race([handler._handler_async(scoped), abort])
+      // Context values belong to the emitter's runtime. Never inherit the
+      // listener's registration context for calls from another process.
+      const value = await _runWithAsyncContext(owner?._getDispatchContext() ?? null, () =>
+        Promise.race([handler._handler_async(scoped), abort])
+      )
       result.update({ result: value as typeof result.result })
       if (result.error) throw result.error
       // Forwarding handlers may return the event itself. N-API enumerates
@@ -285,6 +299,7 @@ export class Session {
         })
         outcome = { status: 'error', error: `EventHandlerTimeoutError: ${error.message}` }
       } else {
+        if (result && error instanceof Error) result.error = error
         outcome = { status: 'error', error: error instanceof Error ? error.message : String(error) }
       }
     } finally {
@@ -358,6 +373,7 @@ export class Session {
     event.event_pending_bus_count = snapshot.event_pending_bus_count
     event.event_blocks_parent_completion = snapshot.event_blocks_parent_completion
     event.event_status = snapshot.event_status
+    if (snapshot.event_status === 'completed') event._setDispatchContext(null)
     for (const [id, result] of snapshot.event_results) {
       result.event = event
       const local = event.event_results.get(id)?.error
@@ -367,6 +383,15 @@ export class Session {
         local.message === result.error.message
       ) {
         local.event_result = result
+        result.error = local
+      } else if (
+        local instanceof Error &&
+        result.error instanceof Error &&
+        local.message === result.error.message &&
+        result.error.constructor === Error
+      ) {
+        // An untyped wire error loses the JS subclass and original stack.
+        // Reuse only the matching error from this exact callback.
         result.error = local
       }
       if (result.error instanceof EventHandlerAbortedError && result.error.cause instanceof EventHandlerTimeoutError) {

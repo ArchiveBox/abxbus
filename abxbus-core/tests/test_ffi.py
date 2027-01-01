@@ -149,6 +149,11 @@ def test_shared_dispatch(runtime: str):
         'event_handler_first',
         'eventbus_find',
         'eventbus_timeout',
+        'eventbus_on_off',
+        'eventbus_dispatch_defaults',
+        'eventbus_error_handling',
+        'eventbus_cross_runtime_features',
+        'eventbus_dispatch_contextvars',
     )
     if runtime == 'python':
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
@@ -158,11 +163,10 @@ def test_shared_dispatch(runtime: str):
             '--import',
             'tsx',
             '--test',
-            'tests/EventBus_forwarding.test.ts',
-            'tests/EventBus_dispatch_parent_tracking.test.ts',
-            'tests/EventHandler_first.test.ts',
-            'tests/EventBus_find.test.ts',
-            'tests/EventBus_timeout.test.ts',
+            *(
+                f'tests/{suite.replace("eventbus_", "EventBus_").replace("event_handler_", "EventHandler_")}.test.ts'
+                for suite in suites
+            ),
         ]
     elif runtime == 'go':
         # Build the whole package so file-local selections still have access

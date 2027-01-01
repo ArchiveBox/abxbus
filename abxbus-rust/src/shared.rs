@@ -46,6 +46,20 @@ thread_local! {
     static INVOCATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+// Context snapshots belong to this process, not to the daemon's event
+// history. Keep them alive only through the terminal delivery, even when
+// the emitter drops its Arc immediately or registration fails.
+static CONTEXTS: std::sync::LazyLock<Mutex<HashMap<String, dcontext::ContextSnapshot>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct DispatchContext(String);
+
+impl Drop for DispatchContext {
+    fn drop(&mut self) {
+        CONTEXTS.lock().remove(&self.0);
+    }
+}
+
 impl EventBus {
     pub(super) fn connect(name: String, options: EventBusOptions, path: &Path) -> Arc<Self> {
         let host = Arc::new(TachyonTransport::connect(path).expect("connect to abxbusd"));
@@ -86,7 +100,7 @@ impl EventBus {
                 let host = bus.transport.as_ref().unwrap().clone();
                 next = host.request_async(Request::WaitInvocation { timeout: None });
                 drop(bus);
-                let (invocation_id, handler_id, event) = match delivery {
+                let (invocation_id, handler_id, event, dispatch_context) = match delivery {
                     Ok(Reply::SlowWarning { message }) => {
                         eprintln!("{message}");
                         continue;
@@ -98,11 +112,12 @@ impl EventBus {
                         continue;
                     }
                     Ok(Reply::InvokeHandler {
+                        dispatch_context,
                         invocation_id,
                         handler_id,
                         event,
                         ..
-                    }) => (invocation_id, handler_id, event),
+                    }) => (invocation_id, handler_id, event, dispatch_context),
                     _ => break,
                 };
                 let Some(bus) = weak.upgrade() else { break };
@@ -113,7 +128,9 @@ impl EventBus {
                     let work =
                         std::panic::AssertUnwindSafe(bus.invoke(invocation_id, handler_id, event))
                             .catch_unwind();
-                    let work = dcontext::ContextFutureExt::attach(work, Default::default());
+                    let context = dispatch_context.and_then(|id| CONTEXTS.lock().get(&id).cloned());
+                    let work =
+                        dcontext::ContextFutureExt::attach(work, context.unwrap_or_default());
                     let result = Abortable::new(work, registration).await;
                     calls.lock().remove(&invocation_id);
                     let Ok(result) = result else { return };
@@ -411,13 +428,21 @@ impl TachyonTransport {
         let Value::Object(payload) = event.to_json_value() else {
             return Err("invalid event".into());
         };
+        let context = EventBus::capture_context_snapshot().map(|snapshot| {
+            let id = uuid::Uuid::new_v4().to_string();
+            CONTEXTS.lock().insert(id.clone(), snapshot);
+            DispatchContext(id)
+        });
+        let dispatch_context = context.as_ref().map(|c| c.0.clone());
         let request = match (child, INVOCATION.get()) {
             (true, Some(invocation_id)) => Request::EmitChild {
+                dispatch_context,
                 integer_fields: vec![],
                 invocation_id,
                 event: payload,
             },
             _ => Request::EmitEvent {
+                dispatch_context,
                 integer_fields: vec![],
                 bus_id: bus.id.clone(),
                 event: payload,
@@ -467,6 +492,7 @@ impl TachyonTransport {
         let event = Arc::downgrade(event);
         EventBus::handler_call_executor().spawn_ok(async move {
             let reply = pending.await;
+            drop(context);
             if let (Some(event), Ok(reply)) = (event.upgrade(), reply) {
                 let _ = Self::apply(&event, reply);
             }
@@ -547,6 +573,15 @@ impl TachyonTransport {
             // JSON null represents an absent value on a failed invocation.
             // A successful handler returning JSON null still has a result.
             for result in inner.event_results.values_mut() {
+                // Untyped handler errors already contain the exact string
+                // supplied by Rust. The generic wire tag isn't part of it.
+                if let Some(message) = result
+                    .error
+                    .as_ref()
+                    .and_then(|s| s.strip_prefix("Error: "))
+                {
+                    result.error = Some(message.to_owned());
+                }
                 if result.status == EventResultStatus::Error && result.result == Some(Value::Null) {
                     result.result = None;
                 }

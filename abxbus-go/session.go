@@ -32,6 +32,7 @@ type eventTtl struct {
 }
 
 type coreReply struct {
+	DispatchContext   string              `json:"dispatch_context"`
 	EventTTL          *float64            `json:"event_ttl"`
 	EventResultTTL    *float64            `json:"event_result_ttl"`
 	Retained          map[string]eventTtl `json:"retained"`
@@ -251,6 +252,16 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 		event := call.Event
 		event.Bus = bus
 		event.invocationID = call.InvocationID
+		if call.DispatchContext != "" {
+			if ref, ok := eventHandles.Load(call.DispatchContext); ok {
+				if owner := ref.(weak.Pointer[BaseEvent]).Value(); owner != nil {
+					owner.mu.Lock()
+					event.dispatchCtx = owner.dispatchCtx
+					owner.mu.Unlock()
+					ctx = mergeHandlerContext(ctx, event.dispatchCtx)
+				}
+			}
+		}
 		result := event.EventResults[call.HandlerID]
 		result.Event, result.Handler = event, h
 		ctx = context.WithValue(ctx, handlerExecutionContextKey{}, result)
@@ -345,12 +356,18 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 		return
 	}
 	s.retrackTTL(bus)
-	var reply coreReply
+	operation := map[string]any{"type": "emit_event", "bus_id": bus.ID, "event": event}
 	if active := bus.locks.currentHandler().result; active != nil && event.EventParentID != nil && *event.EventParentID == active.EventID {
-		reply = s.must(map[string]any{"type": "emit_child", "invocation_id": active.Event.invocationID, "event": event})
-	} else {
-		reply = s.must(map[string]any{"type": "emit_event", "bus_id": bus.ID, "event": event})
+		operation = map[string]any{"type": "emit_child", "invocation_id": active.Event.invocationID, "event": event}
 	}
+	// WaitInvocation can beat the emit reply on another goroutine. Bind
+	// before submitting, and never send Go context values over IPC.
+	if event.dispatchCtx != nil {
+		token := newUUIDv7String()
+		bindEvent(token, event)
+		operation["dispatch_context"] = token
+	}
+	reply := s.must(operation)
 	event.Bus = bus
 	event.EventPath = append(event.EventPath, bus.Label())
 	event.EventPendingBusCount++

@@ -91,6 +91,7 @@ fn register(host: &Arc<Session>, bus_id: &str, name: &str) -> String {
 fn emit(host: &Arc<Session>, bus_id: &str) -> String {
     let Reply::EventEmitted { event_id, .. } = host
         .dispatch(Request::EmitEvent {
+            dispatch_context: None,
             integer_fields: vec![],
             bus_id: bus_id.into(),
             event: json!({"event_type":"PyTsIntResultEvent","event_result_type":{"type":"integer"},
@@ -181,6 +182,7 @@ fn multiple_hosts_reference_one_event_on_an_attached_bus() {
     assert_eq!(event["event_status"], "started");
     assert!(other.dispatch(get()).is_err());
     let duplicate = Request::EmitEvent {
+        dispatch_context: None,
         integer_fields: vec![],
         bus_id: id,
         event: json!({

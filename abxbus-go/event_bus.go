@@ -587,6 +587,16 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 	}
 	original_event := event
 	if b.session != nil {
+		if ctx == nil {
+			ctx = b.locks.currentHandler().dispatch
+		}
+		if ctx != nil {
+			event.mu.Lock()
+			if event.dispatchCtx == nil {
+				event.dispatchCtx = ctx
+			}
+			event.mu.Unlock()
+		}
 		b.session.emit(b, event)
 		return event
 	}
@@ -1641,6 +1651,17 @@ func (b *EventBus) IsIdleAndQueueEmpty() bool {
 }
 
 func (b *EventBus) ToJSON() ([]byte, error) {
+	// Hydrating a remote history resolves handler references under b.mu.
+	// Never hold that mutex over the transport request or acquire it twice.
+	history := b.EventHistory.Values()
+	var pending []string
+	if b.session != nil && b.session.ctx.Err() == nil {
+		reply, err := b.session.call(map[string]any{"type": "pending_event_queue", "bus_id": b.ID, "ids_only": true})
+		if err != nil {
+			return nil, err
+		}
+		pending = reply.EventIDs
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -1719,7 +1740,7 @@ func (b *EventBus) ToJSON() ([]byte, error) {
 	}
 
 	eventHistoryJSONEntries := []jsonObjectEntry{}
-	for _, event := range b.EventHistory.Values() {
+	for _, event := range history {
 		eventHistoryJSONEntries = append(eventHistoryJSONEntries, jsonObjectEntry{key: event.EventID, value: event})
 	}
 	eventHistoryJSON, err := marshalOrderedObject(eventHistoryJSONEntries)
@@ -1727,7 +1748,9 @@ func (b *EventBus) ToJSON() ([]byte, error) {
 		return nil, err
 	}
 
-	pending := b.pendingEventQueue.ids()
+	if pending == nil {
+		pending = b.pendingEventQueue.ids()
+	}
 	return marshalOrderedObject([]jsonObjectEntry{
 		{key: "id", value: b.ID},
 		{key: "name", value: b.Name},

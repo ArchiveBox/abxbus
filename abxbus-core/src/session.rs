@@ -514,6 +514,7 @@ impl<S: EventStore + 'static> Session<S> {
                 payload["event_results"] = serde_json::json!({(handler_id.clone()): value});
             }
             return Ok(Reply::InvokeHandler {
+                dispatch_context: event.dispatch_context.get().cloned(),
                 integer_fields: event.integer_fields.get().cloned().unwrap_or_default(),
                 invocation_id: id,
                 handle: event.handle(),
@@ -710,12 +711,16 @@ impl<S: EventStore + 'static> Session<S> {
                 Ok(Reply::Ok)
             }
             Request::EmitEvent {
+                dispatch_context,
                 bus_id,
                 event,
                 integer_fields,
             } => {
                 let bus = self.bus(&bus_id)?;
                 let event = BaseEvent::from_host(event)?;
+                if let Some(context) = dispatch_context {
+                    let _ = event.dispatch_context.set(context);
+                }
                 if !integer_fields.is_empty() {
                     let _ = event.integer_fields.set(integer_fields);
                 }
@@ -728,11 +733,15 @@ impl<S: EventStore + 'static> Session<S> {
                 Ok(state.emitted(event_id, event))
             }
             Request::EmitChild {
+                dispatch_context,
                 invocation_id,
                 event,
                 integer_fields,
             } => {
                 let child = BaseEvent::from_host(event)?;
+                if let Some(context) = dispatch_context {
+                    let _ = child.dispatch_context.set(context);
+                }
                 if !integer_fields.is_empty() {
                     let _ = child.integer_fields.set(integer_fields);
                 }
@@ -773,6 +782,28 @@ impl<S: EventStore + 'static> Session<S> {
                 pruned_results: HashMap::new(),
                 event: self.snapshot(self.event(&event_id)?.as_ref()),
             }),
+            Request::PendingEventQueue { bus_id, ids_only } => {
+                let pending = self.bus(&bus_id)?.pending_events();
+                // Snapshot references under the queue lock, serialize after
+                // releasing it so inspection never stalls a queue jump.
+                let event_ids = pending
+                    .iter()
+                    .map(|e| e.inner.lock().event_id.clone())
+                    .collect();
+                let mut handles = Vec::new();
+                let mut events = Vec::new();
+                if !ids_only {
+                    for event in pending {
+                        handles.push(event.handle());
+                        events.push(self.snapshot(&event));
+                    }
+                }
+                Ok(Reply::EventHistory {
+                    event_ids,
+                    handles,
+                    events,
+                })
+            }
             Request::EventHistory {
                 bus_id,
                 event_id,

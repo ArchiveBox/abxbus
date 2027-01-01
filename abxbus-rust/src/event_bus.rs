@@ -1031,6 +1031,11 @@ impl EventBus {
         self.runtime.events.lock().get(event_id).cloned()
     }
 
+    #[doc(hidden)]
+    pub fn pending_events(&self) -> Vec<Arc<BaseEvent>> {
+        self.runtime.queue.lock().iter().cloned().collect()
+    }
+
     pub fn is_idle_and_queue_empty(&self) -> bool {
         let queue_empty = self.runtime.queue.lock().is_empty();
         let no_active = self.runtime.active_event_ids.lock().is_empty();
@@ -1154,7 +1159,20 @@ impl EventBus {
         }
 
         let mut pending_event_queue = Vec::new();
-        for event in self.runtime.queue.lock().iter() {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            let crate::protocol::CoreToHostMessage::EventHistory { event_ids, .. } = host
+                .request_sync(crate::protocol::HostToCoreMessage::PendingEventQueue {
+                    bus_id: self.id.clone(),
+                    ids_only: true,
+                })
+                .expect("pending_event_queue")
+            else {
+                unreachable!()
+            };
+            pending_event_queue.extend(event_ids.into_iter().map(Value::String));
+        }
+        for event in self.pending_events() {
             let event_id = event.inner.lock().event_id.clone();
             if !event_history.contains_key(&event_id) {
                 event_history.insert(event_id.clone(), event.to_json_value());
@@ -1183,9 +1201,29 @@ impl EventBus {
         })
     }
 
-    pub fn log_tree(&self) -> String {
+    fn history_snapshot(&self) -> (HashMap<String, Arc<BaseEvent>>, VecDeque<String>) {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            // Use one ordered daemon snapshot. The local callback runtime
+            // does not own or mirror the shared bus's history.
+            let mut events = HashMap::new();
+            let mut order = VecDeque::new();
+            for (id, record) in host.history(&self.id) {
+                order.push_back(id.clone());
+                events.insert(
+                    id,
+                    BaseEvent::try_from_json_value(record).expect("event_history"),
+                );
+            }
+            return (events, order);
+        }
         let events = self.runtime.events.lock().clone();
         let history_order = self.runtime.history_order.lock().clone();
+        (events, history_order)
+    }
+
+    pub fn log_tree(&self) -> String {
+        let (events, history_order) = self.history_snapshot();
         let mut children_by_parent: HashMap<String, Vec<Arc<BaseEvent>>> = HashMap::new();
         for event in events.values() {
             let parent_id = event.inner.lock().event_parent_id.clone();
@@ -1888,7 +1926,7 @@ impl EventBus {
             );
             return Ok((event, pruned));
         }
-        let event = self.enqueue_base_with_relation(event, false, child, Some(&mut pruned));
+        let event = self.enqueue_base_with_relation(event, false, child, Some(&mut pruned))?;
         Ok((event, pruned))
     }
 
@@ -1907,6 +1945,7 @@ impl EventBus {
         queue_jump: bool,
     ) -> Arc<BaseEvent> {
         self.enqueue_base_with_relation(event, queue_jump, false, None)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     pub(crate) fn enqueue_child_base(&self, event: Arc<BaseEvent>) -> Arc<BaseEvent> {
@@ -1919,6 +1958,7 @@ impl EventBus {
         queue_jump: bool,
     ) -> Arc<BaseEvent> {
         self.enqueue_base_with_relation(event, queue_jump, true, None)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     fn validate_event_execution_timeout_fields(event: &BaseEvent) {
@@ -1948,17 +1988,16 @@ impl EventBus {
         queue_jump: bool,
         track_child: bool,
         pruned: Option<&mut HashMap<String, Vec<String>>>,
-    ) -> Arc<BaseEvent> {
+    ) -> Result<Arc<BaseEvent>, String> {
         self.raise_if_terminal_destroyed();
         if Self::current_handler_context_is_stale() {
-            return event;
+            return Ok(event);
         }
         Self::validate_event_execution_timeout_fields(&event);
         #[cfg(all(unix, feature = "tachyon"))]
         if let Some(host) = &self.transport {
-            host.emit(self, &event, track_child, queue_jump)
-                .expect("emit_event");
-            return event;
+            host.emit(self, &event, track_child, queue_jump)?;
+            return Ok(event);
         }
         let current_handler_context = Self::current_handler_context();
         let emitted_from_active_handler =
@@ -1988,7 +2027,7 @@ impl EventBus {
                 .history_order
                 .lock()
                 .retain(|id| id != &event_id);
-            return event;
+            return Ok(event);
         }
         if already_in_event_path {
             if should_skip_handler_execution {
@@ -1996,15 +2035,17 @@ impl EventBus {
                 self.notify_find_waiters(event.clone());
                 self.settle_skipped_handler_execution(&event, 0);
             }
-            return event;
+            return Ok(event);
         }
         event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
 
         if !self.register_in_history(event.clone(), pruned) {
-            panic!(
+            // Backpressure is an expected protocol rejection. Keep panic
+            // behavior only at the infallible public Rust emit boundary.
+            return Err(format!(
                 "EventBus history limit reached: max_history_size={} and max_history_drop=false",
                 self.runtime.max_history_size.unwrap_or(0)
-            );
+            ));
         }
 
         {
@@ -2056,7 +2097,7 @@ impl EventBus {
         if should_skip_handler_execution {
             self.notify_find_waiters(event.clone());
             self.settle_skipped_handler_execution(&event, 1);
-            return event;
+            return Ok(event);
         }
 
         let event_concurrency = event
@@ -2081,7 +2122,7 @@ impl EventBus {
         // lock manager until the last handler or queue jump releases it.
         self.ensure_loop_started();
         self.runtime.queue_notify.notify(1);
-        event
+        Ok(event)
     }
 
     fn pause_current_handler_queue_jumps(&self) {
