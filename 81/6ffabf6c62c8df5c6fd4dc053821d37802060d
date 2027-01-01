@@ -1,0 +1,83 @@
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_d6e8c436ec9e60 151-154,164,168-169,171
+  s_13875c652141e9::t_b7a793ecfea291 122
+abxbus-ts/src/EventBus.ts
+  s_13875c652141e9::t_3f62ac4e33095c 277-278
+  s_13875c652141e9::t_6d697ba6d10af2 279-285
+abxbus-core/tests/handler.mjs
+  s_13875c652141e9::t_d6e8c436ec9e60 25
+abxbus-core/examples/handler.rs
+  s_13875c652141e9::t_5a0bb1c4375d72 1-23,27-29,40-46,59,61-64,68-70
+  s_13875c652141e9::t_aa14334b4f21ee 24-26,30-39,47-58,60,65-67
+abxbus-ts/src/BaseEvent.ts
+  s_13875c652141e9::t_3f62ac4e33095c 1159-1161,1538,1814,1824
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_8657e50359dd7f 639-646,654-656,990-999,1027-1032,1481-1488,1719-1722,1724-1727,1870-1871,2765-2781,2844-2846,3092-3099
+  s_13875c652141e9::t_3f62ac4e33095c 715
+  s_13875c652141e9::t_72ad85f5a62564 12-14
+  s_13875c652141e9::t_3f048d8d49ef44 271-272,626-638,714,934-937,1703-1708,1717-1718,1723,1728-1729,1868-1869,1872-1873,3090-3091,3100
+  s_13875c652141e9::t_5a0bb1c4375d72 989,1000-1002,1026,1033,2764,2782,2843
+abxbus-core/src/session.rs
+  s_13875c652141e9::t_3f048d8d49ef44 71
+abxbus-ts/src/EventResult.ts
+  s_13875c652141e9::t_3f62ac4e33095c 478
+abxbus-core/tests/handler.go
+  s_13875c652141e9::t_d6e8c436ec9e60 52
+abxbus-core/src/tachyon.rs
+  s_13875c652141e9::t_aa14334b4f21ee 2-3,8,15-16
+  s_13875c652141e9::t_f76ee45c98f991 5-6,62
+abxbus-rust/src/base_event.rs
+  s_13875c652141e9::t_3f048d8d49ef44 406-411,495-500
+abxbus-rust/src/lib.rs
+  s_13875c652141e9::t_8657e50359dd7f 14
+  s_13875c652141e9::t_e9f6b4cd12937d 11-12,15-16
+abxbus-rust/src/protocol.rs
+  s_13875c652141e9::t_e9f6b4cd12937d 1
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_e9f6b4cd12937d 7,240-244
+  s_8416677980e302::t_b4885bcfe6d72e 245-246
+abxbus-rust/src/tachyon.rs
+  s_13875c652141e9::t_22587e4cf6b244 3-8,10-233,235-252,254
+  s_13875c652141e9::t_8657e50359dd7f 1-2,234,253
+  s_13875c652141e9::t_3f048d8d49ef44 9
+abxbus-core/Cargo.toml
+  s_13875c652141e9::t_5a0bb1c4375d72 21
+  s_13875c652141e9::t_e9f6b4cd12937d 28
+  s_13875c652141e9::t_d6e8c436ec9e60 19-20,22-23
+abxbus-rust/src/shared.rs
+  s_13875c652141e9::t_72ad85f5a62564 1-15,35-36,59,67,72-75,109-110,113,121,127-128,130-133,137,139-143,158-160,183-185,187,189,196,201-203,217-219,231-232,239,241,245-248,262-268
+  s_13875c652141e9::t_8657e50359dd7f 16-34,41-46,48-58,60-66,68-71,78-94,96-108,111-112,114-120,122-126,129,134-136,138,144-157,161-182,186,188,190-195,197-200,204-216,220-230,233-238,240,242-244,249-261
+  s_13875c652141e9::t_5a0bb1c4375d72 37-40,47,76-77,95
+.github/workflows/test_rust.yaml
+  s_13875c652141e9::t_d6e8c436ec9e60 99
+abxbus-rust/Cargo.toml
+  s_13875c652141e9::t_e9f6b4cd12937d 12-19
+abxbus-core/Cargo.lock
+  s_13875c652141e9::t_08cdec80225081 18,20,24,721-726
+abxbus-rust/Cargo.lock
+  s_13875c652141e9::t_f68d3c9ee2ab50 18,20,24,67-86,115-124,144-154,209-214,348-353,403-411,436-445,467-482,532-547,610-634,709-714,755-774
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "816ffabf6c62c8df5c6fd4dc053821d37802060d",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_8416677980e302": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c49f-15a8-77f2-a3e0-aab440e165cc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
