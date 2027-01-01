@@ -154,6 +154,7 @@ def test_shared_dispatch(runtime: str):
     suites = (
         'base_event',
         'event_handler',
+        'shutdown_idle_wait' if runtime in ('python', 'rust') else 'eventbus_shutdown',
         'eventbus_forwarding',
         'eventbus_dispatch_parent_tracking',
         'event_handler_first',
@@ -193,7 +194,7 @@ def test_shared_dispatch(runtime: str):
             tests = re.findall(r'^func (Test\w+)\(', source, re.MULTILINE)
             assert tests, suite
             names.extend(tests)
-        args = ['go', 'test', '-count=1', '-v', '-run', '^(' + '|'.join(names) + ')$', './tests']
+        args = ['go', 'test', '-count=1', '-v', '-run', '^(TestDestroy.*|' + '|'.join(names) + ')$', './tests']
     else:
         args = ['cargo', 'test', '--locked', '--features', 'tachyon']
         for suite in suites:
@@ -203,6 +204,16 @@ def test_shared_dispatch(runtime: str):
         assert 'listening' in daemon.stdout.readline()
         env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
         subprocess.run(args, cwd=cwd, env=env, check=True)
+        # The terminal-state cases live in the general EventBus files.
+        # Run them on the same daemon after the focused suites detach.
+        if runtime == 'rust':
+            subprocess.run([*args[:5], '--test', 'test_eventbus', 'test_destroy'], cwd=cwd, env=env, check=True)
+        elif runtime == 'ts':
+            subprocess.run(
+                [*args[:4], '--expose-gc', '--test-name-pattern=destroy', 'tests/EventBus.test.ts'], cwd=cwd, env=env, check=True
+            )
+        elif runtime == 'python':
+            subprocess.run([*args[:3], 'tests/test_eventbus.py', '-k', 'destroy'], cwd=cwd, env=env, check=True)
 
 
 async def test_python_typescript_go_rust_tachyon():
@@ -422,6 +433,41 @@ async def test_shared_event_bus():
         finally:
             await bus.destroy()
         assert peer('event_history', bus_id=bus_id, ids_only=True)['event_ids'] == [parent.event_id]
+
+
+@pytest.mark.parametrize('predicate', [False, True])
+async def test_shared_destroy_preserves_history(predicate: bool):
+    with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
+        path = Path(tmp) / 'abxbus'
+        daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert daemon.stdout is not None and 'listening' in daemon.stdout.readline()
+        peer = stack.enter_context(connect(path))
+        bus_id = peer('register_bus', name='Shared')['bus_id']
+        bus = shared_bus(path, 'Shared')
+        retained = await bus.emit(PyTsIntResultEvent(value=7, label='parent')).wait(timeout=5)
+        inspected = asyncio.Event()
+
+        def where(event: PyTsIntResultEvent) -> bool:
+            inspected.set()
+            return event.label == 'child'
+
+        if predicate:
+            waiting = asyncio.create_task(bus.find(PyTsIntResultEvent, where=where, past=True, future=True))
+            await asyncio.wait_for(inspected.wait(), timeout=5)
+        else:
+            waiting = asyncio.create_task(bus.find(PyTsIntResultEvent, past=False, future=True))
+            await asyncio.sleep(0)
+        # The synchronous history read shares the ordered connection. It
+        # cannot return until the daemon has admitted the preceding search.
+        assert retained.event_id in bus.event_history
+        assert peer('find_waiter_count', bus_id=bus_id)['count'] == 1
+        await bus.destroy(clear=False)
+        assert await asyncio.wait_for(waiting, timeout=5) is None
+        assert bus.event_history[retained.event_id] is retained
+        assert peer('find_waiter_count', bus_id=bus_id)['count'] == 0
+        await bus.destroy()
+        assert not bus.event_history
+        assert peer('event_history', bus_id=bus_id, ids_only=True)['event_ids'] == [retained.event_id]
 
 
 async def test_shared_forwarded_first_result():

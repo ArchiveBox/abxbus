@@ -2197,7 +2197,7 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 		b.handlers = map[string]*EventHandler{}
 		b.handlersByKey = map[string][]string{}
 		// Disconnecting this host must not erase the history of its peers.
-		if b.session == nil {
+		if b.session == nil || b.session.ctx.Err() != nil {
 			b.EventHistory.Clear()
 		}
 		dispatchCall("abxbus_clear_ttl", b.locks.id)
@@ -2209,6 +2209,18 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 	b.pendingEventQueue.clear()
 	b.mu.Unlock()
 	if b.session != nil {
+		// Only a terminal bus may own a detached history. Read once
+		// before disconnecting, outside b.mu (decoding resolves handlers).
+		if !clear {
+			history := b.EventHistory
+			events := history.Values()
+			history.mu.Lock()
+			history.order = events
+			for _, event := range events {
+				history.events[event.EventID] = event
+			}
+			history.mu.Unlock()
+		}
 		b.session.cancel()
 		_, _ = b.session.call(map[string]any{"type": "close_session"})
 	}

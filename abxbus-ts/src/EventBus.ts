@@ -1069,6 +1069,7 @@ export class EventBus {
     where_or_options: ((event: T) => boolean) | FindOptions<T> = {},
     maybe_options: FindOptions<T> = {}
   ): Promise<T | null> {
+    this._raiseIfDestroyed()
     const where = typeof where_or_options === 'function' ? where_or_options : () => true
     const options = typeof where_or_options === 'function' ? maybe_options : where_or_options
     if (this._session && typeof where_or_options !== 'function') {

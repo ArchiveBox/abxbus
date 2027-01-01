@@ -966,12 +966,24 @@ impl EventBus {
     }
 
     pub fn destroy_with_options(&self, options: DestroyOptions) {
+        let first = self.runtime.runloop.lock().destroy();
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.transport.as_ref().filter(|_| first) {
+            // Only retain a local snapshot after the host has become
+            // terminal. Disconnecting must not clear other peers' history.
+            if !options.clear {
+                let mut events = self.runtime.events.lock();
+                let mut order = self.runtime.history_order.lock();
+                for (id, record) in host.history(&self.id) {
+                    order.push_back(id.clone());
+                    events.insert(id, BaseEvent::from_json_value(record));
+                }
+            }
             let _ = host.request_sync(crate::protocol::HostToCoreMessage::CloseSession);
         }
-        self.runtime.runloop.lock().destroy();
-        self.unregister_instance();
+        if first {
+            self.unregister_instance();
+        }
         self.clear_runtime_state(options.clear);
         self.runtime.queue_notify.notify(usize::MAX);
     }
@@ -1027,9 +1039,16 @@ impl EventBus {
         self.runtime.max_history_drop
     }
 
+    #[cfg(all(unix, feature = "tachyon"))]
+    fn active_transport(&self) -> Option<&crate::tachyon::TachyonTransport> {
+        self.transport
+            .as_deref()
+            .filter(|_| !self.runtime.runloop.lock().destroyed())
+    }
+
     pub fn event_history_size(&self) -> usize {
         #[cfg(all(unix, feature = "tachyon"))]
-        if self.transport.is_some() {
+        if self.active_transport().is_some() {
             return self.event_history_ids().len();
         }
         self.runtime.history_order.lock().len()
@@ -1040,7 +1059,7 @@ impl EventBus {
     #[doc(hidden)]
     pub fn event_by_id(&self, event_id: &str) -> Option<Arc<BaseEvent>> {
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             let crate::protocol::CoreToHostMessage::EventSnapshot { event, .. } = host
                 .request_sync(crate::protocol::HostToCoreMessage::GetEvent {
                     event_id: event_id.into(),
@@ -1078,7 +1097,7 @@ impl EventBus {
 
     pub fn runtime_payload_for_test(&self) -> HashMap<String, Arc<BaseEvent>> {
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             return host
                 .history(&self.id)
                 .into_iter()
@@ -1094,7 +1113,7 @@ impl EventBus {
 
     pub fn event_history_ids(&self) -> Vec<String> {
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             let crate::protocol::CoreToHostMessage::EventHistory { event_ids, .. } = host
                 .request_sync(crate::protocol::HostToCoreMessage::EventHistory {
                     bus_id: self.id.clone(),
@@ -1118,7 +1137,7 @@ impl EventBus {
     #[doc(hidden)]
     pub fn find_waiter_count(&self) -> usize {
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             use crate::protocol::{CoreToHostMessage as Reply, HostToCoreMessage as Request};
             let Reply::FindWaiterCount { count } = host
                 .request_sync(Request::FindWaiterCount {
@@ -1174,7 +1193,7 @@ impl EventBus {
 
         let mut event_history = Map::new();
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             event_history.extend(host.history(&self.id));
         }
         let events = self.runtime.events.lock().clone();
@@ -1186,7 +1205,7 @@ impl EventBus {
 
         let mut pending_event_queue = Vec::new();
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             let crate::protocol::CoreToHostMessage::EventHistory { event_ids, .. } = host
                 .request_sync(crate::protocol::HostToCoreMessage::PendingEventQueue {
                     bus_id: self.id.clone(),
@@ -1229,7 +1248,7 @@ impl EventBus {
 
     fn history_snapshot(&self) -> (HashMap<String, Arc<BaseEvent>>, VecDeque<String>) {
         #[cfg(all(unix, feature = "tachyon"))]
-        if let Some(host) = &self.transport {
+        if let Some(host) = self.active_transport() {
             // Use one ordered daemon snapshot. The local callback runtime
             // does not own or mirror the shared bus's history.
             let mut events = HashMap::new();

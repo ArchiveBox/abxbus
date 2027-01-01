@@ -260,7 +260,7 @@ export class Session {
     })
     if (!this.listening) {
       this.listening = true
-      void this.listen()
+      Session.listen(new WeakRef(this))
     }
   }
 
@@ -284,20 +284,26 @@ export class Session {
     }
   }
 
-  private async listen(): Promise<void> {
-    try {
-      while (!this.closed) {
-        await new Promise<void>((resolve, reject) => {
-          this.transport.waitInvocationReady((error) => (error ? reject(error) : resolve()))
-        })
-        this.receive()
+  private static listen(ref: WeakRef<Session>): void {
+    // A native ready callback can wait forever. Capturing the session in
+    // an async frame here would keep the bus and its socket alive forever.
+    // Active invocations and explicit waits hold their own strong references.
+    const ready = (error: Error | null): void => {
+      const session = ref.deref()
+      if (!session) return
+      try {
+        if (error) throw error
+        if (session.closed) return
+        session.receive()
+        session.transport.waitInvocationReady(ready)
+      } catch (cause) {
+        for (const result of session.calls.values()) {
+          session.abort(result, cause instanceof Error ? cause : new Error(String(cause)))
+        }
+        session.closed = true
       }
-    } catch (error) {
-      for (const result of this.calls.values()) {
-        this.abort(result, error instanceof Error ? error : new Error(String(error)))
-      }
-      this.closed = true
     }
+    ref.deref()?.transport.waitInvocationReady(ready)
   }
 
   private abort(result: EventResult, cause: Error): void {

@@ -583,10 +583,22 @@ impl<S: EventStore + 'static> Session<S> {
         if self.state.lock().closed {
             return Err("session closed".into());
         }
+        // Destroy resolves already-admitted searches and idle waits even
+        // when another host keeps the bus alive. New requests and interrupted
+        // event deliveries must still report the closed connection.
+        let empty_list = matches!(request, Request::Filter { .. } | Request::NextMatch { .. });
+        let find = matches!(request, Request::Find { .. });
+        let idle = matches!(request, Request::WaitBusIdle { .. });
         let operation = self.apply(request);
         futures::pin_mut!(operation);
         match select(operation, closed).await {
             Either::Left((reply, _)) => reply,
+            Either::Right(_) if empty_list => Ok(self.event_list(&[])),
+            Either::Right(_) if find => Ok(Reply::EventSnapshot {
+                pruned_results: HashMap::new(),
+                event: serde_json::Value::Null,
+            }),
+            Either::Right(_) if idle => Ok(Reply::BusIdle { idle: true }),
             Either::Right(_) => Err("session closed".into()),
         }
     }
