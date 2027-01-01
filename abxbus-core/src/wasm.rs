@@ -715,13 +715,35 @@ pub extern "C" fn abxbus_is_paused(id: u32) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_dispatch_new(parallel: u32, first: u32, count: u32) -> u32 {
+pub extern "C" fn abxbus_dispatch_new(
+    mode: u32,
+    default_mode: u32,
+    completion: u32,
+    default_completion: u32,
+    count: u32,
+) -> u32 {
+    use types::EventHandlerCompletionMode::*;
+    let parse = |value| match value {
+        1 => Some(All),
+        2 => Some(First),
+        _ => None,
+    };
     DISPATCHES.with_borrow_mut(|entries| {
         insert(
             entries,
-            HandlerDispatch::new(parallel != 0, first != 0, count as usize),
+            HandlerDispatch::new(
+                abxbus_parallel_handlers(mode, default_mode),
+                parse(completion),
+                parse(default_completion).unwrap_or(All),
+                count as usize,
+            ),
         )
     })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_dispatch_first(id: u32) -> bool {
+    DISPATCHES.with_borrow(|(_, entries)| entries[&id].first())
 }
 
 #[no_mangle]

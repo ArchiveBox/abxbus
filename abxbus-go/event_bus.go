@@ -1211,16 +1211,13 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	if len(handlers) == 0 {
 		return nil
 	}
-	completion := e.EventHandlerCompletion
-	if completion == "" {
-		completion = bus.EventHandlerCompletion
-	}
-	parallel := dispatchCall("abxbus_parallel_handlers", handlerMode(e.EventHandlerConcurrency), handlerMode(bus.EventHandlerConcurrency))
-	first := completion == EventHandlerCompletionFirst
-	id := uint64(uint32(dispatchCall("abxbus_dispatch_new", uint64(parallel), flag(first), uint64(len(handlers)))))
+	id := uint64(uint32(dispatchCall("abxbus_dispatch_new",
+		handlerMode(e.EventHandlerConcurrency), handlerMode(bus.EventHandlerConcurrency),
+		completionMode(e.EventHandlerCompletion), completionMode(bus.EventHandlerCompletion), uint64(len(handlers)))))
 	defer dispatchCall("abxbus_dispatch_free", id)
 	action := dispatchCall("abxbus_dispatch_start", id)
 	if action >= 0 {
+		first := dispatchCall("abxbus_dispatch_first", id) != 0
 		for action >= 0 {
 			i := action
 			if err := runSingleHandler(ctx, bus, e, handlers[i], results[i], signalFirstHandlerStarted, false, timeout); err != nil {
@@ -1273,7 +1270,7 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 		case <-ctx.Done():
 			return ctx.Err()
 		case done := <-outcomes:
-			if action == dispatchRace && finishDispatch(id, first, done.result) == dispatchCancel {
+			if action == dispatchRace && finishDispatch(id, true, done.result) == dispatchCancel {
 				e.cancelRemainingHandlers(bus, results)
 				return nil
 			}

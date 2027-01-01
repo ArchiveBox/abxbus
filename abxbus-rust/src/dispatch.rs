@@ -2,7 +2,10 @@
 //! crosses this boundary: the host reports the validated outcome of a call.
 //! A first-result *wait* never changes which handlers may run.
 
-use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode, EventResultStatus};
+use crate::types::{
+    EventConcurrencyMode, EventHandlerCompletionMode, EventHandlerConcurrencyMode,
+    EventResultStatus,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -669,13 +672,25 @@ pub struct HandlerDispatch {
 }
 
 impl HandlerDispatch {
-    pub fn new(parallel: bool, first: bool, total: usize) -> Self {
+    pub fn new(
+        parallel: bool,
+        completion: Option<EventHandlerCompletionMode>,
+        default: EventHandlerCompletionMode,
+        total: usize,
+    ) -> Self {
+        // Only the event and bus settings control cancellation. A waiter
+        // may leave after the first result without changing this dispatch.
+        let first = completion.unwrap_or(default) == EventHandlerCompletionMode::First;
         Self {
             parallel,
             first,
             total,
             completed: 0,
         }
+    }
+
+    pub fn first(&self) -> bool {
+        self.first
     }
 
     pub fn start(&self) -> Dispatch {

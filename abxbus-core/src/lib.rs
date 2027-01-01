@@ -926,8 +926,6 @@ mod _core {
         abxbus::dispatch::abxbus_default_result_include(completed, has_value, error, forwarded)
     }
 
-    #[pyfunction]
-    #[pyo3(signature = (event, default))]
     fn parallel_handlers(event: Option<&str>, default: &str) -> bool {
         use abxbus::EventHandlerConcurrencyMode::*;
         let mode = |value: &str| {
@@ -1279,10 +1277,27 @@ mod _core {
     #[pymethods]
     impl HandlerDispatch {
         #[new]
-        fn new(parallel: bool, first: bool, count: usize) -> Self {
+        #[pyo3(signature = (mode, default_mode, completion, default_completion, count))]
+        fn new(
+            mode: Option<&str>,
+            default_mode: &str,
+            completion: Option<&str>,
+            default_completion: &str,
+            count: usize,
+        ) -> Self {
+            use abxbus::EventHandlerCompletionMode::*;
+            let parse = |value: &str| if value == "first" { First } else { All };
             Self(abxbus::dispatch::HandlerDispatch::new(
-                parallel, first, count,
+                parallel_handlers(mode, default_mode),
+                completion.map(parse),
+                parse(default_completion),
+                count,
             ))
+        }
+
+        #[getter]
+        fn first(&self) -> bool {
+            self.0.first()
         }
 
         fn start(&self) -> i32 {

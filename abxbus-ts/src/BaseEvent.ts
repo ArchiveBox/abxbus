@@ -23,6 +23,11 @@ import { core } from './core.js'
 const RACE = -3
 const CANCEL = -4
 
+// Zero leaves the override unset so Rust can select the bus default.
+function modeIndex<T extends string>(modes: readonly T[], mode: T | null | undefined): number {
+  return mode == null ? 0 : modes.indexOf(mode) + 1
+}
+
 const RESERVED_USER_EVENT_FIELDS = new Set([
   'bus',
   'emit',
@@ -1188,12 +1193,17 @@ export class BaseEvent {
     if (pending_results.length === 0) {
       return
     }
-    const parallel = parallelHandlers(original.event_handler_concurrency, this.event_bus?.event_handler_concurrency)
-    const first = (original.event_handler_completion ?? this.event_bus?.event_handler_completion) === 'first'
-    const dispatch = core.abxbus_dispatch_new(parallel, first, pending_results.length)
+    const dispatch = core.abxbus_dispatch_new(
+      modeIndex(EVENT_HANDLER_CONCURRENCY_MODES, original.event_handler_concurrency),
+      modeIndex(EVENT_HANDLER_CONCURRENCY_MODES, this.event_bus?.event_handler_concurrency),
+      modeIndex(EVENT_HANDLER_COMPLETION_MODES, original.event_handler_completion),
+      modeIndex(EVENT_HANDLER_COMPLETION_MODES, this.event_bus?.event_handler_completion),
+      pending_results.length
+    )
     try {
       let action = core.abxbus_dispatch_start(dispatch)
       if (action >= 0) {
+        const first = Boolean(core.abxbus_dispatch_first(dispatch))
         while (action >= 0) {
           const entry = pending_results[action]
           await this._runHandlerWithLock(original, entry, event_timeout)

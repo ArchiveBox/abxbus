@@ -3488,16 +3488,22 @@ impl EventBus {
                 .collect()
         };
 
-        let parallel = crate::dispatch::parallel_handlers(
-            event.inner.lock().event_handler_concurrency,
-            self.event_handler_concurrency,
-        );
-        let handler_completion = self.handler_completion_for_event(&event);
+        let mut dispatch = {
+            let inner = event.inner.lock();
+            HandlerDispatch::new(
+                crate::dispatch::parallel_handlers(
+                    inner.event_handler_concurrency,
+                    self.event_handler_concurrency,
+                ),
+                inner.event_handler_completion,
+                self.event_handler_completion,
+                handlers.len(),
+            )
+        };
 
         self.create_pending_handler_results(&event, &handlers, event_timeout);
 
-        let first = handler_completion == EventHandlerCompletionMode::First;
-        let mut dispatch = HandlerDispatch::new(parallel, first, handlers.len());
+        let first = dispatch.first();
         match dispatch.start() {
             Dispatch::Complete => {}
             Dispatch::Cancel | Dispatch::Wait => unreachable!("no outcome before invocation"),
@@ -3729,14 +3735,6 @@ impl EventBus {
             event_handler_timeout,
             event_timeout,
         )
-    }
-
-    fn handler_completion_for_event(&self, event: &Arc<BaseEvent>) -> EventHandlerCompletionMode {
-        event
-            .inner
-            .lock()
-            .event_handler_completion
-            .unwrap_or(self.event_handler_completion)
     }
 
     fn included_result(event: &Arc<BaseEvent>, handler_id: &str) -> bool {

@@ -37,8 +37,8 @@ var dispatchModule, dispatchMemory = func() (map[string]api.Function, api.Memory
 var wasmMemory sync.Mutex
 
 func lockCall(name string, args ...uint64) uint64 {
-	// The parent-completion check takes four independent facts.
-	var stack [4]uint64
+	// CallWithStack needs space for the widest export (abxbus_dispatch_new).
+	var stack [5]uint64
 	copy(stack[:], args)
 	if err := dispatchModule[name].CallWithStack(context.Background(), stack[:]); err != nil {
 		panic(err)
@@ -310,6 +310,17 @@ func (l *LockManager) popDue(now float64) (string, bool) {
 		panic("invalid event id buffer")
 	}
 	return string(key), true
+}
+
+func completionMode(mode EventHandlerCompletionMode) uint64 {
+	switch mode {
+	case EventHandlerCompletionAll:
+		return 1
+	case EventHandlerCompletionFirst:
+		return 2
+	default:
+		return 0
+	}
 }
 
 func finishDispatch(id uint64, first bool, completed *EventResult) int32 {

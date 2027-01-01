@@ -38,9 +38,12 @@ pub enum EventResultStatus {
     Error,
 }
 
-#[cfg(not(abxbus_dispatch))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(abxbus_dispatch),
+    derive(Serialize, Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum EventHandlerCompletionMode {
     All,
     First,

@@ -1482,9 +1482,14 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             for pending_result in pending_results.values():
                 await eventbus.on_event_result_change(self, pending_result, EventStatus.PENDING)
 
-        first = (self.event_handler_completion or eventbus.event_handler_completion) == EventHandlerCompletionMode.FIRST
-        parallel = _core.parallel_handlers(self.event_handler_concurrency, eventbus.event_handler_concurrency)
-        dispatch = _core.HandlerDispatch(parallel, first, len(applicable_handlers))
+        dispatch = _core.HandlerDispatch(
+            self.event_handler_concurrency,
+            eventbus.event_handler_concurrency,
+            self.event_handler_completion,
+            eventbus.event_handler_completion,
+            len(applicable_handlers),
+        )
+        first = dispatch.first
         action = dispatch.start()
         run = eventbus._run_handler  # pyright: ignore[reportPrivateUsage]
         if action >= 0:
