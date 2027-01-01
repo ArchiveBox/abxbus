@@ -443,36 +443,7 @@ func (b *EventBus) OnEventName(event_pattern string, handler_name string, handle
 }
 
 func (b *EventBus) registerHandler(event_pattern string, handler_name string, normalizedHandler EventHandlerCallable, options *EventHandler) *EventHandler {
-	h := NewEventHandler(b.Name, b.ID, event_pattern, handler_name, normalizedHandler)
-	explicitID := false
-	if options != nil {
-		if options.ID != "" {
-			h.ID = options.ID
-			explicitID = true
-		}
-		if options.HandlerName != "" {
-			h.HandlerName = options.HandlerName
-		}
-		if options.HandlerRegisteredAt != "" {
-			h.HandlerRegisteredAt = options.HandlerRegisteredAt
-		}
-		if options.HandlerTimeout != nil && *options.HandlerTimeout < 0 {
-			panic("handler_timeout must be >= 0 or nil")
-		}
-		if options.HandlerSlowTimeout != nil && *options.HandlerSlowTimeout < 0 {
-			panic("handler_slow_timeout must be >= 0 or nil")
-		}
-		if options.HandlerResultTTL != nil && *options.HandlerResultTTL < -1 {
-			panic("handler_result_ttl must be >= -1 or nil")
-		}
-		h.HandlerTimeout = options.HandlerTimeout
-		h.HandlerSlowTimeout = options.HandlerSlowTimeout
-		h.HandlerResultTTL = options.HandlerResultTTL
-		h.HandlerFilePath = options.HandlerFilePath
-	}
-	if !explicitID && options != nil && (options.HandlerName != "" || options.HandlerRegisteredAt != "" || options.HandlerFilePath != nil) {
-		h.ID = ComputeHandlerID(b.ID, h.HandlerName, h.HandlerFilePath, h.HandlerRegisteredAt, event_pattern)
-	}
+	h := newEventHandler(b.Name, b.ID, event_pattern, handler_name, normalizedHandler, options)
 	b.mu.Lock()
 	_, registered := b.handlers[h.ID]
 	if b.session != nil && !registered {
@@ -777,6 +748,9 @@ func (b *EventBus) trimEventHistory(includeTTL bool) {
 	// but it must only remove due candidates. Retracking first keeps runtime
 	// TTL edits observable without storing serialized TTL state on the event.
 	b.retrackCompletedHistoryTTLDeadlines()
+	if dispatchCall("abxbus_has_deadlines", b.locks.id) == 0 {
+		return
+	}
 	now := float64(time.Now().UnixNano()) / float64(time.Second)
 	for {
 		id, due := b.locks.popDue(now)

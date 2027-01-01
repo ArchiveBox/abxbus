@@ -25,7 +25,6 @@ import {
 import type { EventBusMiddleware, EventBusMiddlewareCtor, EventBusMiddlewareInput } from './EventBusMiddleware.js'
 import { logTree } from './logging.js'
 import { v7 as uuidv7 } from 'uuid'
-import { monotonicDatetime } from './helpers.js'
 
 import { normalizeEventPattern } from './types.js'
 import type { EventClass, EventHandlerCallable, EventPattern, FilterOptions, FindOptions, UntypedEventHandlerFunction } from './types.js'
@@ -535,6 +534,7 @@ export class EventBus {
         if (event.event_status === 'completed') this._trackEventTTLDeadline(event)
       }
     }
+    if (!this.locks._hasDeadlines()) return
     const now = Date.now() / 1000
     for (;;) {
       const event_id = this.locks._popDue(now)
@@ -897,7 +897,9 @@ export class EventBus {
     const handler_entry = new EventHandler({
       handler: handler as EventHandlerCallable,
       handler_name,
-      handler_registered_at: monotonicDatetime(),
+      // The constructor normalizes a supplied stamp and generates one when
+      // absent. Avoid sending a just-generated timestamp back through WASM.
+      handler_registered_at: options.handler_registered_at!,
       event_pattern: normalized_key,
       eventbus_name: this.name,
       eventbus_id: this.id,

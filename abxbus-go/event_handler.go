@@ -68,17 +68,40 @@ type EventHandlerAbortedError struct {
 func (e *EventHandlerAbortedError) Error() string { return e.Message }
 
 func NewEventHandler(eventbus_name, eventbus_id, event_pattern, handler_name string, handler EventHandlerCallable) *EventHandler {
-	registered := monotonicDatetime()
-	id := ComputeHandlerID(eventbus_id, handler_name, nil, registered, event_pattern)
-	return &EventHandler{
-		ID:                  id,
-		EventBusName:        eventbus_name,
-		EventBusID:          eventbus_id,
-		EventPattern:        event_pattern,
-		HandlerName:         handler_name,
-		HandlerRegisteredAt: registered,
-		handler:             handler,
+	return newEventHandler(eventbus_name, eventbus_id, event_pattern, handler_name, handler, nil)
+}
+
+func newEventHandler(busName, busID, pattern, name string, handler EventHandlerCallable, options *EventHandler) *EventHandler {
+	h := &EventHandler{EventBusName: busName, EventBusID: busID, EventPattern: pattern, HandlerName: name, handler: handler}
+	if options != nil {
+		if options.HandlerName != "" {
+			h.HandlerName = options.HandlerName
+		}
+		if options.HandlerTimeout != nil && *options.HandlerTimeout < 0 {
+			panic("handler_timeout must be >= 0 or nil")
+		}
+		if options.HandlerSlowTimeout != nil && *options.HandlerSlowTimeout < 0 {
+			panic("handler_slow_timeout must be >= 0 or nil")
+		}
+		if options.HandlerResultTTL != nil && *options.HandlerResultTTL < -1 {
+			panic("handler_result_ttl must be >= -1 or nil")
+		}
+		h.ID = options.ID
+		h.HandlerRegisteredAt = options.HandlerRegisteredAt
+		h.HandlerTimeout = options.HandlerTimeout
+		h.HandlerSlowTimeout = options.HandlerSlowTimeout
+		h.HandlerResultTTL = options.HandlerResultTTL
+		h.HandlerFilePath = options.HandlerFilePath
 	}
+	// The final metadata is the UUID seed. Computing it before applying
+	// options hashes the wrong seed or discards the generated ID entirely.
+	if h.HandlerRegisteredAt == "" {
+		h.HandlerRegisteredAt = monotonicDatetime()
+	}
+	if h.ID == "" {
+		h.ID = ComputeHandlerID(busID, h.HandlerName, h.HandlerFilePath, h.HandlerRegisteredAt, pattern)
+	}
+	return h
 }
 
 func EventHandlerFromJSON(data []byte, handler EventHandlerCallable) (*EventHandler, error) {

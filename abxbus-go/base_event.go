@@ -960,8 +960,9 @@ func (e *BaseEvent) eventResultWithContext(ctx context.Context, options ...*Even
 		include = defaultEventResultInclude
 	}
 	for _, result := range e.sortedEventResults() {
-		if include(result.Result, result) {
-			return result.Result, nil
+		_, value, _, _ := result.snapshot()
+		if include(value, result) {
+			return value, nil
 		}
 	}
 	if opts.RaiseIfNone {
@@ -989,8 +990,9 @@ func (e *BaseEvent) eventResultsListWithContext(ctx context.Context, options ...
 	results := e.sortedEventResults()
 	out := make([]any, 0, len(results))
 	for _, result := range results {
-		if include(result.Result, result) {
-			out = append(out, result.Result)
+		_, value, _, _ := result.snapshot()
+		if include(value, result) {
+			out = append(out, value)
 		}
 	}
 	if opts.RaiseIfNone && len(out) == 0 {
@@ -1023,7 +1025,24 @@ func optionalBoolOption(value any, name string, defaultValue bool) bool {
 
 func (e *BaseEvent) ensureResultsReady(ctx context.Context, firstResult bool) error {
 	status := e.status()
-	if status == "completed" || e.hasAnySettledResult() {
+	if status == "completed" {
+		return nil
+	}
+	// Read statuses once. An event can complete between two separate
+	// scans for settled and pending results.
+	settled, pending := false, false
+	for _, result := range e.eventResultsSnapshot() {
+		state, _, _, _ := result.snapshot()
+		if state == EventResultCompleted || state == EventResultError {
+			settled = true
+		} else {
+			pending = true
+		}
+		if settled && pending {
+			break
+		}
+	}
+	if dispatchCall("abxbus_results_ready", flag(status == "started"), flag(firstResult), flag(settled), flag(pending)) != 0 {
 		return nil
 	}
 	if status == "started" {
@@ -1047,12 +1066,13 @@ func (e *BaseEvent) raiseResultErrorsIfNeeded(options *resolvedEventResultOption
 	}
 	handlerErrs := make([]error, 0)
 	for _, result := range e.sortedEventResults() {
-		if result.Status == EventResultError {
-			handlerErrs = append(handlerErrs, errors.New(toErrorString(result.Error)))
+		status, value, failure, _ := result.snapshot()
+		if status == EventResultError {
+			handlerErrs = append(handlerErrs, errors.New(toErrorString(failure)))
 			continue
 		}
-		if result.Status == EventResultCompleted {
-			if err := e.validateResultValue(result.Result); err != nil {
+		if status == EventResultCompleted {
+			if err := e.validateResultValue(value); err != nil {
 				handlerErrs = append(handlerErrs, err)
 			}
 		}
@@ -1064,16 +1084,6 @@ func (e *BaseEvent) raiseResultErrorsIfNeeded(options *resolvedEventResultOption
 		return &EventHandlerErrors{EventType: e.EventType, EventID: e.EventID, Errors: handlerErrs}
 	}
 	return nil
-}
-
-func (e *BaseEvent) hasAnySettledResult() bool {
-	for _, result := range e.sortedEventResults() {
-		status, _, _, _ := result.snapshot()
-		if status == EventResultCompleted || status == EventResultError {
-			return true
-		}
-	}
-	return false
 }
 
 func (e *BaseEvent) hasValidResult(include func(result any, event_result *EventResult) bool) bool {

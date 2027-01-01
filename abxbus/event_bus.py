@@ -209,8 +209,6 @@ class EventBus:
     find_waiters: set[_FindWaiter]
     _lock_for_event_bus_serial: ReentrantLock
     locks: LockManagerProtocol
-    _ttl_backfill_policy: _core.TTLBackfillPolicy
-    _history_changes_since_trim: int
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -328,8 +326,6 @@ class EventBus:
         self.locks = LockManager()
         self._parallel_event_tasks = set()
         self._pending_middleware_tasks = set()
-        self._ttl_backfill_policy = _core.TTLBackfillPolicy()
-        self._history_changes_since_trim = 0
         try:
             self.event_concurrency = EventConcurrencyMode(event_concurrency or EventConcurrencyMode.BUS_SERIAL)
         except ValueError as exc:
@@ -798,8 +794,7 @@ class EventBus:
         for middleware in self.middlewares:
             await middleware.on_event_change(self, event, status)
         if status == EventStatus.COMPLETED:
-            self._history_changes_since_trim += 1
-            self._trim_event_history_if_needed(include_ttl=False)
+            self._trim_event_history_if_needed(include_ttl=False, changed=True)
 
     async def on_event_result_change(self, event: BaseEvent[Any], event_result: EventResult[Any], status: EventStatus) -> None:
         if not self.middlewares:
@@ -1229,7 +1224,8 @@ class EventBus:
                 f'Event.event_path must be a list of EventBus labels BusName#abcd, got: {event.event_path}'
             )
 
-        self._trim_event_history_if_needed(include_ttl=False)
+        if self.event_history.max_history_size is not None:
+            self._trim_event_history_if_needed(include_ttl=False)
 
         # NOTE:
         # emit() is intentionally synchronous and runs on the same event-loop
@@ -1262,8 +1258,6 @@ class EventBus:
             self.event_history.pop(event.event_id, None)
             self._on_history_removed(event)
             return event
-        if not already_in_history:
-            self._history_changes_since_trim += 1
         if should_skip_handler_execution:
             self.event_history[event.event_id] = event
             self._resolve_find_waiters(event)
@@ -1272,7 +1266,7 @@ class EventBus:
                 event.event_pending_bus_count += 1
                 pending_bus_count_decrement = 1
             self._settle_skipped_handler_execution(event, pending_bus_count_decrement)
-            self._trim_event_history_if_needed()
+            self._trim_event_history_if_needed(changed=not already_in_history)
             return event
 
         # Put event in queue synchronously using put_nowait
@@ -1297,7 +1291,7 @@ class EventBus:
                     asyncio.get_running_loop().call_soon(
                         self._start_parallel_event_task_from_queue, event, context=contextvars.Context()
                     )
-                self._trim_event_history_if_needed()
+                self._trim_event_history_if_needed(changed=not already_in_history)
                 if logger.isEnabledFor(logging.INFO):
                     logger.info(
                         '🗣️ %s.emit(%s) ➡️ %s#%s (#%d %s)',
@@ -1316,21 +1310,6 @@ class EventBus:
                 raise  # could also block indefinitely until queue has space, but dont drop silently or delete events
         else:
             logger.warning('⚠️ %s.emit() called but event_queue is None! Event not queued: %s', self, event.event_type)
-
-        # Note: We do NOT pre-create EventResults here anymore.
-        # EventResults are created only when handlers actually start executing.
-        # This avoids "orphaned" pending results for handlers that get filtered out later.
-
-        # Amortize cleanup work by trimming only after a soft overage; this keeps
-        # hot emit fast under large naive floods while still bounding memory.
-        if (
-            self.event_history.max_history_size is not None
-            and self.event_history.max_history_size > 0
-            and self.event_history.max_history_drop
-        ):
-            soft_limit = max(self.event_history.max_history_size, int(self.event_history.max_history_size * 1.2))
-            if len(self.event_history) > soft_limit:
-                self._trim_event_history_if_needed()
 
         return event
 
@@ -2121,7 +2100,7 @@ class EventBus:
         self._runloop.track_ttl(event_id, deadline)
 
     def _retrack_completed_history_ttl_deadlines(self) -> None:
-        if not self._ttl_backfill_policy.changed(self.event_ttl, self.event_result_ttl):
+        if not self._runloop.ttl_changed(self.event_ttl, self.event_result_ttl):
             return
         # Completion and event-level TTL changes update their own deadlines.
         # Only a changed bus/handler policy needs to revisit existing history.
@@ -2139,30 +2118,16 @@ class EventBus:
                         child for child in parent_result.event_children if child.event_id != event.event_id
                     ]
 
-    def _trim_event_history_if_needed(self, *, include_ttl: bool = True) -> None:
-        if self.event_history.max_history_size is not None and (
-            self.event_history.max_history_size == 0
-            or (
-                self.event_history.max_history_size > 0
-                and self.event_history.max_history_drop
-                and len(self.event_history) > self.event_history.max_history_size
-                # Batch additions and completions to amortize the full ancestry
-                # pass during pending floods. Flush the final batch when drained.
-                and (
-                    self._history_changes_since_trim >= max(1, len(self.event_history) // 10)
-                    or (
-                        self._history_changes_since_trim > 0
-                        and not self.in_flight_event_ids
-                        and (self.pending_event_queue is None or self.pending_event_queue.qsize() == 0)
-                    )
-                )
-            )
+    def _trim_event_history_if_needed(self, *, include_ttl: bool = True, changed: bool = False) -> None:
+        history = self.event_history
+        if history.max_history_size is not None and self._runloop.trim_history(
+            history.max_history_size,
+            history.max_history_drop,
+            len(history),
+            changed,
+            not self.in_flight_event_ids and (self.pending_event_queue is None or self.pending_event_queue.qsize() == 0),
         ):
-            self.event_history.trim_event_history(
-                on_remove=self._on_history_removed,
-                owner_label=str(self),
-            )
-            self._history_changes_since_trim = 0
+            history.trim_event_history(on_remove=self._on_history_removed, owner_label=str(self))
         if not include_ttl:
             return
 
@@ -2170,6 +2135,8 @@ class EventBus:
         # but it must only remove due candidates. Retracking first keeps runtime
         # TTL edits observable without storing serialized TTL state on the event.
         self._retrack_completed_history_ttl_deadlines()
+        if not self._runloop.has_deadlines():
+            return
         now = datetime.now(UTC).timestamp()
         while (event_id := self._runloop.pop_due(now)) is not None:
             event = self.event_history.get(event_id)

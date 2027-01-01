@@ -2779,6 +2779,9 @@ impl EventBus {
         // but it must only remove due candidates. Retracking first keeps runtime
         // TTL edits observable without storing serialized TTL state on the event.
         self.retrack_completed_history_ttl_deadlines();
+        if self.runtime.ttl_deadlines.lock().is_empty() {
+            return;
+        }
         let now = Self::now_epoch_seconds();
         loop {
             // Drop the queue lock before reading history or rescheduling the event.

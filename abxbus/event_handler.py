@@ -5,10 +5,11 @@ from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FunctionType, MethodType
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypeAlias, cast, overload, runtime_checkable
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, ValidatorFunctionWrapHandler, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, GetPydanticSchema, field_validator, model_validator
+from pydantic_core import core_schema
 from typing_extensions import TypeVar
 
 from abxbus import _core
@@ -245,7 +246,17 @@ class EventHandler(BaseModel):
     )
 
     id: str = ''
-    handler: EventHandlerCallable | None = Field(default=None, exclude=True, repr=False)
+    # Both protocols only require __call__. Keep native functions on
+    # pydantic-core's instance check and the structural check for other
+    # callable objects, without a Python wrap validator per registration.
+    handler: Annotated[
+        EventHandlerCallable | None,
+        GetPydanticSchema(
+            lambda tp, schema: core_schema.union_schema(
+                [core_schema.is_instance_schema((FunctionType, MethodType)), schema(tp)], mode='left_to_right'
+            )
+        ),
+    ] = Field(default=None, exclude=True, repr=False)
     handler_name: str = 'anonymous'
     handler_file_path: str | None = None
     handler_timeout: float | None = Field(default=None, ge=0)
@@ -277,16 +288,6 @@ class EventHandler(BaseModel):
                             'handler_result_ttl': self.handler_result_ttl,
                         },
                     )
-
-    @field_validator('handler', mode='wrap')
-    @classmethod
-    def _validate_handler(cls, value: Any, validate: ValidatorFunctionWrapHandler) -> Any:
-        # Both runtime protocols require only __call__. Native functions and
-        # bound methods always supply it, including coroutine functions. Keep
-        # structural validation for user-defined objects and serialized data.
-        if type(value) is FunctionType or type(value) is MethodType:
-            return value
-        return validate(value)
 
     @field_validator('handler_name', mode='before')
     @classmethod
@@ -324,6 +325,9 @@ class EventHandler(BaseModel):
         if type(handler) is FunctionType:
             # __qualname__ identifies class members; the live __name__ is
             # authoritative for renamed closures and module functions.
+            owner = handler.__qualname__.rpartition('.')[0]
+            if not owner or owner.endswith('<locals>'):
+                return f'{handler.__module__}.{handler.__name__}'
             return _defined_class_method_name(handler) or f'{handler.__module__}.{handler.__name__}'
         assert hasattr(handler, '__name__'), f'Handler {handler} has no __name__ attribute!'
         if inspect.ismethod(handler):

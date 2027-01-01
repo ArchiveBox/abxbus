@@ -223,8 +223,12 @@ export class LockManager {
     }
   }
 
+  _hasDeadlines(): boolean {
+    return Boolean(core.abxbus_has_deadlines(this.id))
+  }
+
   _trackTTL(event_id: string, deadline: number | null): void {
-    if (deadline === null && !core.abxbus_has_deadlines(this.id)) return
+    if (deadline === null && !this._hasDeadlines()) return
     transferEventID(event_id)
     if (deadline === null) core.abxbus_untrack_ttl(this.id)
     else core.abxbus_track_ttl(this.id, deadline)

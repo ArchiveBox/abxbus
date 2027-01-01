@@ -31,6 +31,8 @@ mod _core {
     struct Runloop {
         state: abxbus::dispatch::Runloop,
         deadlines: abxbus::dispatch::TTLDeadlines,
+        ttl: abxbus::dispatch::TTLBackfillPolicy,
+        history_changes: usize,
         #[pyo3(get)]
         in_flight: Py<PySet>,
         #[pyo3(get)]
@@ -46,6 +48,8 @@ mod _core {
             Ok(Self {
                 state: Default::default(),
                 deadlines: Default::default(),
+                ttl: Default::default(),
+                history_changes: 0,
                 in_flight: PySet::empty(py)?.unbind(),
                 processing: PySet::empty(py)?.unbind(),
                 find_waiters: PySet::empty(py)?.unbind(),
@@ -65,6 +69,37 @@ mod _core {
             Ok(())
         }
 
+        #[pyo3(signature = (limit, drop, size, changed, drained))]
+        fn trim_history(
+            &mut self,
+            limit: Option<isize>,
+            drop: bool,
+            size: usize,
+            changed: bool,
+            drained: bool,
+        ) -> bool {
+            let Some(limit) = limit else { return false };
+            self.history_changes += usize::from(changed);
+            // During a pending flood, an ancestry walk per event would be
+            // quadratic. Flush the final partial batch when the bus drains.
+            let trim = limit == 0
+                || (limit > 0
+                    && drop
+                    && size > limit as usize
+                    && self.history_changes > 0
+                    && (drained || self.history_changes >= size / 10));
+            if trim {
+                self.history_changes = 0;
+            }
+            trim
+        }
+        #[pyo3(signature = (event, result))]
+        fn ttl_changed(&mut self, event: Option<f64>, result: Option<f64>) -> bool {
+            self.ttl.changed(event, result)
+        }
+        fn has_deadlines(&self) -> bool {
+            !self.deadlines.is_empty()
+        }
         fn track_ttl(&mut self, id: &str, deadline: f64) {
             self.deadlines.schedule(id.as_bytes(), deadline);
         }
@@ -870,23 +905,6 @@ mod _core {
     #[pyo3(signature = (slow, timeout))]
     fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {
         abxbus::dispatch::should_warn(slow.unwrap_or_default(), timeout.unwrap_or_default())
-    }
-
-    #[pyclass]
-    #[derive(Default)]
-    struct TTLBackfillPolicy(abxbus::dispatch::TTLBackfillPolicy);
-
-    #[pymethods]
-    impl TTLBackfillPolicy {
-        #[new]
-        fn new() -> Self {
-            Self::default()
-        }
-
-        #[pyo3(signature = (event, result))]
-        fn changed(&mut self, event: Option<f64>, result: Option<f64>) -> bool {
-            self.0.changed(event, result)
-        }
     }
 
     #[pyfunction]

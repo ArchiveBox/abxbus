@@ -366,6 +366,19 @@ pub extern "C" fn abxbus_completion_ready(force: bool, pending: bool, blocked: b
     force || !(pending || blocked)
 }
 
+// A published subset is readable while siblings still run. Between the
+// last return and completion, list readers need the completion barrier;
+// first-result readers must not delay the remaining work.
+#[no_mangle]
+pub extern "C" fn abxbus_results_ready(
+    started: bool,
+    first: bool,
+    settled: bool,
+    pending: bool,
+) -> bool {
+    settled && (!started || first || pending)
+}
+
 // Python and JS observe assignments to live handler TTLs. A change can
 // affect multiple histories (forwarding), so each bus consumes it once.
 // Ordinary registration and dispatch never walk the handler registry.
