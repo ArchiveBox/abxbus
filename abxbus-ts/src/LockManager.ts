@@ -38,6 +38,7 @@ export type EventHandlerCompletionMode = (typeof EVENT_HANDLER_COMPLETION_MODES)
 // ─── AsyncLock ───────────────────────────────────────────────────────────────
 
 const lockHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_free(id))
+const pauseHandles = new FinalizationRegistry<number>((id) => core.abxbus_pauses_free(id))
 
 export class AsyncLock {
   size: number
@@ -184,8 +185,8 @@ export class LockManager {
   private auto_schedule_idle_checks: boolean
 
   readonly bus_event_lock: AsyncLock // Per-bus event lock; created with LockManager and never swapped.
-  private pause_depth: number // Re-entrant pause counter; increments on _requestRunloopPause, decrements on release.
-  private pause_waiters: Array<() => void> // Resolvers for _waitUntilRunloopResumed; drained when pause_depth hits 0.
+  private readonly pauses = core.abxbus_pauses_new()
+  private resumed?: Deferred<void>
   private active_handler_results: EventResult[] // Stack of active handler results for "inside handler" detection.
 
   private idle_waiters: Array<(became_idle: boolean) => void> // Resolvers waiting for stable idle; cleared when idle confirmed.
@@ -197,8 +198,7 @@ export class LockManager {
     this.auto_schedule_idle_checks = options.auto_schedule_idle_checks ?? true
     this.bus_event_lock = new AsyncLock(1) // used for the bus-serial concurrency mode
 
-    this.pause_depth = 0
-    this.pause_waiters = []
+    pauseHandles.register(this, this.pauses)
     this.active_handler_results = []
 
     this.idle_waiters = []
@@ -206,39 +206,25 @@ export class LockManager {
     this.idle_check_streak = 0
   }
 
-  // Low-level runloop pause: increments a re-entrant counter and returns a release
-  // function. Used for broad, bus-scoped pauses during queue-jump across buses.
   _requestRunloopPause(): () => void {
-    this.pause_depth += 1
-    let released = false
+    const token = core.abxbus_request_runloop_pause(this.pauses)
     return () => {
-      if (released) {
-        return
-      }
-      released = true
-      this.pause_depth = Math.max(0, this.pause_depth - 1)
-      if (this.pause_depth !== 0) {
-        return
-      }
-      const waiters = this.pause_waiters
-      this.pause_waiters = []
-      for (const resolve of waiters) {
-        resolve()
+      if (core.abxbus_release_runloop_pause(this.pauses, token)) {
+        this.resumed?.resolve()
+        this.resumed = undefined
       }
     }
   }
 
   _waitUntilRunloopResumed(): Promise<void> {
-    if (this.pause_depth === 0) {
-      return Promise.resolve()
-    }
-    return new Promise((resolve) => {
-      this.pause_waiters.push(resolve)
-    })
+    if (!this._isPaused()) return Promise.resolve()
+    // The same wakeup reaches all waiters on the last release.
+    this.resumed ??= withResolvers<void>()
+    return this.resumed.promise
   }
 
   _isPaused(): boolean {
-    return this.pause_depth > 0
+    return Boolean(core.abxbus_is_paused(this.pauses))
   }
 
   async _runWithHandlerDispatchContext<T>(result: EventResult, fn: () => Promise<T>): Promise<T> {
@@ -407,8 +393,9 @@ export class LockManager {
   // Reset all state to initial values
   clear(): void {
     const idle_waiters = this.idle_waiters
-    this.pause_depth = 0
-    this.pause_waiters = []
+    core.abxbus_pauses_clear(this.pauses)
+    this.resumed?.resolve()
+    this.resumed = undefined
     this.active_handler_results = []
     this.idle_waiters = []
     this.idle_check_pending = false

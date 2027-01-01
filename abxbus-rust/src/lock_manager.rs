@@ -9,7 +9,7 @@ use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 use crate::{
     base_event::BaseEvent,
-    dispatch::AsyncLockState,
+    dispatch::{AsyncLockState, RunloopPauses},
     event_bus::EventBus,
     event_result::EventResult,
     types::{EventConcurrencyMode, EventHandlerConcurrencyMode},
@@ -368,7 +368,7 @@ impl Drop for ReentrantContextMark<'_> {
 #[derive(Default)]
 pub struct LockManager {
     locks: Mutex<HashMap<String, Arc<ReentrantLock>>>,
-    pause_depth: StdMutex<usize>,
+    pauses: StdMutex<RunloopPauses>,
     pause_cvar: Condvar,
 }
 
@@ -383,6 +383,8 @@ impl LockManager {
 
     pub fn clear(&self) {
         self.locks.lock().clear();
+        self.pauses.lock().expect("pauses").clear();
+        self.pause_cvar.notify_all();
     }
 
     pub fn get_lock_for_event(
@@ -423,23 +425,27 @@ impl LockManager {
     }
 
     pub fn request_runloop_pause(&self) -> RunloopPauseGuard<'_> {
-        let mut pause_depth = self.pause_depth.lock().expect("pause depth");
-        *pause_depth += 1;
         RunloopPauseGuard {
             manager: self,
-            released: false,
+            token: self.pauses.lock().expect("pauses").request(),
+        }
+    }
+
+    fn release_runloop_pause(&self, token: u32) {
+        if self.pauses.lock().expect("pauses").release(token) {
+            self.pause_cvar.notify_all();
         }
     }
 
     pub fn wait_until_runloop_resumed(&self) {
-        let mut pause_depth = self.pause_depth.lock().expect("pause depth");
-        while *pause_depth > 0 {
-            pause_depth = self.pause_cvar.wait(pause_depth).expect("pause depth");
+        let mut pauses = self.pauses.lock().expect("pauses");
+        while pauses.is_paused() {
+            pauses = self.pause_cvar.wait(pauses).expect("pauses");
         }
     }
 
     pub fn is_paused(&self) -> bool {
-        *self.pause_depth.lock().expect("pause depth") > 0
+        self.pauses.lock().expect("pauses").is_paused()
     }
 
     pub fn wait_for_idle(
@@ -469,19 +475,14 @@ impl LockManager {
 
 pub struct RunloopPauseGuard<'a> {
     manager: &'a LockManager,
-    released: bool,
+    token: u32,
 }
 
 impl RunloopPauseGuard<'_> {
     pub fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        let mut pause_depth = self.manager.pause_depth.lock().expect("pause depth");
-        *pause_depth = pause_depth.saturating_sub(1);
-        if *pause_depth == 0 {
-            self.manager.pause_cvar.notify_all();
+        if self.token != 0 {
+            self.manager
+                .release_runloop_pause(std::mem::take(&mut self.token));
         }
     }
 }
@@ -494,7 +495,7 @@ impl Drop for RunloopPauseGuard<'_> {
 
 pub struct OwnedRunloopPauseGuard {
     manager: Arc<LockManager>,
-    released: bool,
+    token: u32,
 }
 
 impl OwnedRunloopPauseGuard {
@@ -503,14 +504,9 @@ impl OwnedRunloopPauseGuard {
     }
 
     pub fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        let mut pause_depth = self.manager.pause_depth.lock().expect("pause depth");
-        *pause_depth = pause_depth.saturating_sub(1);
-        if *pause_depth == 0 {
-            self.manager.pause_cvar.notify_all();
+        if self.token != 0 {
+            self.manager
+                .release_runloop_pause(std::mem::take(&mut self.token));
         }
     }
 }
@@ -523,11 +519,9 @@ impl Drop for OwnedRunloopPauseGuard {
 
 impl LockManager {
     pub fn request_owned_runloop_pause(self: &Arc<Self>) -> OwnedRunloopPauseGuard {
-        let mut pause_depth = self.pause_depth.lock().expect("pause depth");
-        *pause_depth += 1;
         OwnedRunloopPauseGuard {
             manager: self.clone(),
-            released: false,
+            token: self.pauses.lock().expect("pauses").request(),
         }
     }
 }

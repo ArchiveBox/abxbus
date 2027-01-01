@@ -98,9 +98,8 @@ type LockManager struct {
 
 	bus_event_lock *AsyncLock
 
-	pause_mu      sync.Mutex
-	pause_depth   int
-	pause_waiters []chan struct{}
+	pauses  uint64
+	resumed chan struct{}
 
 	active_mu               sync.Mutex
 	active_handler_result   []*EventResult
@@ -115,13 +114,23 @@ type LockManager struct {
 }
 
 func NewLockManager(bus *EventBus) *LockManager {
-	return &LockManager{
+	wasmMemory.Lock()
+	id := lockCall("abxbus_pauses_new")
+	wasmMemory.Unlock()
+	l := &LockManager{
+		pauses:               id,
 		bus:                  bus,
 		bus_event_lock:       NewAsyncLock(1),
 		active_handler_by_g:  map[uint64][]*EventResult{},
 		active_dispatch_by_g: map[uint64][]context.Context{},
 		active_context_by_g:  map[uint64][]context.Context{},
 	}
+	runtime.AddCleanup(l, func(id uint64) {
+		wasmMemory.Lock()
+		lockCall("abxbus_pauses_free", id)
+		wasmMemory.Unlock()
+	}, id)
+	return l
 }
 
 func (l *LockManager) getLockForEvent(event *BaseEvent) *AsyncLock {
@@ -140,44 +149,47 @@ func (l *LockManager) getLockForEvent(event *BaseEvent) *AsyncLock {
 }
 
 func (l *LockManager) requestRunloopPause() func() {
-	l.pause_mu.Lock()
-	l.pause_depth++
-	l.pause_mu.Unlock()
-	released := false
+	wasmMemory.Lock()
+	token := lockCall("abxbus_request_runloop_pause", l.pauses)
+	wasmMemory.Unlock()
 	return func() {
-		l.pause_mu.Lock()
-		defer l.pause_mu.Unlock()
-		if released {
-			return
+		defer runtime.KeepAlive(l)
+		wasmMemory.Lock()
+		if lockCall("abxbus_release_runloop_pause", l.pauses, token) != 0 {
+			l.wakeRunloop()
 		}
-		released = true
-		if l.pause_depth > 0 {
-			l.pause_depth--
-		}
-		if l.pause_depth == 0 {
-			for _, w := range l.pause_waiters {
-				close(w)
-			}
-			l.pause_waiters = nil
-		}
+		wasmMemory.Unlock()
+	}
+}
+
+func (l *LockManager) wakeRunloop() {
+	if l.resumed != nil {
+		close(l.resumed)
+		l.resumed = nil
 	}
 }
 
 func (l *LockManager) isPaused() bool {
-	l.pause_mu.Lock()
-	defer l.pause_mu.Unlock()
-	return l.pause_depth > 0
+	defer runtime.KeepAlive(l)
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	return lockCall("abxbus_is_paused", l.pauses) != 0
 }
 
 func (l *LockManager) waitUntilRunloopResumed(ctx context.Context) error {
-	l.pause_mu.Lock()
-	if l.pause_depth == 0 {
-		l.pause_mu.Unlock()
+	defer runtime.KeepAlive(l)
+	// Subscribe atomically with the Rust check. The channel is only a
+	// broadcast wakeup; cancelled waits leave no per-waiter entries.
+	wasmMemory.Lock()
+	if lockCall("abxbus_is_paused", l.pauses) == 0 {
+		wasmMemory.Unlock()
 		return nil
 	}
-	w := make(chan struct{})
-	l.pause_waiters = append(l.pause_waiters, w)
-	l.pause_mu.Unlock()
+	if l.resumed == nil {
+		l.resumed = make(chan struct{})
+	}
+	w := l.resumed
+	wasmMemory.Unlock()
 	select {
 	case <-w:
 		return nil
@@ -325,14 +337,10 @@ func (l *LockManager) notifyIdleListeners() {
 }
 
 func (l *LockManager) clear() {
-	l.pause_mu.Lock()
-	pauseWaiters := l.pause_waiters
-	l.pause_depth = 0
-	l.pause_waiters = nil
-	l.pause_mu.Unlock()
-	for _, waiter := range pauseWaiters {
-		close(waiter)
-	}
+	wasmMemory.Lock()
+	lockCall("abxbus_pauses_clear", l.pauses)
+	l.wakeRunloop()
+	wasmMemory.Unlock()
 
 	l.active_mu.Lock()
 	l.active_handler_result = nil

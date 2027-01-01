@@ -4,13 +4,14 @@
 #[path = "../../abxbus-rust/src/dispatch.rs"]
 mod dispatch;
 
-use dispatch::{AsyncLockState, HandlerDispatch};
+use dispatch::{AsyncLockState, HandlerDispatch, RunloopPauses};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
+    static PAUSES: RefCell<(u32, BTreeMap<u32, RunloopPauses>)> = const { RefCell::new((0, BTreeMap::new())) };
     static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
     static LOCKS: RefCell<(u32,BTreeMap<u32, AsyncLockState<u32>>)> = const { RefCell::new((0,BTreeMap::new())) };
 }
@@ -23,6 +24,38 @@ fn insert<T>((next, entries): &mut (u32, BTreeMap<u32, T>), value: T) -> u32 {
             return *next;
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_pauses_new() -> u32 {
+    PAUSES.with_borrow_mut(|entries| insert(entries, RunloopPauses::default()))
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_pauses_free(id: u32) {
+    PAUSES.with_borrow_mut(|(_, entries)| {
+        entries.remove(&id);
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_pauses_clear(id: u32) {
+    PAUSES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().clear());
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_request_runloop_pause(id: u32) -> u32 {
+    PAUSES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().request())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_release_runloop_pause(id: u32, token: u32) -> u32 {
+    PAUSES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().release(token) as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_is_paused(id: u32) -> u32 {
+    PAUSES.with_borrow(|(_, entries)| entries[&id].is_paused() as u32)
 }
 
 #[no_mangle]

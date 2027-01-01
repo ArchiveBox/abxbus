@@ -3396,12 +3396,7 @@ impl EventBus {
     }
 
     fn is_winner(result: &EventResult) -> bool {
-        result.status == EventResultStatus::Completed
-            && result.error.is_none()
-            && result
-                .result
-                .as_ref()
-                .is_some_and(|v| !v.is_null() && !BaseEvent::is_base_event_json(v))
+        BaseEvent::default_result_include(result.result.as_ref(), result)
     }
 
     fn winning_handler_id(&self, event: &Arc<BaseEvent>) -> Option<String> {
@@ -3854,6 +3849,11 @@ impl EventBus {
             Ok(value) => {
                 current.status = EventResultStatus::Completed;
                 current.result = Some(value);
+                let included = Self::is_winner(current);
+                drop(inner);
+                if included {
+                    event.result_ready.notify(usize::MAX);
+                }
             }
             Err(error) => {
                 current.status = EventResultStatus::Error;

@@ -2,7 +2,38 @@
 //! crosses this boundary: the host reports the validated outcome of a call.
 //! A first-result *wait* never changes which handlers may run.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+// A pause may outlive the bus being cleared. A counter alone would let a
+// stale release consume a new pause, or a repeated release resume early.
+#[derive(Default)]
+pub struct RunloopPauses {
+    next: u32,
+    active: HashSet<u32>,
+}
+
+impl RunloopPauses {
+    pub fn request(&mut self) -> u32 {
+        loop {
+            self.next = self.next.wrapping_add(1);
+            if self.next != 0 && self.active.insert(self.next) {
+                return self.next;
+            }
+        }
+    }
+
+    pub fn release(&mut self, token: u32) -> bool {
+        self.active.remove(&token) && self.active.is_empty()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.active.clear();
+    }
+}
 
 /// A waiter is a runtime-owned wakeup handle. The core alone orders those
 /// handles and transfers permits, including cancellation after handoff.

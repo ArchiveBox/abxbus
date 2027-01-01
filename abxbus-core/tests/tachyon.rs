@@ -120,6 +120,92 @@ fn emitting_and_handling_on_the_same_connection() {
 }
 
 #[test]
+fn queue_jump_does_not_block_outcomes_on_its_connection() {
+    let (_dir, _daemon, path) = start();
+    let host = TachyonTransport::connect(&path).unwrap();
+    let Reply::BusRegistered { bus_id } = host
+        .request(Request::RegisterBus {
+            name: "CrossRuntime".into(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("no bus")
+    };
+    host.request(Request::RegisterHandler {
+        bus_id: bus_id.clone(),
+        event_pattern: "PyTsIntResultEvent".into(),
+        handler_name: "double".into(),
+        options: Default::default(),
+    })
+    .unwrap();
+    let emit = |value| {
+        let Reply::EventEmitted { event_id } = host
+            .request(Request::EmitEvent {
+                bus_id: bus_id.clone(),
+                event: json!({"event_type":"PyTsIntResultEvent", "value":value})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .unwrap()
+        else {
+            panic!("no event")
+        };
+        event_id
+    };
+    let next = || {
+        let Reply::InvokeHandler {
+            invocation_id,
+            event,
+            ..
+        } = host
+            .request(Request::WaitInvocation { timeout: Some(3.) })
+            .unwrap()
+        else {
+            panic!("no invocation")
+        };
+        (invocation_id, event)
+    };
+    let finish = |invocation_id, result| {
+        host.request(Request::HandlerOutcome {
+            invocation_id,
+            outcome: HandlerOutcome::Completed { result },
+        })
+        .unwrap();
+    };
+    // Hold the serial runloop so only the explicit now() can start the
+    // second event. Its outcome must cross the same connection as the wait.
+    let first = emit(7);
+    let (blocker, event) = next();
+    assert_eq!(event["event_id"], first);
+    let second = emit(8);
+    let wait = host.request_async(Request::AwaitEvent {
+        event_id: second.clone(),
+        options: EventWaitOptions {
+            timeout: Some(3.),
+            ..Default::default()
+        },
+    });
+    let (jump, event) = next();
+    assert_eq!(event["event_id"], second);
+    finish(jump, json!(16));
+    let Reply::EventSnapshot { event } = futures::executor::block_on(wait).unwrap() else {
+        panic!("no event")
+    };
+    assert_eq!(event["event_status"], "completed");
+    finish(blocker, json!(14));
+    assert!(matches!(
+        host.request(Request::WaitBusIdle {
+            bus_id,
+            timeout: Some(3.)
+        })
+        .unwrap(),
+        Reply::BusIdle { idle: true }
+    ));
+}
+
+#[test]
 fn shared_bus_large_event_and_disconnect() {
     let (_dir, daemon, path) = start();
     let connect = || {

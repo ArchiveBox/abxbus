@@ -54,6 +54,7 @@ pub struct BaseEventData {
 pub struct BaseEvent {
     pub inner: Mutex<BaseEventData>,
     pub completed: Event,
+    pub(crate) result_ready: Event,
     runtime_eventbus_id: Mutex<Option<Arc<str>>>,
 }
 
@@ -322,6 +323,7 @@ impl BaseEvent {
                 event_extra_payload: payload,
             }),
             completed: Event::new(),
+            result_ready: Event::new(),
             runtime_eventbus_id: Mutex::new(None),
         }))
     }
@@ -401,50 +403,39 @@ impl BaseEvent {
         if options.timeout.is_some_and(|timeout| timeout < 0.0) {
             return Err("timeout must be >= 0 or None".to_string());
         }
-        if options.first_result {
-            if self.inner.lock().event_status == EventStatus::Completed {
-                return Ok(self.clone());
-            }
-            let event_for_queue_jump = self.clone();
-            let initiating_context =
+        let deadline = options
+            .timeout
+            .filter(|t| *t > 0.0)
+            .map(|t| std::time::Instant::now() + Duration::from_secs_f64(t));
+        if self.inner.lock().event_status != EventStatus::Completed {
+            // The waiting task may itself read the handler's response (for
+            // example on a multiplexed transport). Never block its executor
+            // on the queue jump. A caller timeout does not cancel the work.
+            let context =
                 crate::event_bus::EventBus::mark_blocks_parent_completion_if_awaited(self.clone());
             crate::event_bus::EventBus::spawn_queue_jump_if_waited_with_context(
-                event_for_queue_jump,
-                initiating_context,
+                self.clone(),
+                context,
             );
-            if !self
-                .first_result_or_completion_with_timeout(options.timeout)
-                .await
-            {
-                let event = self.inner.lock();
-                return Err(format!(
-                    "Timed out waiting for {} first result after {:.3}s",
-                    event.event_type,
-                    options.timeout.unwrap_or_default()
-                ));
-            }
-            return Ok(self.clone());
         }
-        let deadline = options.timeout.and_then(|timeout| {
-            if timeout > 0.0 {
-                Some(std::time::Instant::now() + Duration::from_secs_f64(timeout))
-            } else {
-                None
-            }
-        });
-        if crate::event_bus::EventBus::is_inside_handler_context() {
-            crate::event_bus::EventBus::queue_jump_if_waited_from_handler(self.clone());
-        } else {
-            crate::event_bus::EventBus::queue_jump_if_waited(self.clone());
-        }
-
-        if !self.event_completed_with_timeout(options.timeout).await {
+        if !self
+            .wait_for_result(options.first_result, options.timeout)
+            .await
+        {
             let event = self.inner.lock();
+            let target = if options.first_result {
+                "first result"
+            } else {
+                "completion"
+            };
             return Err(format!(
-                "Timed out waiting for {} completion after {:.3}s",
+                "Timed out waiting for {} {target} after {:.3}s",
                 event.event_type,
                 options.timeout.unwrap_or_default()
             ));
+        }
+        if options.first_result {
+            return Ok(self.clone());
         }
 
         let remaining_timeout = if let Some(deadline) = deadline {
@@ -495,12 +486,9 @@ impl BaseEvent {
         if options.timeout.is_some_and(|timeout| timeout < 0.0) {
             return Err("timeout must be >= 0 or None".to_string());
         }
-        let completed = if options.first_result {
-            self.first_result_or_completion_with_timeout(options.timeout)
-                .await
-        } else {
-            self.event_completed_with_timeout(options.timeout).await
-        };
+        let completed = self
+            .wait_for_result(options.first_result, options.timeout)
+            .await;
         if completed {
             Ok(self.clone())
         } else {
@@ -513,73 +501,45 @@ impl BaseEvent {
         }
     }
 
-    async fn wait_for_event_completed(self: &Arc<Self>) {
-        loop {
-            {
-                let event = self.inner.lock();
-                if event.event_status == EventStatus::Completed {
-                    return;
-                }
-            }
-            let listener = self.completed.listen();
-            {
-                let event = self.inner.lock();
-                if event.event_status == EventStatus::Completed {
-                    return;
-                }
-            }
-            listener.await;
-        }
-    }
-
-    async fn event_completed_with_timeout(self: &Arc<Self>, timeout: Option<f64>) -> bool {
-        let Some(timeout) = timeout else {
-            self.wait_for_event_completed().await;
-            return true;
+    async fn wait_for_result(&self, first: bool, timeout: Option<f64>) -> bool {
+        let ready = || {
+            let event = self.inner.lock();
+            event.event_status == EventStatus::Completed
+                || (first
+                    && event
+                        .event_results
+                        .values()
+                        .any(|r| Self::default_result_include(r.result.as_ref(), r)))
         };
-        if timeout <= 0.0 {
-            self.wait_for_event_completed().await;
+        if ready() {
             return true;
         }
-
-        let deadline = std::time::Instant::now() + Duration::from_secs_f64(timeout);
-        loop {
-            {
-                let event = self.inner.lock();
-                if event.event_status == EventStatus::Completed {
-                    return true;
+        // The completion signal is also used to abandon outstanding IPC
+        // invocations. A first result must wake only first-result listeners.
+        let changed = if first {
+            &self.result_ready
+        } else {
+            &self.completed
+        };
+        let wait = async {
+            loop {
+                let listener = changed.listen();
+                if ready() {
+                    break;
                 }
+                listener.await;
             }
-
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return false;
+        };
+        if let Some(seconds) = timeout.filter(|t| *t > 0.0) {
+            futures::pin_mut!(wait);
+            let timer = Delay::new(Duration::from_secs_f64(seconds));
+            match futures::future::select(wait, timer).await {
+                futures::future::Either::Left(_) => true,
+                futures::future::Either::Right(_) => ready(),
             }
-
-            let remaining = deadline.saturating_duration_since(now);
-            Delay::new(remaining.min(Duration::from_millis(1))).await;
-        }
-    }
-
-    async fn first_result_or_completion_with_timeout(
-        self: &Arc<Self>,
-        timeout: Option<f64>,
-    ) -> bool {
-        let deadline = timeout.and_then(|seconds| {
-            if seconds <= 0.0 {
-                None
-            } else {
-                Some(std::time::Instant::now() + Duration::from_secs_f64(seconds))
-            }
-        });
-        loop {
-            if self.has_valid_result() || self.inner.lock().event_status == EventStatus::Completed {
-                return true;
-            }
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                return false;
-            }
-            Delay::new(Duration::from_millis(1)).await;
+        } else {
+            wait.await;
+            true
         }
     }
 
@@ -598,12 +558,6 @@ impl BaseEvent {
                 .map(|_| ());
         }
         Ok(())
-    }
-
-    fn has_valid_result(&self) -> bool {
-        self.ordered_event_results()
-            .iter()
-            .any(|result| Self::default_result_include(result.result.as_ref(), result))
     }
 
     pub async fn event_result(self: &Arc<Self>) -> Result<Option<Value>, String> {
@@ -700,7 +654,10 @@ impl BaseEvent {
         Ok(values)
     }
 
-    fn default_result_include(result: Option<&Value>, event_result: &EventResult) -> bool {
+    pub(crate) fn default_result_include(
+        result: Option<&Value>,
+        event_result: &EventResult,
+    ) -> bool {
         event_result.status == EventResultStatus::Completed
             && event_result.error.is_none()
             && result.is_some_and(|value| !value.is_null() && !Self::is_base_event_json(value))
@@ -721,7 +678,6 @@ impl BaseEvent {
             return Ok(value);
         }
         validate_json_schema_value(&schema, &schema, &value, "$")
-            .map(|_| value.clone())
             .map_err(|error| {
                 let preview = serde_json::to_string(&value)
                     .unwrap_or_else(|_| value.to_string())
@@ -731,7 +687,8 @@ impl BaseEvent {
                 format!(
                     "EventHandlerResultSchemaError: Event handler return value {preview}... did not match event_result_type: {error}"
                 )
-            })
+            })?;
+        Ok(value)
     }
 
     fn sort_fallback_event_results(results: &mut [EventResult]) {
@@ -801,6 +758,7 @@ impl BaseEvent {
 
     pub(crate) fn notify_completed(&self) {
         self.completed.notify(usize::MAX);
+        self.result_ready.notify(usize::MAX);
     }
 
     pub fn event_reset(&self) -> Arc<Self> {
@@ -838,6 +796,7 @@ impl BaseEvent {
         Arc::new(Self {
             inner: Mutex::new(data),
             completed: Event::new(),
+            result_ready: Event::new(),
             runtime_eventbus_id: Mutex::new(None),
         })
     }
@@ -1134,6 +1093,7 @@ impl BaseEvent {
         Ok(Arc::new(Self {
             inner: Mutex::new(parsed),
             completed: Event::new(),
+            result_ready: Event::new(),
             runtime_eventbus_id: Mutex::new(None),
         }))
     }
