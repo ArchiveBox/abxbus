@@ -1,0 +1,25 @@
+abxbus-rust/src/id.rs
+  s_13875c652141e9::t_c6bf7d2a2d10fe 1,21-37
+abxbus-rust/Cargo.toml
+  s_13875c652141e9::t_c6bf7d2a2d10fe 37
+abxbus-core/Cargo.lock
+  s_13875c652141e9::t_d05f01a2aac652 23,966-976
+abxbus-rust/Cargo.lock
+  s_13875c652141e9::t_cc3b147d45a30d 23,694-704
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3ada73fda51a25b6160ef90a94dacec0f8f8dfda",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
