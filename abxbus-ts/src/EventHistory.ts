@@ -262,9 +262,14 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
     for (const event of this._events.values()) {
       if (event.event_parent_id) children.set(event.event_parent_id, (children.get(event.event_parent_id) ?? 0) + 1)
     }
-    const leaves = Array.from(this._events.values())
-      .filter((event) => is_event_complete(event) && !children.get(event.event_id))
-      .map((event) => event.event_id)
+    // Stop once enough leaves exist to absorb the overage, unless a
+    // caller-provided predicate needs to observe the full ordered scan.
+    const leaves: string[] = []
+    const overage = this.size - max_history_size
+    for (const event of this._events.values()) {
+      if (is_event_complete(event) && !children.get(event.event_id)) leaves.push(event.event_id)
+      if (!options.is_event_complete && leaves.length === overage) break
+    }
     let removed_count = 0
     for (let index = 0; index < leaves.length && this.size > max_history_size; index++) {
       const event_id = leaves[index]!

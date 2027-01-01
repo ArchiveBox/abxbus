@@ -4,6 +4,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from typing import Any, Generic, Literal, TypeVar, overload
 
 from .base_event import BaseEvent, UUIDStr
@@ -359,11 +360,14 @@ class EventHistory(dict[UUIDStr, BaseEventT], Generic[BaseEventT]):
         for event in self.values():
             if event.event_parent_id:
                 children[event.event_parent_id] = children.get(event.event_parent_id, 0) + 1
-        leaves = deque(
+        # Only collect as many leaves as can be removed. If there are
+        # fewer, exhaust the scan before considering released parents.
+        eligible = (
             event_id
             for event_id, event in self.items()
             if event.event_status == 'completed' and not children.get(event_id) and event_id not in self._retained
         )
+        leaves = deque(islice(eligible, len(self) - self.max_history_size))
         removed_count = 0
         while leaves and len(self) > self.max_history_size:
             event_id = leaves.popleft()
