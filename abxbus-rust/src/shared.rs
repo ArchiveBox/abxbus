@@ -20,6 +20,13 @@ impl Drop for EventHandle {
     }
 }
 
+fn bind(handle: String, event: &Arc<BaseEvent>) {
+    event.shared_handle.get_or_init(|| {
+        HANDLES.lock().insert(handle.clone(), Arc::downgrade(event));
+        EventHandle(handle)
+    });
+}
+
 fn prune(changes: HashMap<String, Vec<String>>) {
     for (handle, ids) in changes {
         let event = HANDLES.lock().get(&handle).and_then(Weak::upgrade);
@@ -135,31 +142,93 @@ impl EventBus {
         options: FilterOptions,
     ) -> Vec<Arc<BaseEvent>> {
         let host = self.transport.as_ref().unwrap();
+        struct Waiter<'a>(&'a TachyonTransport, String);
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                // request_async writes synchronously. Drop only the reply;
+                // cancellation of this future must also remove its waiter.
+                drop(self.0.request_async(Request::ReleaseWaiter {
+                    waiter_id: self.1.clone(),
+                }));
+            }
+        }
+        // Rust exposes mutable metadata on the original Arc. Select the
+        // time window against that live value, not a stale serialization.
+        let live = options.where_predicate.is_some() || options.past_window.is_some();
+        let waiter = (live && options.future.is_some()).then(|| Waiter(host, uuid_v7_string()));
         let request = Request::Filter {
+            waiter_id: waiter.as_ref().map(|w| w.1.clone()),
             bus_id: self.id.clone(),
             event_pattern: pattern.into(),
             past: Some(options.past),
-            past_window: options.past_window,
+            past_window: None,
             future: options.future.map(crate::protocol::FutureWait::Seconds),
             child_of: options
                 .child_of
                 .map(|event| event.inner.lock().event_id.clone()),
             where_filter: options.where_filter,
-            limit: options.limit.filter(|_| options.where_predicate.is_none()),
+            limit: options.limit.filter(|_| !live),
         };
-        let Reply::EventList { events } = host.request_async(request).await.expect("filter") else {
+        let Reply::EventList {
+            events, handles, ..
+        } = host.request_async(request).await.expect("filter")
+        else {
             unreachable!()
         };
-        events
+        let hydrate = |(handle, payload): (String, Value)| {
+            let mut refs = HANDLES.lock();
+            if let Some(event) = refs.get(&handle).and_then(Weak::upgrade) {
+                drop(refs);
+                if event.inner.lock().event_status != EventStatus::Completed {
+                    TachyonTransport::apply(
+                        &event,
+                        Reply::EventSnapshot {
+                            event: payload,
+                            pruned_results: Default::default(),
+                        },
+                    )
+                    .expect("event snapshot");
+                }
+                return event;
+            }
+            let event = BaseEvent::from_json_value(payload);
+            event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+            refs.insert(handle.clone(), Arc::downgrade(&event));
+            let _ = event.shared_handle.set(EventHandle(handle));
+            event
+        };
+        let limit = options.limit.unwrap_or(usize::MAX);
+        let mut matches: Vec<_> = handles
             .into_iter()
-            .map(|payload| {
-                let event = BaseEvent::from_json_value(payload);
-                event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
-                event
-            })
+            .zip(events)
+            .map(hydrate)
+            .filter(|event| Self::is_within_past_window(event, options.past_window))
             .filter(|event| Self::matches_where_predicate(event, options.where_predicate.as_ref()))
-            .take(options.limit.unwrap_or(usize::MAX))
-            .collect()
+            .take(limit)
+            .collect();
+        if let Some(waiter) = waiter {
+            while matches.len() < limit {
+                let Reply::EventList {
+                    events, handles, ..
+                } = host
+                    .request_async(Request::NextMatch {
+                        waiter_id: waiter.1.clone(),
+                    })
+                    .await
+                    .expect("filter")
+                else {
+                    unreachable!()
+                };
+                let Some(event) = handles.into_iter().zip(events).next().map(hydrate) else {
+                    break;
+                };
+                if Self::matches_where_predicate(&event, options.where_predicate.as_ref()) {
+                    matches.push(event);
+                    break;
+                }
+            }
+        }
+        matches
     }
 
     async fn invoke(&self, id: u64, handler_id: String, payload: Value) -> Result<Value, String> {
@@ -300,10 +369,7 @@ impl TachyonTransport {
             return Err("expected event_emitted".into());
         };
         prune(pruned_results);
-        event.shared_handle.get_or_init(|| {
-            HANDLES.lock().insert(handle.clone(), Arc::downgrade(event));
-            EventHandle(handle)
-        });
+        bind(handle, event);
         event.set_runtime_eventbus_id(Some(bus.id_ref.clone()));
         {
             let mut inner = event.inner.lock();

@@ -218,7 +218,7 @@ fn future_find_and_filter_share_the_emitting_connection() {
         panic!("no match")
     };
     assert_eq!(event["event_id"], emitted[1]);
-    let Reply::EventList { events } = host
+    let Reply::EventList { events, .. } = host
         .request(
             serde_json::from_value(json!({
                 "type":"filter", "bus_id":bus_id, "event_pattern":"*", "where_filter":{"value":7}

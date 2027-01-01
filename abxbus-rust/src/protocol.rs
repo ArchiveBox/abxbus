@@ -123,6 +123,7 @@ pub enum HostToCoreMessage {
         where_filter: Option<HashMap<String, Value>>,
     },
     Filter {
+        waiter_id: Option<String>,
         bus_id: String,
         event_pattern: String,
         past: Option<bool>,
@@ -131,6 +132,22 @@ pub enum HostToCoreMessage {
         child_of: Option<String>,
         where_filter: Option<HashMap<String, Value>>,
         limit: Option<usize>,
+    },
+    NextMatch {
+        waiter_id: String,
+    },
+    ReleaseWaiter {
+        waiter_id: String,
+    },
+    FindWaiterCount {
+        bus_id: String,
+    },
+    RequestRunloopPause {
+        bus_id: String,
+        token: String,
+    },
+    ReleaseRunloopPause {
+        token: String,
     },
     WaitBusIdle {
         bus_id: String,
@@ -210,10 +227,16 @@ pub enum CoreToHostMessage {
         results: Vec<Value>,
     },
     EventList {
+        handles: Vec<String>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        integer_fields_by_id: HashMap<String, Vec<String>>,
         events: Vec<Value>,
     },
     BusIdle {
         idle: bool,
+    },
+    FindWaiterCount {
+        count: usize,
     },
     NoWork,
     Ok,

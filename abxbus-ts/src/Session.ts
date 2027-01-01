@@ -1,3 +1,4 @@
+import { v7 as uuidv7 } from 'uuid'
 import { BaseEvent, type EventWaitOptions } from './BaseEvent.js'
 import type { EventBus } from './EventBus.js'
 import { EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerTimeoutError, type EventHandler } from './EventHandler.js'
@@ -284,8 +285,10 @@ export class Session {
   async filter<T extends BaseEvent>(pattern: EventPattern<T>, options: FilterOptions<T>, where?: (event: T) => boolean): Promise<T[]> {
     const { past = true, future = false, child_of, limit, ...where_filter } = options
     if (limit != null && limit <= 0) return []
-    const reply = await this.transport.requestAsync({
+    const waiter_id = where && future ? uuidv7() : undefined
+    const request = {
       type: 'filter',
+      waiter_id,
       bus_id: this.bus.id,
       event_pattern: normalizeEventPattern(pattern),
       past: past !== false,
@@ -294,15 +297,36 @@ export class Session {
       child_of: child_of?.event_id ?? null,
       where_filter,
       limit: where ? null : (limit ?? null),
-    })
-    const matches: T[] = []
-    for (const record of reply.events) {
-      const event = hydrate(BaseEvent.fromJSON(record)) as T
-      event.event_bus = this.bus
-      if (!where || where(event)) matches.push(event)
-      if (limit != null && matches.length >= limit) break
     }
-    return matches
+    const matches: T[] = []
+    try {
+      let reply = await this.transport.requestAsync(request)
+      let history = true
+      while (true) {
+        for (const record of reply.events) {
+          const event = hydrate(BaseEvent.fromJSON(record)) as T
+          event.event_bus = this.bus
+          if (where && !where(event)) continue
+          matches.push(event)
+          if (!history || (limit != null && matches.length >= limit)) return matches
+        }
+        if (!waiter_id || (!history && !reply.events.length)) return matches
+        history = false
+        reply = await this.transport.requestAsync({ type: 'next_match', waiter_id })
+      }
+    } finally {
+      if (waiter_id && !this.closed) this.transport.request({ type: 'release_waiter', waiter_id })
+    }
+  }
+
+  requestRunloopPause(): () => void {
+    // Only the daemon can pause a shared runner. The token is scoped to
+    // this session so disconnect also releases all outstanding guards.
+    const token = uuidv7()
+    this.transport.request({ type: 'request_runloop_pause', bus_id: this.bus.id, token })
+    return () => {
+      if (!this.closed) this.transport.request({ type: 'release_runloop_pause', token })
+    }
   }
 
   async waitUntilIdle(timeout: number | null): Promise<boolean> {

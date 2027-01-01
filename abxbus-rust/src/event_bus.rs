@@ -93,31 +93,39 @@ struct FindWaiter {
     child_of_event_id: Option<String>,
     where_filter: Option<HashMap<String, Value>>,
     where_predicate: Option<FindPredicate>,
-    sender: futures::channel::oneshot::Sender<Arc<BaseEvent>>,
+    sender: futures::channel::mpsc::UnboundedSender<Arc<BaseEvent>>,
+    continuous: bool,
 }
 
 // A transport disconnect drops the waiting future, just like a cancelled
 // embedded search. Neither should retain a predicate or a dead receiver.
-struct FindRegistration<'a> {
-    runtime: &'a BusRuntime,
+#[doc(hidden)]
+pub struct FindRegistration {
+    runtime: Weak<BusRuntime>,
     id: u64,
-    receiver: futures::channel::oneshot::Receiver<Arc<BaseEvent>>,
+    receiver: futures::channel::mpsc::UnboundedReceiver<Arc<BaseEvent>>,
 }
 
-impl Drop for FindRegistration<'_> {
+impl Drop for FindRegistration {
     fn drop(&mut self) {
-        self.runtime.find_waiters.lock().retain(|w| w.id != self.id);
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.find_waiters.lock().retain(|w| w.id != self.id);
+        }
     }
 }
 
-impl FindRegistration<'_> {
+impl FindRegistration {
+    pub async fn next_event(&mut self) -> Option<Arc<BaseEvent>> {
+        self.receiver.next().await
+    }
+
     async fn wait(mut self, timeout: f64) -> Option<Arc<BaseEvent>> {
         if timeout == f64::INFINITY {
-            return (&mut self.receiver).await.ok();
+            return self.next_event().await;
         }
         let timer = Delay::new(Duration::from_secs_f64(timeout));
-        match futures::future::select(&mut self.receiver, timer).await {
-            futures::future::Either::Left((result, _)) => result.ok(),
+        match futures::future::select(self.receiver.next(), timer).await {
+            futures::future::Either::Left((result, _)) => result,
             futures::future::Either::Right(_) => None,
         }
     }
@@ -1043,6 +1051,24 @@ impl EventBus {
     }
 
     pub fn find_waiter_count_for_test(&self) -> usize {
+        self.find_waiter_count()
+    }
+
+    #[doc(hidden)]
+    pub fn find_waiter_count(&self) -> usize {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            use crate::protocol::{CoreToHostMessage as Reply, HostToCoreMessage as Request};
+            let Reply::FindWaiterCount { count } = host
+                .request_sync(Request::FindWaiterCount {
+                    bus_id: self.id.clone(),
+                })
+                .expect("find_waiter_count")
+            else {
+                unreachable!()
+            };
+            return count;
+        }
         self.runtime.find_waiters.lock().len()
     }
 
@@ -2734,14 +2760,16 @@ impl EventBus {
         .await
     }
 
-    fn register_find_waiter(
+    #[doc(hidden)]
+    pub fn register_find_waiter(
         &self,
         pattern: &str,
         child_of_event_id: Option<String>,
         where_filter: Option<HashMap<String, Value>>,
         where_predicate: Option<FindPredicate>,
-    ) -> FindRegistration<'_> {
-        let (sender, receiver) = futures::channel::oneshot::channel();
+        continuous: bool,
+    ) -> FindRegistration {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
         let id = {
             let mut next = self.runtime.next_waiter_id.lock();
             *next += 1;
@@ -2754,9 +2782,10 @@ impl EventBus {
             where_filter,
             where_predicate,
             sender,
+            continuous,
         });
         FindRegistration {
-            runtime: &self.runtime,
+            runtime: Arc::downgrade(&self.runtime),
             id,
             receiver,
         }
@@ -2801,6 +2830,7 @@ impl EventBus {
                     child_of_event_id.clone(),
                     options.where_filter.clone(),
                     options.where_predicate.clone(),
+                    false,
                 ),
                 timeout,
             )
@@ -2873,6 +2903,7 @@ impl EventBus {
                     child_of_event_id.clone(),
                     options.where_filter.clone(),
                     options.where_predicate.clone(),
+                    false,
                 ),
                 timeout,
             )
@@ -3004,21 +3035,18 @@ impl EventBus {
         if waiters.is_empty() {
             return;
         }
-        let matched: Vec<_> = waiters
-            .extract_if(.., |waiter| {
-                self.matches_pattern(&event, &waiter.pattern)
-                    && waiter
-                        .child_of_event_id
-                        .as_deref()
-                        .is_none_or(|id| self.event_is_child_of_ids(&event_id, id))
-                    && Self::matches_where_filter(&event, waiter.where_filter.as_ref())
-                    && Self::matches_where_predicate(&event, waiter.where_predicate.as_ref())
-            })
-            .collect();
-        drop(waiters);
-        for waiter in matched {
-            let _ = waiter.sender.send(event.clone());
-        }
+        waiters.retain(|waiter| {
+            let matched = self.matches_pattern(&event, &waiter.pattern)
+                && waiter
+                    .child_of_event_id
+                    .as_deref()
+                    .is_none_or(|id| self.event_is_child_of_ids(&event_id, id))
+                && Self::matches_where_filter(&event, waiter.where_filter.as_ref())
+                && Self::matches_where_predicate(&event, waiter.where_predicate.as_ref());
+            // The predicate can live in another runtime. Keep collecting
+            // ordered candidates while the caller evaluates the last one.
+            !matched || (waiter.sender.unbounded_send(event.clone()).is_ok() && waiter.continuous)
+        });
     }
 
     fn matches_where_filter(
@@ -3035,9 +3063,20 @@ impl EventBus {
         let Value::Object(record) = event.to_json_value() else {
             return false;
         };
-        where_filter
-            .iter()
-            .all(|(key, expected)| record.get(key) == Some(expected))
+        where_filter.iter().all(|(key, expected)| {
+            record.get(key).is_some_and(|actual| {
+                // JSON hosts encode whole seconds as integers. Never coerce
+                // unrelated integer IDs through a lossy f64 comparison.
+                actual == expected
+                    || ((expected.is_f64() || actual.is_f64())
+                        && actual.is_number()
+                        && expected.is_number()
+                        && actual.as_f64() == expected.as_f64()
+                        && actual
+                            .as_f64()
+                            .is_some_and(|n| n.abs() < (1u64 << 53) as f64))
+            })
+        })
     }
 
     fn matches_where_predicate(
@@ -3312,7 +3351,13 @@ impl EventBus {
             mut action @ Dispatch::Invoke(_) => {
                 while let Dispatch::Invoke(index) = action {
                     let timed_out = self
-                        .run_handler(event.clone(), &handlers[index], started_at, event_timeout)
+                        .run_handler(
+                            event.clone(),
+                            &handlers[index],
+                            started_at,
+                            event_timeout,
+                            first.then_some(&handlers[index + 1..]),
+                        )
                         .await;
                     if timed_out {
                         self.cancel_remaining_timeout_results(&event, &handlers[index + 1..]);
@@ -3320,21 +3365,24 @@ impl EventBus {
                     }
                     action = dispatch
                         .finish(first && Self::included_result(&event, &handlers[index].id));
-                    if action == Dispatch::Cancel {
-                        self.cancel_remaining_first_mode_results(&event, &handlers[index + 1..]);
-                        break;
-                    }
                 }
             }
             action @ (Dispatch::Parallel | Dispatch::Race) => {
                 // The event owner polls all completion receivers. A blocked
                 // callback cannot reserve the slot needed by its sibling.
                 let mut pending = futures::stream::FuturesUnordered::new();
+                let first_mode_handlers = first.then_some(handlers.as_slice());
                 for handler in &handlers {
                     let event = &event;
                     pending.push(async move {
                         let timed_out = self
-                            .run_handler(event.clone(), handler, started_at, event_timeout)
+                            .run_handler(
+                                event.clone(),
+                                handler,
+                                started_at,
+                                event_timeout,
+                                first_mode_handlers,
+                            )
                             .await;
                         (handler, timed_out)
                     });
@@ -3348,9 +3396,7 @@ impl EventBus {
                         if dispatch.finish(Self::included_result(&event, &handler.id))
                             == Dispatch::Cancel
                         {
-                            if let Some(winner_id) = self.winning_handler_id(&event) {
-                                self.cancel_parallel_first_mode_losers(&event, &winner_id);
-                            }
+                            self.cancel_children(&event, "first result resolved");
                             break;
                         }
                     }
@@ -3539,10 +3585,8 @@ impl EventBus {
         BaseEvent::default_result_include(result.result.as_ref(), result)
     }
 
-    fn winning_handler_id(&self, event: &Arc<BaseEvent>) -> Option<String> {
+    fn winning_handler_id(event: &BaseEventData) -> Option<String> {
         event
-            .inner
-            .lock()
             .event_results
             .iter()
             .filter(|(_, result)| Self::is_winner(result))
@@ -3560,30 +3604,6 @@ impl EventBus {
                     .then_with(|| left.0.cmp(&right.0))
             })
             .map(|(handler_id, _)| handler_id.clone())
-    }
-
-    fn cancel_remaining_first_mode_results(
-        &self,
-        event: &Arc<BaseEvent>,
-        remaining_handlers: &[EventHandler],
-    ) {
-        let mut inner = event.inner.lock();
-        for handler in remaining_handlers {
-            if let Some(result) = inner.event_results.get_mut(&handler.id) {
-                if result.status != EventResultStatus::Pending {
-                    continue;
-                }
-                result.status = EventResultStatus::Error;
-                result.result = None;
-                result.error = Some(
-                    "EventHandlerCancelledError: Cancelled: first result resolved".to_string(),
-                );
-                if result.started_at.is_none() {
-                    result.started_at = Some(now_iso());
-                }
-                result.completed_at = Some(now_iso());
-            }
-        }
     }
 
     fn cancel_remaining_timeout_results(
@@ -3611,16 +3631,21 @@ impl EventBus {
         }
     }
 
-    fn cancel_parallel_first_mode_losers(&self, event: &Arc<BaseEvent>, winner_id: &str) {
-        let mut inner = event.inner.lock();
+    fn cancel_first_mode_losers(inner: &mut BaseEventData, handlers: &[EventHandler]) {
+        let Some(winner_id) = Self::winning_handler_id(inner) else {
+            return;
+        };
         let winner_completed_at = inner
             .event_results
-            .get(winner_id)
+            .get(&winner_id)
             .and_then(|result| result.completed_at.clone());
-        for (handler_id, result) in inner.event_results.iter_mut() {
-            if handler_id == winner_id {
+        for handler in handlers {
+            if handler.id == winner_id {
                 continue;
             }
+            let Some(result) = inner.event_results.get_mut(&handler.id) else {
+                continue;
+            };
             if result.status == EventResultStatus::Pending {
                 result.error = Some(
                     "EventHandlerCancelledError: Cancelled: first result resolved".to_string(),
@@ -3646,8 +3671,6 @@ impl EventBus {
             }
             result.completed_at = Some(now_iso());
         }
-        drop(inner);
-        self.cancel_children(event, "first result resolved");
     }
 
     fn handler_dispatched_ancestor(&self, event: &Arc<BaseEvent>, handler_id: &str) -> usize {
@@ -3711,6 +3734,7 @@ impl EventBus {
         handler: &EventHandler,
         event_started_at: Instant,
         event_timeout: Option<f64>,
+        first_mode_handlers: Option<&[EventHandler]>,
     ) -> bool {
         let event_handler_timeout = event.inner.lock().event_handler_timeout;
         // event_timeout was resolved before dispatch. In particular, a
@@ -3911,7 +3935,13 @@ impl EventBus {
                 current.result = Some(value);
                 let included = Self::is_winner(current);
                 if included {
+                    // Publish the winner and commit cancellations under one
+                    // guard. A host requesting the pre-cancellation result
+                    // sees the captured value; other readers see both.
                     event.capture_first_result(&inner);
+                    if let Some(handlers) = first_mode_handlers {
+                        Self::cancel_first_mode_losers(&mut inner, handlers);
+                    }
                 }
                 drop(inner);
                 if included {

@@ -178,6 +178,7 @@ export class HandlerLock {
 
 // Interface that must be implemented by the EventBus class to be used by the LockManager
 export type EventBusInterfaceForLockManager = {
+  readonly _session?: { requestRunloopPause: () => () => void }
   isIdleAndQueueEmpty: () => boolean
   event_concurrency: EventConcurrencyMode
   _lock_for_event_global_serial: AsyncLock
@@ -211,6 +212,7 @@ export class LockManager {
   }
 
   _requestRunloopPause(): () => void {
+    if (this.bus._session) return this.bus._session.requestRunloopPause()
     const token = core.abxbus_request_runloop_pause(this.id)
     return () => {
       if (core.abxbus_release_runloop_pause(this.id, token)) {

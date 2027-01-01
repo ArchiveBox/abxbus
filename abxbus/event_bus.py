@@ -1541,29 +1541,39 @@ class EventBus:
             if limit is not None and limit <= 0:
                 return []
             window = past.total_seconds() if isinstance(past, timedelta) else past
-            reply = await self._session.submit(
-                'filter',
-                bus_id=self.id,
-                event_pattern=EventHistory.normalize_event_pattern(event_type),
-                past=past is not False,
-                past_window=None if window is None or isinstance(window, bool) else max(0.0, window),
-                future=future if future is None or isinstance(future, bool) else max(0.0, future),
-                child_of=child_of.event_id if child_of is not None else None,
-                where_filter=event_fields,
-                # A Python predicate must run on the typed object, before
-                # applying the caller's result limit.
-                limit=limit if where is None else None,
-            )
+            waiter_id = uuid7str() if where is not None and future else None
             model = BaseEvent[Any] if isinstance(event_type, str) else event_type
             matches: list[BaseEvent[Any]] = []
-            for record in reply['events']:
-                matched = model.model_validate(record)
-                matched._session = self._session  # pyright: ignore[reportPrivateUsage]
-                if where is None or where(matched):
-                    matches.append(matched)
-                    if limit is not None and len(matches) >= limit:
-                        break
-            return matches
+            try:
+                reply = await self._session.submit(
+                    'filter',
+                    waiter_id=waiter_id,
+                    bus_id=self.id,
+                    event_pattern=EventHistory.normalize_event_pattern(event_type),
+                    past=past is not False,
+                    past_window=None if window is None or isinstance(window, bool) else max(0.0, window),
+                    future=future if future is None or isinstance(future, bool) else max(0.0, future),
+                    child_of=child_of.event_id if child_of is not None else None,
+                    where_filter=event_fields,
+                    limit=limit if where is None else None,
+                )
+                history = True
+                while True:
+                    for record in reply['events']:
+                        matched = model.model_validate(record)
+                        matched._session = self._session  # pyright: ignore[reportPrivateUsage]
+                        if where is not None and not where(matched):
+                            continue
+                        matches.append(matched)
+                        if not history or (limit is not None and len(matches) >= limit):
+                            return matches
+                    if not waiter_id or (not history and not reply['events']):
+                        return matches
+                    history = False
+                    reply = await self._session.submit('next_match', waiter_id=waiter_id)
+            finally:
+                if waiter_id and not self._destroyed:
+                    self._session.request('release_waiter', waiter_id=waiter_id)
         return await self.event_history.filter(
             event_type,
             where=where,

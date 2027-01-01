@@ -25,20 +25,21 @@ type session struct {
 }
 
 type coreReply struct {
-	Type          string              `json:"type"`
-	BusID         string              `json:"bus_id"`
-	HandlerID     string              `json:"handler_id"`
-	InvocationID  uint64              `json:"invocation_id"`
-	Event         *BaseEvent          `json:"event"`
-	Events        []*BaseEvent        `json:"events"`
-	EventIDs      []string            `json:"event_ids"`
-	Handle        string              `json:"handle"`
-	Handles       []string            `json:"handles"`
-	PrunedResults map[string][]string `json:"pruned_results"`
-	IntegerFields []string            `json:"integer_fields"`
-	Idle          bool                `json:"idle"`
-	Message       string              `json:"message"`
-	Error         string              `json:"error"`
+	Type              string              `json:"type"`
+	BusID             string              `json:"bus_id"`
+	HandlerID         string              `json:"handler_id"`
+	InvocationID      uint64              `json:"invocation_id"`
+	Event             *BaseEvent          `json:"event"`
+	Events            []*BaseEvent        `json:"events"`
+	EventIDs          []string            `json:"event_ids"`
+	Handle            string              `json:"handle"`
+	Handles           []string            `json:"handles"`
+	PrunedResults     map[string][]string `json:"pruned_results"`
+	IntegerFields     []string            `json:"integer_fields"`
+	IntegerFieldsByID map[string][]string `json:"integer_fields_by_id"`
+	Idle              bool                `json:"idle"`
+	Message           string              `json:"message"`
+	Error             string              `json:"error"`
 }
 
 var replies sync.Map
@@ -109,11 +110,17 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 		if err := json.Unmarshal(data, &raw); err != nil {
 			return reply, err
 		}
-		for _, key := range reply.IntegerFields {
-			var value int
-			if _, ok := reply.Event.EventExtraPayload[key]; ok && json.Unmarshal(raw.Event[key], &value) == nil {
-				reply.Event.EventExtraPayload[key] = value
-			}
+		reply.Event.restoreIntegers(raw.Event, reply.IntegerFields)
+	}
+	if len(reply.IntegerFieldsByID) > 0 {
+		var raw struct {
+			Events []map[string]json.RawMessage `json:"events"`
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return reply, err
+		}
+		for i, event := range reply.Events {
+			event.restoreIntegers(raw.Events[i], reply.IntegerFieldsByID[event.EventID])
 		}
 	}
 	for handle, removed := range reply.PrunedResults {
@@ -128,6 +135,15 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 		}
 	}
 	return reply, nil
+}
+
+func (event *BaseEvent) restoreIntegers(raw map[string]json.RawMessage, keys []string) {
+	for _, key := range keys {
+		var value int
+		if _, ok := event.EventExtraPayload[key]; ok && json.Unmarshal(raw[key], &value) == nil {
+			event.EventExtraPayload[key] = value
+		}
+	}
 }
 
 func (event *BaseEvent) decodeErrors() {
@@ -384,6 +400,12 @@ func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) b
 	if where == nil {
 		operation["limit"] = options.Limit
 	}
+	var waiter string
+	if where != nil && enabled {
+		waiter = newUUIDv7String()
+		operation["waiter_id"] = waiter
+		defer s.call(map[string]any{"type": "release_waiter", "waiter_id": waiter})
+	}
 	reply, err := s.call(operation)
 	if err != nil {
 		return nil, err
@@ -395,6 +417,21 @@ func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) b
 			events = append(events, event)
 		}
 		if options.Limit != nil && len(events) >= *options.Limit {
+			return events, nil
+		}
+	}
+	for waiter != "" {
+		next, err := s.call(map[string]any{"type": "next_match", "waiter_id": waiter})
+		if err != nil {
+			return nil, err
+		}
+		if len(next.Events) == 0 {
+			break
+		}
+		event := next.Events[0]
+		event.Bus = bus
+		if where(event) {
+			events = append(events, event)
 			break
 		}
 	}

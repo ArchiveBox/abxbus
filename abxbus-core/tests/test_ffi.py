@@ -143,7 +143,7 @@ def test_shared_dispatch(runtime: str):
     # bus names, so give each its own daemon even when pytest runs in parallel.
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
-    suites = ('eventbus_forwarding', 'eventbus_dispatch_parent_tracking', 'event_handler_first')
+    suites = ('eventbus_forwarding', 'eventbus_dispatch_parent_tracking', 'event_handler_first', 'eventbus_find')
     if runtime == 'python':
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
@@ -155,6 +155,7 @@ def test_shared_dispatch(runtime: str):
             'tests/EventBus_forwarding.test.ts',
             'tests/EventBus_dispatch_parent_tracking.test.ts',
             'tests/EventHandler_first.test.ts',
+            'tests/EventBus_find.test.ts',
         ]
     elif runtime == 'go':
         # Build the whole package so file-local selections still have access
@@ -264,6 +265,21 @@ async def test_shared_event_bus():
             assert await found.event_result() == 11
             assert [item.value for item in await bus.filter(PyTsIntResultEvent)] == [10, 7]
             bus.off(PyTsIntResultEvent, handler)
+            # The peer publishes both events before Python can evaluate
+            # either one. Rejecting the first must not lose the second.
+            search = asyncio.create_task(bus.find(PyTsIntResultEvent, where=lambda e: e.label == 'child', past=False, future=5))
+            await asyncio.sleep(0)
+            for label in ('parent', 'child'):
+                candidate = PyTsIntResultEvent(value=11, label=label)
+                peer('emit_event', bus_id=bus_id, event=candidate.model_dump(mode='json'))
+            match = await search
+            assert match is not None and match.event_id == candidate.event_id
+            pending = asyncio.create_task(bus.find(PyTsIntResultEvent, where=lambda e: e.value == 12, past=False, future=True))
+            await asyncio.sleep(0)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert peer('find_waiter_count', bus_id=bus_id)['count'] == 0
             empty = await bus.emit(PyTsIntResultEvent(value=4, label='parent')).wait(timeout=5)
             assert await empty.event_results_list() == []
             release = asyncio.Event()

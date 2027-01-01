@@ -1,7 +1,7 @@
 use crate::protocol::{CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request};
 use abxbus::{
     base_event::BaseEvent,
-    event_bus::{EventBus, EventBusOptions, FilterOptions, FindOptions},
+    event_bus::{EventBus, EventBusOptions, FilterOptions, FindOptions, FindRegistration},
     event_result::EventResultStatus,
 };
 use async_channel::{unbounded, Receiver, Sender};
@@ -193,8 +193,16 @@ enum Delivery {
     Cancel(u64, String),
 }
 
+struct Waiter {
+    registration: futures::lock::Mutex<FindRegistration>,
+    deadline: Option<std::time::Instant>,
+    cancelled: Receiver<()>,
+}
+
 #[derive(Default)]
 struct State {
+    pauses: HashMap<String, abxbus::lock_manager::OwnedRunloopPauseGuard>,
+    waiters: HashMap<String, (String, Sender<()>, Arc<Waiter>)>,
     process_id: Option<u32>,
     buses: HashMap<String, Arc<EventBus>>,
     handlers: HashMap<(String, String), String>,
@@ -244,6 +252,10 @@ fn duration(seconds: f64) -> Result<Duration, String> {
 impl<S: EventStore> Session<S> {
     fn detach(&self, state: &mut State, bus_id: &str) -> Result<(), String> {
         let bus = state.buses.remove(bus_id).ok_or("unknown bus")?;
+        state
+            .pauses
+            .retain(|_, guard| !guard.is_for_manager(&bus.locks));
+        state.waiters.retain(|_, (id, _, _)| id != bus_id);
         let mut owners = self.core.handlers.lock();
         state.handlers.retain(|(id, handler_id), pattern| {
             if id != bus_id {
@@ -292,6 +304,25 @@ impl<S: EventStore + 'static> Session<S> {
 
     fn snapshot(&self, event: &BaseEvent) -> serde_json::Value {
         event.snapshot(self.include_result_metadata.load(Ordering::Relaxed))
+    }
+
+    fn event_list(&self, events: &[Arc<BaseEvent>]) -> Reply {
+        let handles = events.iter().map(|e| e.handle()).collect();
+        let mut integer_fields_by_id = HashMap::new();
+        let events = events
+            .iter()
+            .map(|event| {
+                if let Some(keys) = event.integer_fields.get().filter(|keys| !keys.is_empty()) {
+                    integer_fields_by_id.insert(event.inner.lock().event_id.clone(), keys.clone());
+                }
+                self.snapshot(event)
+            })
+            .collect();
+        Reply::EventList {
+            handles,
+            events,
+            integer_fields_by_id,
+        }
     }
 
     fn history(&self, bus: &EventBus, mut event_ids: Vec<String>, ids_only: bool) -> Reply {
@@ -786,6 +817,7 @@ impl<S: EventStore + 'static> Session<S> {
                 })
             }
             Request::Filter {
+                waiter_id,
                 bus_id,
                 event_pattern,
                 past,
@@ -795,25 +827,106 @@ impl<S: EventStore + 'static> Session<S> {
                 where_filter,
                 limit,
             } => {
-                let future = crate::protocol::FutureWait::timeout(future)?;
-                let events = self
-                    .bus(&bus_id)?
+                let mut future = crate::protocol::FutureWait::timeout(future)?;
+                let bus = self.bus(&bus_id)?;
+                let parent = child_of.as_deref().map(|id| self.event(id)).transpose()?;
+                if let (Some(id), Some(timeout)) = (waiter_id, future) {
+                    // Subscribe before scanning history, even at capacity zero.
+                    // A rejected candidate must not reset the deadline or open
+                    // a gap during the round trip to the predicate's runtime.
+                    let registration = bus.register_find_waiter(
+                        &event_pattern,
+                        child_of,
+                        where_filter.clone(),
+                        None,
+                        true,
+                    );
+                    let (tx, cancelled) = unbounded();
+                    let waiter = Arc::new(Waiter {
+                        registration: futures::lock::Mutex::new(registration),
+                        deadline: if timeout.is_finite() {
+                            std::time::Instant::now().checked_add(duration(timeout)?)
+                        } else {
+                            None
+                        },
+                        cancelled,
+                    });
+                    let mut state = self.state.lock();
+                    if state.closed || !state.buses.contains_key(&bus_id) {
+                        return Err("session closed".into());
+                    }
+                    if state.waiters.contains_key(&id) {
+                        return Err("duplicate waiter".into());
+                    }
+                    state.waiters.insert(id, (bus_id, tx, waiter));
+                    future = None;
+                }
+                let events = bus
                     .filter_with_options(
                         &event_pattern,
                         FilterOptions {
                             past: past.unwrap_or(FilterOptions::default().past),
                             past_window,
                             future,
-                            child_of: child_of.as_deref().map(|id| self.event(id)).transpose()?,
+                            child_of: parent,
                             where_filter,
                             where_predicate: None,
                             limit,
                         },
                     )
                     .await;
-                Ok(Reply::EventList {
-                    events: events.iter().map(|e| self.snapshot(e)).collect(),
-                })
+                Ok(self.event_list(&events))
+            }
+            Request::NextMatch { waiter_id } => {
+                let waiter = self
+                    .state
+                    .lock()
+                    .waiters
+                    .get(&waiter_id)
+                    .ok_or("unknown waiter")?
+                    .2
+                    .clone();
+                let mut registration = waiter.registration.lock().await;
+                let next = registration.next_event();
+                let cancelled = async {
+                    let cancel = waiter.cancelled.recv();
+                    futures::pin_mut!(cancel);
+                    if let Some(deadline) = waiter.deadline {
+                        let _ = select(
+                            cancel,
+                            futures_timer::Delay::new(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ),
+                        )
+                        .await;
+                    } else {
+                        let _ = cancel.await;
+                    }
+                };
+                futures::pin_mut!(next, cancelled);
+                let event = match select(next, cancelled).await {
+                    Either::Left((event, _)) => event,
+                    Either::Right(_) => None,
+                };
+                Ok(self.event_list(event.as_slice()))
+            }
+            Request::ReleaseWaiter { waiter_id } => {
+                self.state.lock().waiters.remove(&waiter_id);
+                Ok(Reply::Ok)
+            }
+            Request::FindWaiterCount { bus_id } => Ok(Reply::FindWaiterCount {
+                count: self.bus(&bus_id)?.find_waiter_count(),
+            }),
+            Request::RequestRunloopPause { bus_id, token } => {
+                let mut state = self.state.lock();
+                let bus = state.buses.get(&bus_id).ok_or("unknown bus")?;
+                let guard = bus.locks.request_owned_runloop_pause();
+                state.pauses.insert(token, guard);
+                Ok(Reply::Ok)
+            }
+            Request::ReleaseRunloopPause { token } => {
+                self.state.lock().pauses.remove(&token);
+                Ok(Reply::Ok)
             }
             Request::WaitInvocation { timeout } => self.next(timeout).await,
             Request::EventResultUpdate {
