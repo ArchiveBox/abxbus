@@ -62,8 +62,22 @@ impl Drop for DispatchContext {
 }
 
 impl EventBus {
-    pub(super) fn connect(name: String, options: EventBusOptions, path: &Path) -> Arc<Self> {
+    pub(super) fn connect(name: String, mut options: EventBusOptions, path: &Path) -> Arc<Self> {
         let host = Arc::new(TachyonTransport::connect(path).expect("connect to abxbusd"));
+        // Resolve before attaching so the path recorded by the daemon
+        // uses exactly the public Rust label. Only constructors compete;
+        // never hold the live-instance registry across an IPC call.
+        static REGISTER: Mutex<()> = Mutex::new(());
+        let registration = REGISTER.lock();
+        let name = {
+            let instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
+            let id = options.id.clone().unwrap_or_else(uuid_v7_string);
+            let resolved = Self::resolve_unique_name(&name, &id, &instances);
+            if resolved != name {
+                options.id = Some(id);
+            }
+            resolved
+        };
         let Reply::BusRegistered { bus_id, handle } = host
             .request_sync(Request::RegisterBus {
                 process_id: Some(std::process::id()),
@@ -87,6 +101,7 @@ impl EventBus {
             Some(host.clone()),
         );
         bus.runtime.handle.set(handle).expect("new bus");
+        drop(registration);
         let weak = Arc::downgrade(&bus);
         // Register the receive before exposing the bus. Otherwise even a
         // synchronous first registration can race the receiver's startup.
@@ -368,6 +383,7 @@ impl TachyonTransport {
             event_ttl,
             event_result_ttl,
             retained,
+            ..
         } = self.request_sync(Request::GetTtl {
             bus_id: bus.id.clone(),
         })?
@@ -430,6 +446,19 @@ impl TachyonTransport {
         child: bool,
         jump: bool,
     ) -> Result<(), String> {
+        // A capacity rejection is a synchronous Rust emit error even for
+        // an event forwarded from a different session.
+        let accepted = |reply| match reply {
+            Reply::HistoryLimitReached {
+                size,
+                max_history_size,
+            } => Err(EmitError::HistoryLimitReached {
+                size,
+                max_history_size,
+            }
+            .to_string()),
+            reply => Ok(reply),
+        };
         let forwarded = {
             let inner = event.inner.lock();
             (!inner.event_path.is_empty()).then(|| inner.event_id.clone())
@@ -441,11 +470,11 @@ impl TachyonTransport {
                 let Reply::EventSnapshot {
                     event: payload,
                     pruned_results,
-                } = source.request_sync(Request::ForwardEvent {
+                } = accepted(source.request_sync(Request::ForwardEvent {
                     handle: bus.handle().to_owned(),
                     event_id,
                     event_timeout: event.inner.lock().event_timeout,
-                })?
+                })?)?
                 else {
                     return Err("expected event_snapshot".into());
                 };
@@ -489,13 +518,14 @@ impl TachyonTransport {
             },
         };
         let Reply::EventEmitted {
+            event: settled,
             event_id,
             handle,
             pruned_results,
             event_parent_id,
             event_emitted_by_handler_id,
             ..
-        } = self.request_sync(request)?
+        } = accepted(self.request_sync(request)?)?
         else {
             return Err("expected event_emitted".into());
         };
@@ -506,6 +536,20 @@ impl TachyonTransport {
             let mut inner = event.inner.lock();
             inner.event_parent_id = event_parent_id;
             inner.event_emitted_by_handler_id = event_emitted_by_handler_id;
+            if let Some(data) = settled {
+                inner.event_status = data.event_status;
+                inner.event_started_at = data.event_started_at;
+                inner.event_completed_at = data.event_completed_at;
+                inner.event_path = data.event_path;
+                inner.event_pending_bus_count = data.event_pending_bus_count;
+                let completed = inner.event_status == EventStatus::Completed;
+                drop(inner);
+                if completed {
+                    event.notify_completed();
+                }
+                self.request_sync(Request::ReleaseEvent { event_id })?;
+                return Ok(());
+            }
             inner.event_path.push(bus.label());
             inner.event_pending_bus_count += 1;
         }

@@ -68,6 +68,7 @@ pub struct BaseEventData {
 pub struct BaseEvent {
     pub inner: Mutex<BaseEventData>,
     pub completed: Event,
+    completion_hooks: std::sync::atomic::AtomicBool,
     pub(crate) result_ready: Event,
     // Only an awaited child inherits the emitting invocation's deadline.
     // It is local to the core clock and never belongs in public event JSON.
@@ -374,6 +375,7 @@ impl BaseEvent {
                 event_extra_payload: payload,
             }),
             completed: Event::new(),
+            completion_hooks: Default::default(),
             result_ready: Event::new(),
             parent_deadline: Default::default(),
             first_snapshot: Default::default(),
@@ -583,7 +585,10 @@ impl BaseEvent {
     async fn wait_for_result(&self, first: bool, timeout: Option<f64>) -> bool {
         let ready = || {
             let event = self.inner.lock();
-            event.event_status == EventStatus::Completed
+            (event.event_status == EventStatus::Completed
+                && !self
+                    .completion_hooks
+                    .load(std::sync::atomic::Ordering::Acquire))
                 || (first
                     && event
                         .event_results
@@ -837,6 +842,20 @@ impl BaseEvent {
         self.notify_completed();
     }
 
+    // A new waiter can arrive while a middleware is persisting the terminal
+    // snapshot. Delaying just the wakeup would let that waiter race the write.
+    pub(crate) fn begin_completion_hooks(&self) {
+        self.completion_hooks
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.mark_completed_without_notify();
+    }
+
+    pub(crate) fn end_completion_hooks(&self) {
+        self.completion_hooks
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.notify_completed();
+    }
+
     pub(crate) fn mark_completed_without_notify(&self) {
         let mut event = self.inner.lock();
         event.event_status = EventStatus::Completed;
@@ -848,7 +867,8 @@ impl BaseEvent {
         }
     }
 
-    pub(crate) fn should_skip_handler_execution(&self) -> bool {
+    #[doc(hidden)]
+    pub fn should_skip_handler_execution(&self) -> bool {
         let event = self.inner.lock();
         event.event_status == EventStatus::Completed || event.event_completed_at.is_some()
     }
@@ -893,6 +913,7 @@ impl BaseEvent {
         Arc::new(Self {
             inner: Mutex::new(data),
             completed: Event::new(),
+            completion_hooks: Default::default(),
             result_ready: Event::new(),
             parent_deadline: Default::default(),
             first_snapshot: Default::default(),
@@ -1268,6 +1289,7 @@ impl BaseEvent {
         Ok(Arc::new(Self {
             inner: Mutex::new(parsed),
             completed: Event::new(),
+            completion_hooks: Default::default(),
             result_ready: Event::new(),
             parent_deadline: Default::default(),
             first_snapshot: Default::default(),

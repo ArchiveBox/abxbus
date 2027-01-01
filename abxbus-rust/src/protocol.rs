@@ -9,6 +9,15 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EventCompletion {
+    pub event_status: crate::types::EventStatus,
+    pub event_started_at: Option<String>,
+    pub event_completed_at: Option<String>,
+    pub event_path: Vec<String>,
+    pub event_pending_bus_count: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct EventTtl {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +100,11 @@ pub enum HostToCoreMessage {
     },
     GetTtl {
         bus_id: String,
+    },
+    UpdateHistory {
+        bus_id: String,
+        max_history_size: Option<usize>,
+        max_history_drop: bool,
     },
     UpdateTtl {
         bus_id: String,
@@ -214,6 +228,12 @@ pub enum HostToCoreMessage {
     ReleaseRunloopPause {
         token: String,
     },
+    WaitUntilRunloopResumed {
+        bus_id: String,
+    },
+    GetRunloop {
+        bus_id: String,
+    },
     WaitBusIdle {
         bus_id: String,
         timeout: Option<f64>,
@@ -222,6 +242,12 @@ pub enum HostToCoreMessage {
         timeout: Option<f64>,
     },
     WaitInvocationReady,
+    SubscribeMiddleware {
+        bus_id: String,
+    },
+    MiddlewareComplete {
+        invocation_id: u64,
+    },
     EventResultUpdate {
         invocation_id: u64,
         result: Value,
@@ -256,7 +282,15 @@ pub enum CoreToHostMessage {
     HandlerRegistered {
         handler_id: String,
     },
+    HistoryLimitReached {
+        size: usize,
+        max_history_size: usize,
+    },
     EventEmitted {
+        // An event supplied already complete has no handler delivery. Return
+        // only its settled lifecycle, never a replacement for its live results.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event: Option<EventCompletion>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         pruned_results: HashMap<String, Vec<String>>,
         event_id: String,
@@ -278,6 +312,14 @@ pub enum CoreToHostMessage {
     SlowWarning {
         message: String,
     },
+    Middleware {
+        invocation_id: u64,
+        bus_id: String,
+        handle: String,
+        event: Value,
+        handler_id: Option<String>,
+        status: crate::types::EventStatus,
+    },
     CancelHandler {
         invocation_id: u64,
         error: String,
@@ -288,6 +330,8 @@ pub enum CoreToHostMessage {
         event: Value,
     },
     Ttl {
+        max_history_size: Option<usize>,
+        max_history_drop: bool,
         event_ttl: Option<f64>,
         event_result_ttl: Option<f64>,
         retained: HashMap<String, EventTtl>,
@@ -313,6 +357,11 @@ pub enum CoreToHostMessage {
     },
     BusIdle {
         idle: bool,
+    },
+    Runloop {
+        idle: bool,
+        paused: bool,
+        running: bool,
     },
     FindWaiterCount {
         count: usize,

@@ -188,13 +188,13 @@ struct BusRuntime {
     event_contexts: Mutex<HashMap<String, dcontext::ContextSnapshot>>,
     event_context_count: AtomicUsize,
     history_order: Mutex<VecDeque<String>>,
-    max_history_size: Option<usize>,
-    max_history_drop: bool,
+    history_options: Mutex<(Option<usize>, bool)>,
     ttl_deadlines: Mutex<crate::dispatch::TTLDeadlines>,
     // Shared buses live behind Arc. A host can change the defaults after
     // registration without replacing the bus being used by other processes.
     shared_ttl: Mutex<Option<(Option<f64>, Option<f64>)>>,
     slow_warning_listeners: Mutex<HashMap<usize, SlowWarningListener>>,
+    middleware: OnceLock<Mutex<HashMap<usize, Middleware>>>,
     find_waiters: Mutex<Vec<FindWaiter>>,
     next_waiter_id: Mutex<u64>,
 }
@@ -202,6 +202,11 @@ struct BusRuntime {
 type HandlerJob = Box<dyn FnOnce() + Send + 'static>;
 type SlowWarningJob = Box<dyn FnOnce() + Send + 'static>;
 type SlowWarningListener = Arc<dyn Fn(&str) + Send + Sync>;
+type Middleware = Arc<
+    dyn Fn(&BaseEvent, Option<&str>, EventStatus) -> futures::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
 
 impl BusRuntime {
     fn slow_warning(&self, message: String) {
@@ -328,6 +333,31 @@ impl SlowWarningScheduler {
             sequence,
             job: Some(Box::new(job)),
         });
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum EmitError {
+    HistoryLimitReached {
+        size: usize,
+        max_history_size: usize,
+    },
+    Message(String),
+}
+
+impl From<String> for EmitError {
+    fn from(value: String) -> Self {
+        Self::Message(value)
+    }
+}
+
+impl std::fmt::Display for EmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HistoryLimitReached { max_history_size, .. } => write!(f, "EventBus history limit reached: max_history_size={max_history_size} and max_history_drop=false"),
+            Self::Message(message) => f.write_str(message),
+        }
     }
 }
 
@@ -810,11 +840,11 @@ impl EventBus {
                 event_contexts: Mutex::new(HashMap::new()),
                 event_context_count: AtomicUsize::new(0),
                 history_order: Mutex::new(VecDeque::new()),
-                max_history_size: options.max_history_size,
-                max_history_drop: options.max_history_drop,
+                history_options: Mutex::new((options.max_history_size, options.max_history_drop)),
                 ttl_deadlines: Mutex::default(),
                 shared_ttl: Mutex::default(),
                 slow_warning_listeners: Mutex::default(),
+                middleware: OnceLock::new(),
                 find_waiters: Mutex::new(Vec::new()),
                 next_waiter_id: Mutex::new(0),
             }),
@@ -1031,12 +1061,52 @@ impl EventBus {
         }
     }
 
+    #[doc(hidden)]
+    pub fn set_middleware(&self, session: usize, listener: Option<Middleware>) {
+        if let Some(listener) = listener {
+            self.runtime
+                .middleware
+                .get_or_init(Default::default)
+                .lock()
+                .insert(session, listener);
+        } else if let Some(listeners) = self.runtime.middleware.get() {
+            listeners.lock().remove(&session);
+        }
+    }
+
+    async fn notify_middleware(
+        &self,
+        event: &BaseEvent,
+        handler: Option<&str>,
+        status: EventStatus,
+    ) {
+        // A hook may emit or detach a peer. Never hold the registry or
+        // event lock while delivering user code, even on the same process.
+        if let Some(listeners) = self.runtime.middleware.get() {
+            let listeners: Vec<_> = listeners.lock().values().cloned().collect();
+            for listener in listeners {
+                listener(event, handler, status).await;
+            }
+        }
+    }
+
     pub fn max_history_size(&self) -> Option<usize> {
-        self.runtime.max_history_size
+        self.runtime.history_options.lock().0
     }
 
     pub fn max_history_drop(&self) -> bool {
-        self.runtime.max_history_drop
+        self.runtime.history_options.lock().1
+    }
+
+    #[doc(hidden)]
+    pub fn update_history(&self, size: Option<usize>, drop_old: bool) {
+        let _guard = self.runtime.shared_emit.lock();
+        *self.runtime.history_options.lock() = (size, drop_old);
+        // Switching to zero must also discard earlier completed entries.
+        // Do this once on the edit, not on each admission in a burst.
+        if size == Some(0) {
+            self.trim_history_to_capacity(0);
+        }
     }
 
     #[cfg(all(unix, feature = "tachyon"))]
@@ -1081,6 +1151,20 @@ impl EventBus {
     }
 
     pub fn is_idle_and_queue_empty(&self) -> bool {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = self.active_transport() {
+            return self.runtime.deliveries.load(Ordering::Acquire) == 0
+                && matches!(
+                    host.request_sync(crate::protocol::HostToCoreMessage::GetRunloop {
+                        bus_id: self.id.clone()
+                    }),
+                    Ok(crate::protocol::CoreToHostMessage::Runloop { idle: true, .. })
+                );
+        }
+        self.local_idle()
+    }
+
+    fn local_idle(&self) -> bool {
         let queue_empty = self.runtime.queue.lock().is_empty();
         let no_active = self.runtime.active_event_ids.lock().is_empty();
         let no_processing = self.runtime.processing_event_ids.lock().is_empty();
@@ -1088,6 +1172,20 @@ impl EventBus {
     }
 
     pub fn is_running_for_test(&self) -> bool {
+        self.is_running()
+    }
+
+    #[doc(hidden)]
+    pub fn is_running(&self) -> bool {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = self.active_transport() {
+            return matches!(
+                host.request_sync(crate::protocol::HostToCoreMessage::GetRunloop {
+                    bus_id: self.id.clone()
+                }),
+                Ok(crate::protocol::CoreToHostMessage::Runloop { running: true, .. })
+            );
+        }
         self.runtime.runloop.lock().running()
     }
 
@@ -1228,8 +1326,8 @@ impl EventBus {
         json!({
             "id": self.id,
             "name": self.name,
-            "max_history_size": self.runtime.max_history_size,
-            "max_history_drop": self.runtime.max_history_drop,
+            "max_history_size": self.max_history_size(),
+            "max_history_drop": self.max_history_drop(),
             "event_concurrency": self.event_concurrency,
             "event_timeout": self.event_timeout,
             "event_slow_timeout": self.event_slow_timeout,
@@ -1904,7 +2002,7 @@ impl EventBus {
     pub fn emit_shared(
         &self,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
         self.emit_shared_with_relation(event, false)
     }
 
@@ -1914,13 +2012,13 @@ impl EventBus {
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
         let (parent_id, mode) = {
             let inner = parent.inner.lock();
             if !inner.event_results.get(handler_id).is_some_and(|result| {
                 result.handler.eventbus_id == self.id && result.invocation_active()
             }) {
-                return Err("stale invocation".into());
+                return Err(EmitError::Message("stale invocation".into()));
             }
             (
                 inner.event_id.clone(),
@@ -1930,7 +2028,7 @@ impl EventBus {
         {
             let mut child = event.inner.lock();
             if child.event_id == parent_id {
-                return Err("event cannot be its own parent".into());
+                return Err(EmitError::Message("event cannot be its own parent".into()));
             }
             // Explicit lineage is part of the event payload. Only the active
             // invocation can establish ownership and block its own completion.
@@ -1948,7 +2046,7 @@ impl EventBus {
         &self,
         event: Arc<BaseEvent>,
         child: bool,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
         let _guard = self.runtime.shared_emit.lock();
         let id = event.inner.lock().event_id.clone();
         let mut pruned = HashMap::new();
@@ -1961,7 +2059,7 @@ impl EventBus {
             if !self.completed_event_expired_for_history(&stored)
                 || event.inner.lock().event_status != EventStatus::Completed
             {
-                return Err("duplicate event id".into());
+                return Err(EmitError::Message("duplicate event id".into()));
             }
             self.remove_history_entry(&id);
             self.runtime.history_order.lock().retain(|key| *key != id);
@@ -2033,7 +2131,7 @@ impl EventBus {
         queue_jump: bool,
         track_child: bool,
         pruned: Option<&mut HashMap<String, Vec<String>>>,
-    ) -> Result<Arc<BaseEvent>, String> {
+    ) -> Result<Arc<BaseEvent>, EmitError> {
         self.raise_if_terminal_destroyed();
         if Self::current_handler_context_is_stale() {
             return Ok(event);
@@ -2076,7 +2174,7 @@ impl EventBus {
         }
         if already_in_event_path {
             if should_skip_handler_execution {
-                self.register_in_history(event.clone(), pruned);
+                self.register_in_history(event.clone(), pruned)?;
                 self.notify_find_waiters(event.clone());
                 self.settle_skipped_handler_execution(&event, 0);
             }
@@ -2084,14 +2182,7 @@ impl EventBus {
         }
         event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
 
-        if !self.register_in_history(event.clone(), pruned) {
-            // Backpressure is an expected protocol rejection. Keep panic
-            // behavior only at the infallible public Rust emit boundary.
-            return Err(format!(
-                "EventBus history limit reached: max_history_size={} and max_history_drop=false",
-                self.runtime.max_history_size.unwrap_or(0)
-            ));
-        }
+        self.register_in_history(event.clone(), pruned)?;
 
         {
             let mut inner = event.inner.lock();
@@ -2196,6 +2287,12 @@ impl EventBus {
             active.insert(id.clone());
             guard
         };
+        {
+            let mut state = self.runtime.runloop.lock();
+            if *state == crate::dispatch::Runloop::Stopped {
+                *state = crate::dispatch::Runloop::Inline;
+            }
+        }
         self.notify_find_waiters(event.clone());
         let event = event.clone();
         let bus = self.clone();
@@ -2505,9 +2602,8 @@ impl EventBus {
         let _guard = self.runtime.shared_emit.lock();
         let event = BaseEvent::try_from_json_value(record)?;
         let _ = event.integer_fields.set(integer_fields);
-        if !self.register_in_history(event.clone(), None) {
-            return Err("EventBus history limit reached".into());
-        }
+        self.register_in_history(event.clone(), None)
+            .map_err(|e| e.to_string())?;
         self.track_event_ttl_deadline(&event);
         Ok(event)
     }
@@ -2535,7 +2631,7 @@ impl EventBus {
         &self,
         event: Arc<BaseEvent>,
         pruned: Option<&mut HashMap<String, Vec<String>>>,
-    ) -> bool {
+    ) -> Result<(), EmitError> {
         let event_id = event.inner.lock().event_id.clone();
         self.trim_event_history(false, None);
 
@@ -2559,14 +2655,20 @@ impl EventBus {
             if !seen {
                 history_order.push_back(event_id);
             }
-            return true;
+            return Ok(());
         }
 
-        if let Some(max_size) = self.runtime.max_history_size {
+        let (size, drop_old) = *self.runtime.history_options.lock();
+        if let Some(max_size) = size {
             if max_size > 0 {
                 let current_size = self.runtime.history_order.lock().len();
-                if current_size >= max_size && !self.runtime.max_history_drop {
-                    return false;
+                if current_size >= max_size && !drop_old {
+                    // A peer may drain history as soon as this call returns.
+                    // Send the actual rejected counts, not a later sample.
+                    return Err(EmitError::HistoryLimitReached {
+                        size: current_size,
+                        max_history_size: max_size,
+                    });
                 }
                 // Trim after insertion so the new event's ancestry is retained.
             }
@@ -2586,7 +2688,7 @@ impl EventBus {
             .insert(event_id.clone(), event.clone());
         self.runtime.history_order.lock().push_back(event_id);
         self.trim_event_history(true, pruned);
-        true
+        Ok(())
     }
 
     fn now_epoch_seconds() -> f64 {
@@ -2844,8 +2946,8 @@ impl EventBus {
         include_ttl: bool,
         mut pruned: Option<&mut HashMap<String, Vec<String>>>,
     ) {
-        if let Some(max_size) = self.runtime.max_history_size {
-            self.trim_history_to_capacity(max_size, false);
+        if let Some(max_size) = self.max_history_size().filter(|n| *n != 0) {
+            self.trim_history_to_capacity(max_size);
         }
         if !include_ttl {
             return;
@@ -2938,17 +3040,13 @@ impl EventBus {
         }
     }
 
-    fn trim_history_to_capacity(&self, max_size: usize, include_equal: bool) {
-        if max_size == 0 {
-            return;
-        }
-        let target = max_size - usize::from(include_equal);
+    fn trim_history_to_capacity(&self, target: usize) {
         let oldest = {
             let order = self.runtime.history_order.lock();
             if order.len() <= target {
                 return;
             }
-            (order.len() == target + 1).then(|| order[0].clone())
+            (target > 0 && order.len() == target + 1).then(|| order[0].clone())
         };
         // One insertion usually displaces one completed leaf. Only snapshot
         // references here: taking event locks under the history map lock would
@@ -3360,14 +3458,16 @@ impl EventBus {
             let delivered = self.runtime.deliveries.load(Ordering::Acquire) == 0;
             #[cfg(not(all(unix, feature = "tachyon")))]
             let delivered = true;
-            if delivered && self.is_idle_and_queue_empty() {
+            // The remote wait above already observed the daemon's idle
+            // boundary. A new remote emit cannot wake a local subscriber.
+            if delivered && self.local_idle() {
                 return true;
             }
             if let Some(timer) = deadline.as_mut() {
                 if let futures::future::Either::Right(_) =
                     futures::future::select(changed, timer).await
                 {
-                    return self.is_idle_and_queue_empty();
+                    return self.local_idle();
                 }
             } else {
                 changed.await;
@@ -3448,6 +3548,11 @@ impl EventBus {
             return;
         }
         Self::validate_event_execution_timeout_fields(&event);
+        let observed = self.runtime.middleware.get().is_some();
+        if observed {
+            self.notify_middleware(&event, None, EventStatus::Pending)
+                .await;
+        }
         let started_at = Instant::now();
         let event_timeout =
             crate::dispatch::event_timeout(event.inner.lock().event_timeout, self.event_timeout);
@@ -3508,8 +3613,12 @@ impl EventBus {
 
         // An event with no handlers transitions directly to completed.
         // Completion assigns the same timestamp to both fields in that case.
-        if !handlers.is_empty() {
+        if !handlers.is_empty() || observed {
             event.mark_started();
+        }
+        if observed {
+            self.notify_middleware(&event, None, EventStatus::Started)
+                .await;
         }
         let mut dispatch = {
             let inner = event.inner.lock();
@@ -3525,6 +3634,12 @@ impl EventBus {
         };
 
         self.create_pending_handler_results(&event, &handlers, event_timeout);
+        if observed {
+            for handler in &handlers {
+                self.notify_middleware(&event, Some(&handler.id), EventStatus::Pending)
+                    .await;
+            }
+        }
 
         let first = dispatch.first();
         match dispatch.start() {
@@ -3543,10 +3658,30 @@ impl EventBus {
                         .await;
                     if timed_out {
                         self.cancel_remaining_timeout_results(&event, &handlers[index + 1..]);
-                        break;
                     }
-                    action = dispatch
-                        .finish(first && Self::included_result(&event, &handlers[index].id));
+                    if observed {
+                        self.notify_middleware(
+                            &event,
+                            Some(&handlers[index].id),
+                            EventStatus::Completed,
+                        )
+                        .await;
+                    }
+                    action = if timed_out {
+                        Dispatch::Complete
+                    } else {
+                        dispatch.finish(first && Self::included_result(&event, &handlers[index].id))
+                    };
+                    if observed && !matches!(action, Dispatch::Invoke(_)) {
+                        for skipped in &handlers[index + 1..] {
+                            self.notify_middleware(
+                                &event,
+                                Some(&skipped.id),
+                                EventStatus::Completed,
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             action @ (Dispatch::Parallel | Dispatch::Race) => {
@@ -3569,7 +3704,15 @@ impl EventBus {
                         (handler, timed_out)
                     });
                 }
+                let mut delivered = HashSet::new();
                 while let Some((handler, timed_out)) = pending.next().await {
+                    if observed {
+                        self.notify_middleware(&event, Some(&handler.id), EventStatus::Completed)
+                            .await;
+                        if first {
+                            delivered.insert(&handler.id);
+                        }
+                    }
                     if action == Dispatch::Race {
                         if timed_out {
                             // Other calls also need to commit their timeout.
@@ -3578,6 +3721,18 @@ impl EventBus {
                         if dispatch.finish(Self::included_result(&event, &handler.id))
                             == Dispatch::Cancel
                         {
+                            if observed {
+                                for other in &handlers {
+                                    if !delivered.contains(&other.id) {
+                                        self.notify_middleware(
+                                            &event,
+                                            Some(&other.id),
+                                            EventStatus::Completed,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                             break;
                         }
                     }
@@ -3605,7 +3760,8 @@ impl EventBus {
             }
             done
         };
-        if self.runtime.max_history_size == Some(0) {
+        let capacity = self.max_history_size();
+        if capacity == Some(0) {
             let event_id = event.inner.lock().event_id.clone();
             self.runtime.events.lock().remove(&event_id);
             self.untrack_event_ttl_deadline(&event_id);
@@ -3624,12 +3780,19 @@ impl EventBus {
                 .history_order
                 .lock()
                 .retain(|id| id != &event_id);
-        } else if self.runtime.max_history_size.is_some() {
+        } else if capacity.is_some() {
             self.trim_event_history(false, None);
         }
 
         if should_complete {
-            event.mark_completed();
+            if observed {
+                event.begin_completion_hooks();
+                self.notify_middleware(&event, None, EventStatus::Completed)
+                    .await;
+                event.end_completion_hooks();
+            } else {
+                event.mark_completed();
+            }
             self.track_completed_event_ttl_deadlines_across_buses(&event);
         }
     }
@@ -3979,6 +4142,10 @@ impl EventBus {
             result.handler_timeout_expired = false;
             result.event_deadline = deadline;
             result.started_at = Some(now_iso());
+        }
+        if self.runtime.middleware.get().is_some() {
+            self.notify_middleware(&event, Some(&handler.id), EventStatus::Started)
+                .await;
         }
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
             let inner = event.inner.lock();

@@ -34,6 +34,10 @@ type eventTtl struct {
 }
 
 type coreReply struct {
+	Status            string              `json:"status"`
+	Size              int                 `json:"size"`
+	MaxHistorySize    *int                `json:"max_history_size"`
+	MaxHistoryDrop    bool                `json:"max_history_drop"`
 	DispatchContext   string              `json:"dispatch_context"`
 	EventTTL          *float64            `json:"event_ttl"`
 	EventResultTTL    *float64            `json:"event_result_ttl"`
@@ -212,6 +216,9 @@ func connectSession(bus *EventBus, path, id string) *session {
 	}
 	reply := s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options, "include_result_metadata": true, "process_id": os.Getpid()})
 	bus.ID, s.handle = reply.BusID, reply.Handle
+	if len(bus.middlewares) != 0 {
+		s.must(map[string]any{"type": "subscribe_middleware", "bus_id": bus.ID})
+	}
 	return s
 }
 
@@ -232,6 +239,12 @@ func (s *session) listen(bus *EventBus) {
 		}
 		if call.Type == "slow_warning" {
 			SlowWarningLogger("[abxbus] " + call.Message)
+			continue
+		}
+		if call.Type == "middleware" {
+			// The same receiver may need to deliver a nested emit before
+			// the middleware can return. Rust orders the acknowledgements.
+			go s.middleware(bus, call)
 			continue
 		}
 		if call.Type == "cancel_handler" {
@@ -259,6 +272,23 @@ func (s *session) listen(bus *EventBus) {
 			defer cancel()
 			s.invoke(ctx, bus, handler, call)
 		}()
+	}
+}
+
+func (s *session) middleware(bus *EventBus, call coreReply) {
+	defer func() {
+		if _, err := s.call(map[string]any{"type": "middleware_complete", "invocation_id": call.InvocationID}); err != nil && s.ctx.Err() == nil {
+			SlowWarningLogger(err.Error())
+		}
+	}()
+	event := call.Event
+	event.Bus = bus
+	if call.HandlerID == "" {
+		bus.notifyEventChange(event, call.Status)
+	} else {
+		result := event.EventResults[call.HandlerID]
+		result.Event = event
+		bus.notifyEventResultChange(event, result, call.Status)
 	}
 }
 
@@ -325,7 +355,7 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 	}
 }
 
-func sameTTL(a, b *float64) bool {
+func sameOption[T comparable](a, b *T) bool {
 	return a == b || a != nil && b != nil && *a == *b
 }
 
@@ -333,7 +363,10 @@ func (s *session) retrackTTL(bus *EventBus) {
 	// Only the core knows which completed events still participate in
 	// trimming. Public fields can be changed or cleared without setters.
 	reply := s.must(map[string]any{"type": "get_ttl", "bus_id": bus.ID})
-	if !sameTTL(bus.EventTTL, reply.EventTTL) || !sameTTL(bus.EventResultTTL, reply.EventResultTTL) {
+	if history := bus.EventHistory; !sameOption(history.MaxHistorySize, reply.MaxHistorySize) || history.MaxHistoryDrop != reply.MaxHistoryDrop {
+		s.must(map[string]any{"type": "update_history", "bus_id": bus.ID, "max_history_size": history.MaxHistorySize, "max_history_drop": history.MaxHistoryDrop})
+	}
+	if !sameOption(bus.EventTTL, reply.EventTTL) || !sameOption(bus.EventResultTTL, reply.EventResultTTL) {
 		s.must(map[string]any{"type": "update_ttl", "bus_id": bus.ID, "event_ttl": bus.EventTTL, "event_result_ttl": bus.EventResultTTL})
 	}
 	for handle, previous := range reply.Retained {
@@ -367,7 +400,7 @@ func (s *session) retrackTTL(bus *EventBus) {
 			handlers[id] = current
 		}
 		event.mu.Unlock()
-		if !sameTTL(ttl, previous.EventTTL) || !sameTTL(resultTTL, previous.EventResultTTL) || handlers != nil {
+		if !sameOption(ttl, previous.EventTTL) || !sameOption(resultTTL, previous.EventResultTTL) || handlers != nil {
 			update := map[string]any{"type": "update_ttl", "bus_id": bus.ID, "event_id": event.EventID, "handle": handle, "event_ttl": ttl, "event_result_ttl": resultTTL}
 			if handlers != nil {
 				update["handler_result_ttl"] = handlers
@@ -378,10 +411,17 @@ func (s *session) retrackTTL(bus *EventBus) {
 }
 
 func (s *session) emit(bus *EventBus, event *BaseEvent) {
+	checkCapacity := func(reply coreReply) {
+		if reply.Type == "history_limit_reached" {
+			panic(fmt.Sprintf("%s.emit(%s) rejected: history limit reached (%d/%d); set event_history.max_history_drop=true to drop old history instead.", bus.Label(), event.EventType, reply.Size, *reply.MaxHistorySize))
+		}
+	}
 	if source := event.Bus; source != nil && source.session != nil && source.session.ctx.Err() == nil {
 		// Forwarding must not create a second delivery or release the
 		// emitter's event before the last bus has finished.
-		snapshot := source.session.must(map[string]any{"type": "forward_event", "handle": s.handle, "event_id": event.EventID, "event_timeout": event.EventTimeout}).Event
+		reply := source.session.must(map[string]any{"type": "forward_event", "handle": s.handle, "event_id": event.EventID, "event_timeout": event.EventTimeout})
+		checkCapacity(reply)
+		snapshot := reply.Event
 		event.mu.Lock()
 		if event.EventStatus != "completed" || snapshot.EventStatus == "completed" {
 			event.EventPath = snapshot.EventPath
@@ -401,13 +441,30 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	eventHandles.Store(token, weak.Make(event))
 	operation["dispatch_context"] = token
 	reply, err := s.call(operation)
-	if err != nil {
+	if err != nil || reply.Type == "history_limit_reached" {
 		// Rejected events have no completion delivery to drop the token.
 		eventHandles.Delete(token)
+		checkCapacity(reply)
 		panic(err)
 	}
 	event.mu.Lock()
 	event.Bus = bus
+	if settled := reply.Event; settled != nil {
+		// No handlers ran. Result pointers must remain the caller's own.
+		event.EventPath = settled.EventPath
+		event.EventPendingBusCount = settled.EventPendingBusCount
+		event.EventStartedAt = settled.EventStartedAt
+		event.EventCompletedAt = settled.EventCompletedAt
+		event.EventStatus = settled.EventStatus
+		event.mu.Unlock()
+		bindEvent(reply.Handle, event)
+		eventHandles.Delete(token)
+		if settled.EventStatus == "completed" {
+			event.signalCompleted()
+		}
+		s.must(map[string]any{"type": "release_event", "event_id": event.EventID})
+		return
+	}
 	event.EventPath = append(event.EventPath, bus.Label())
 	event.EventPendingBusCount++
 	event.mu.Unlock()

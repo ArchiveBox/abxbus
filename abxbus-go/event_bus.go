@@ -1604,7 +1604,10 @@ func (b *EventBus) IsIdle() bool {
 
 func (b *EventBus) IsIdleAndQueueEmpty() bool {
 	if b.session != nil {
-		return b.session.deliveries.Load() == 0 && b.IsIdle()
+		if b.IsDestroyed() {
+			return true
+		}
+		return b.session.deliveries.Load() == 0 && b.session.must(map[string]any{"type": "get_runloop", "bus_id": b.ID}).Idle
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

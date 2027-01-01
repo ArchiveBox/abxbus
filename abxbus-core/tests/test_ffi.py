@@ -152,6 +152,8 @@ def test_shared_dispatch(runtime: str):
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
     suites = (
+        'eventbus',
+        'capacity_accounting' if runtime in ('python', 'rust') else 'eventbus_capacity_accounting',
         'base_event',
         'event_handler',
         'shutdown_idle_wait' if runtime in ('python', 'rust') else 'eventbus_shutdown',
@@ -180,8 +182,9 @@ def test_shared_dispatch(runtime: str):
             '--import',
             'tsx',
             '--test',
+            '--expose-gc',
             *(
-                f'tests/{suite.replace("eventbus_", "EventBus_").replace("event_handler", "EventHandler").replace("event_result", "EventResult").replace("base_event", "BaseEvent")}.test.ts'
+                f'tests/{suite.replace("eventbus", "EventBus").replace("event_handler", "EventHandler").replace("event_result", "EventResult").replace("base_event", "BaseEvent")}.test.ts'
                 for suite in suites
             ),
         ]
@@ -194,7 +197,7 @@ def test_shared_dispatch(runtime: str):
             tests = re.findall(r'^func (Test\w+)\(', source, re.MULTILINE)
             assert tests, suite
             names.extend(tests)
-        args = ['go', 'test', '-count=1', '-v', '-run', '^(TestDestroy.*|' + '|'.join(names) + ')$', './tests']
+        args = ['go', 'test', '-count=1', '-v', '-run', '^(' + '|'.join(names) + ')$', './tests']
     else:
         args = ['cargo', 'test', '--locked', '--features', 'tachyon']
         for suite in suites:
@@ -204,16 +207,6 @@ def test_shared_dispatch(runtime: str):
         assert 'listening' in daemon.stdout.readline()
         env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
         subprocess.run(args, cwd=cwd, env=env, check=True)
-        # The terminal-state cases live in the general EventBus files.
-        # Run them on the same daemon after the focused suites detach.
-        if runtime == 'rust':
-            subprocess.run([*args[:5], '--test', 'test_eventbus', 'test_destroy'], cwd=cwd, env=env, check=True)
-        elif runtime == 'ts':
-            subprocess.run(
-                [*args[:4], '--expose-gc', '--test-name-pattern=destroy', 'tests/EventBus.test.ts'], cwd=cwd, env=env, check=True
-            )
-        elif runtime == 'python':
-            subprocess.run([*args[:3], 'tests/test_eventbus.py', '-k', 'destroy'], cwd=cwd, env=env, check=True)
 
 
 async def test_python_typescript_go_rust_tachyon():

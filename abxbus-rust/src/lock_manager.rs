@@ -358,6 +358,7 @@ pub struct LockManager {
     locks: Mutex<HashMap<String, Arc<ReentrantLock>>>,
     pauses: StdMutex<RunloopPauses>,
     pause_cvar: Condvar,
+    resumed: event_listener::Event,
 }
 
 impl LockManager {
@@ -373,6 +374,7 @@ impl LockManager {
         self.locks.lock().clear();
         self.pauses.lock().expect("pauses").clear();
         self.pause_cvar.notify_all();
+        self.resumed.notify(usize::MAX);
     }
 
     pub fn get_lock_for_event(
@@ -417,6 +419,20 @@ impl LockManager {
     fn release_runloop_pause(&self, token: u32) {
         if self.pauses.lock().expect("pauses").release(token) {
             self.pause_cvar.notify_all();
+            self.resumed.notify(usize::MAX);
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_until_runloop_resumed_async(&self) {
+        // Blocking the transport reader on the condvar would prevent it
+        // from processing the release. Subscribe before checking the guard.
+        loop {
+            let resumed = self.resumed.listen();
+            if !self.is_paused() {
+                return;
+            }
+            resumed.await;
         }
     }
 

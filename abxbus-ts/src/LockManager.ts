@@ -1,4 +1,5 @@
 import type { BaseEvent } from './BaseEvent.js'
+import type { Session } from './Session.js'
 import type { EphemeralFindEventHandler } from './EventHandler.js'
 import { core, InFlightEventIDs, transferEventID, readEventID } from './core.js'
 import type { EventResult } from './EventResult.js'
@@ -179,7 +180,7 @@ export class HandlerLock {
 
 // Interface that must be implemented by the EventBus class to be used by the LockManager
 export type EventBusInterfaceForLockManager = {
-  readonly _session?: { requestRunloopPause: () => () => void }
+  readonly _session?: Pick<Session, 'requestRunloopPause' | 'waitUntilRunloopResumed' | 'runloop' | 'waitUntilIdle'>
   isIdleAndQueueEmpty: () => boolean
   event_concurrency: EventConcurrencyMode
   _lock_for_event_global_serial: AsyncLock
@@ -299,6 +300,7 @@ export class LockManager {
   }
 
   _waitUntilRunloopResumed(): Promise<void> {
+    if (this.bus._session) return this.bus._session.waitUntilRunloopResumed()
     if (!this._isPaused()) return Promise.resolve()
     // The same wakeup reaches all waiters on the last release.
     this.resumed ??= withResolvers<void>()
@@ -306,6 +308,7 @@ export class LockManager {
   }
 
   _isPaused(): boolean {
+    if (this.bus._session) return this.bus._session.runloop().paused
     return Boolean(core.abxbus_is_paused(this.id))
   }
 
@@ -346,6 +349,7 @@ export class LockManager {
   }
 
   waitForIdle(timeout_seconds: number | null = null): Promise<boolean> {
+    if (this.bus._session) return this.bus._session.waitUntilIdle(timeout_seconds)
     return new Promise((resolve) => {
       let done = false
       let timeout_id: ReturnType<typeof setTimeout> | null = null

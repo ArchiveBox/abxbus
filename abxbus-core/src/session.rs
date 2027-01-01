@@ -1,7 +1,9 @@
 use crate::protocol::{CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request};
 use abxbus::{
     base_event::BaseEvent,
-    event_bus::{EventBus, EventBusOptions, FilterOptions, FindOptions, FindRegistration},
+    event_bus::{
+        EmitError, EventBus, EventBusOptions, FilterOptions, FindOptions, FindRegistration,
+    },
     event_result::EventResultStatus,
 };
 use async_channel::{unbounded, Receiver, Sender};
@@ -34,19 +36,19 @@ pub trait EventStore: Send + Sync {
         &self,
         handle: &str,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>;
     fn emit_event(
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>;
     fn emit_child(
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>;
 }
 
 struct RegisteredBus {
@@ -117,7 +119,7 @@ impl EventStore for InMemoryStore {
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
         bus.emit_shared(event)
     }
 
@@ -125,7 +127,7 @@ impl EventStore for InMemoryStore {
         &self,
         handle: &str,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
         // The source and destination may have separate transports. Resolve
         // only the destination here: a source must already own the event.
         let target = self
@@ -134,7 +136,7 @@ impl EventStore for InMemoryStore {
             .iter()
             .find(|entry| entry.bus.handle() == handle)
             .map(|entry| entry.bus.clone())
-            .ok_or("unknown bus")?;
+            .ok_or_else(|| EmitError::Message("unknown bus".into()))?;
         self.emit_event(&target, event)
     }
 
@@ -144,7 +146,7 @@ impl EventStore for InMemoryStore {
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
         bus.emit_shared_child(event, parent, handler_id)
     }
 }
@@ -190,6 +192,7 @@ struct Invocation {
 }
 
 enum Delivery {
+    Middleware(Box<Reply>),
     SlowWarning(String),
     Invoke(u64),
     Cancel(u64, String),
@@ -211,11 +214,13 @@ struct State {
     // A peer changing the shared defaults must not cause an unrelated emit
     // on this connection to silently restore the old values.
     bus_ttl: HashMap<String, (Option<f64>, Option<f64>)>,
+    history_options: HashMap<String, (Option<usize>, bool)>,
     handlers: HashMap<(String, String), String>,
     // A caller can retain a BaseEvent after eviction (including max_history_size=0).
     // Keep its actual Arc until ReleaseEvent, never a second copy of the results.
     events: HashMap<String, Arc<BaseEvent>>,
     invocations: HashMap<u64, Invocation>,
+    middleware: HashMap<u64, (String, oneshot::Sender<()>)>,
     closed: bool,
 }
 
@@ -233,21 +238,46 @@ impl State {
     fn emitted(
         &mut self,
         event_id: String,
-        result: Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>,
+        skipped: bool,
+        result: Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>,
     ) -> Result<Reply, String> {
-        let (event, pruned_results) = result.inspect_err(|_| {
-            self.events.remove(&event_id);
-        })?;
+        let (event, pruned_results) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.events.remove(&event_id);
+                return emit_error(error);
+            }
+        };
         // Return lineage with the handle so the host sees the authoritative
         // parent immediately, even if the new event is still queued.
         let data = event.inner.lock();
         Ok(Reply::EventEmitted {
+            event: skipped.then(|| crate::protocol::EventCompletion {
+                event_status: data.event_status,
+                event_started_at: data.event_started_at.clone(),
+                event_completed_at: data.event_completed_at.clone(),
+                event_path: data.event_path.clone(),
+                event_pending_bus_count: data.event_pending_bus_count,
+            }),
             pruned_results,
             event_id,
             handle: event.handle(),
             event_parent_id: data.event_parent_id.clone(),
             event_emitted_by_handler_id: data.event_emitted_by_handler_id.clone(),
         })
+    }
+}
+
+fn emit_error(error: EmitError) -> Result<Reply, String> {
+    match error {
+        EmitError::HistoryLimitReached {
+            size,
+            max_history_size,
+        } => Ok(Reply::HistoryLimitReached {
+            size,
+            max_history_size,
+        }),
+        EmitError::Message(message) => Err(message),
     }
 }
 
@@ -270,7 +300,10 @@ impl<S: EventStore> Session<S> {
     fn detach(&self, state: &mut State, bus_id: &str) -> Result<(), String> {
         let bus = state.buses.remove(bus_id).ok_or("unknown bus")?;
         state.bus_ttl.remove(bus_id);
+        state.history_options.remove(bus_id);
         bus.set_slow_warning_listener(std::ptr::from_ref(self) as usize, None);
+        bus.set_middleware(std::ptr::from_ref(self) as usize, None);
+        state.middleware.retain(|_, (id, _)| id != bus_id);
         state
             .pauses
             .retain(|_, guard| !guard.is_for_manager(&bus.locks));
@@ -514,6 +547,7 @@ impl<S: EventStore + 'static> Session<S> {
                 return Err("session closed".into());
             }
             let id = match delivery {
+                Delivery::Middleware(reply) => return Ok(*reply),
                 Delivery::SlowWarning(message) => return Ok(Reply::SlowWarning { message }),
                 Delivery::Cancel(invocation_id, error) => {
                     return Ok(Reply::CancelHandler {
@@ -626,6 +660,7 @@ impl<S: EventStore + 'static> Session<S> {
                 state.process_id = process_id;
                 options.validate()?;
                 let ttl = (options.event_ttl, options.event_result_ttl);
+                let history = (options.max_history_size, options.max_history_drop);
                 let bus = self.core.store.register_bus(name, options, process_id)?;
                 let bus_id = bus.id.clone();
                 let handle = bus.handle().to_owned();
@@ -640,6 +675,7 @@ impl<S: EventStore + 'static> Session<S> {
                     };
                 }
                 state.bus_ttl.insert(bus.id.clone(), ttl);
+                state.history_options.insert(bus.id.clone(), history);
                 // Only hosts with a callback listener receive diagnostics.
                 // The timer remains on the core's clock, alongside deadlines.
                 if process_id.is_some() {
@@ -719,6 +755,18 @@ impl<S: EventStore + 'static> Session<S> {
                 state.buses[&bus_id].update_handler(pattern, &handler_id, options)?;
                 Ok(Reply::Ok)
             }
+            Request::UpdateHistory {
+                bus_id,
+                max_history_size,
+                max_history_drop,
+            } => {
+                let bus = self.bus(&bus_id)?;
+                bus.update_history(max_history_size, max_history_drop);
+                if let Some(options) = self.state.lock().history_options.get_mut(&bus_id) {
+                    *options = (max_history_size, max_history_drop);
+                }
+                Ok(Reply::Ok)
+            }
             Request::GetTtl { bus_id } => {
                 let bus = self.bus(&bus_id)?;
                 let (event_ttl, event_result_ttl) = *self
@@ -742,7 +790,15 @@ impl<S: EventStore + 'static> Session<S> {
                         );
                     }
                 }
+                let (max_history_size, max_history_drop) = *self
+                    .state
+                    .lock()
+                    .history_options
+                    .get(&bus_id)
+                    .ok_or("unknown bus")?;
                 Ok(Reply::Ttl {
+                    max_history_size,
+                    max_history_drop,
                     event_ttl,
                     event_result_ttl,
                     retained,
@@ -800,8 +856,11 @@ impl<S: EventStore + 'static> Session<S> {
                 }
                 let event_id = event.inner.lock().event_id.clone();
                 self.state.lock().reserve(&event_id, &event)?;
+                // A fast callback can finish before emit returns. It still
+                // needs its real completion snapshot, unlike a replay.
+                let skipped = event.should_skip_handler_execution();
                 let event = self.core.store.emit_event(&bus, event);
-                self.state.lock().emitted(event_id, event)
+                self.state.lock().emitted(event_id, skipped, event)
             }
             Request::EmitChild {
                 dispatch_context,
@@ -827,11 +886,12 @@ impl<S: EventStore + 'static> Session<S> {
                 let handler_id = call.handler_id.clone();
                 state.reserve(&event_id, &child)?;
                 drop(state);
+                let skipped = child.should_skip_handler_execution();
                 let child = self
                     .core
                     .store
                     .emit_child(&bus, child, &parent, &handler_id);
-                self.state.lock().emitted(event_id, child)
+                self.state.lock().emitted(event_id, skipped, child)
             }
             Request::ForwardEvent {
                 handle,
@@ -843,7 +903,10 @@ impl<S: EventStore + 'static> Session<S> {
                     duration(timeout)?;
                     event.inner.lock().event_timeout = Some(timeout);
                 }
-                let (event, pruned_results) = self.core.store.forward_event(&handle, event)?;
+                let (event, pruned_results) = match self.core.store.forward_event(&handle, event) {
+                    Ok(pair) => pair,
+                    Err(error) => return emit_error(error),
+                };
                 Ok(Reply::EventSnapshot {
                     pruned_results,
                     event: event.to_invocation_json(),
@@ -1012,6 +1075,21 @@ impl<S: EventStore + 'static> Session<S> {
                         .unwrap_or_else(|| self.snapshot(&event)),
                 })
             }
+            Request::WaitUntilRunloopResumed { bus_id } => {
+                self.bus(&bus_id)?
+                    .locks
+                    .wait_until_runloop_resumed_async()
+                    .await;
+                Ok(Reply::Ok)
+            }
+            Request::GetRunloop { bus_id } => {
+                let bus = self.bus(&bus_id)?;
+                Ok(Reply::Runloop {
+                    idle: bus.is_idle_and_queue_empty(),
+                    paused: bus.locks.is_paused(),
+                    running: bus.is_running(),
+                })
+            }
             Request::WaitBusIdle { bus_id, timeout } => {
                 if let Some(timeout) = timeout {
                     duration(timeout)?;
@@ -1150,6 +1228,70 @@ impl<S: EventStore + 'static> Session<S> {
             Request::FindWaiterCount { bus_id } => Ok(Reply::FindWaiterCount {
                 count: self.bus(&bus_id)?.find_waiter_count(),
             }),
+            Request::SubscribeMiddleware { bus_id } => {
+                let state = self.state.lock();
+                let bus = state.buses.get(&bus_id).ok_or("unknown bus")?;
+                let session = Arc::downgrade(self);
+                bus.set_middleware(
+                    Arc::as_ptr(self) as usize,
+                    Some(Arc::new(move |event, handler_id, status| {
+                        let Some(host) = session.upgrade() else {
+                            return Box::pin(async {});
+                        };
+                        let invocation_id =
+                            host.core.next_invocation.fetch_add(1, Ordering::Relaxed);
+                        // Send only the changed result. Serializing every sibling
+                        // on every hook makes middleware fanout quadratic.
+                        let payload = if let Some(id) = handler_id {
+                            let mut payload = event.to_invocation_json();
+                            let data = event.inner.lock();
+                            let Some(result) = data.event_results.get(id) else {
+                                return Box::pin(async {});
+                            };
+                            payload["event_results"] =
+                                serde_json::json!({(id): result.to_flat_json_value()});
+                            payload
+                        } else {
+                            host.snapshot(event)
+                        };
+                        let message = Reply::Middleware {
+                            invocation_id,
+                            bus_id: bus_id.clone(),
+                            handle: event.handle(),
+                            event: payload,
+                            handler_id: handler_id.map(str::to_owned),
+                            status,
+                        };
+                        let (tx, rx) = oneshot::channel();
+                        let mut state = host.state.lock();
+                        if state.buses.contains_key(&bus_id)
+                            && host
+                                .tx
+                                .try_send(Delivery::Middleware(Box::new(message)))
+                                .is_ok()
+                        {
+                            state.middleware.insert(invocation_id, (bus_id.clone(), tx));
+                            host.ready.notify(usize::MAX);
+                        }
+                        // Disconnect drops the sender. Never keep the session
+                        // alive from a pending hook on its own bus.
+                        Box::pin(async move {
+                            let _ = rx.await;
+                        })
+                    })),
+                );
+                Ok(Reply::Ok)
+            }
+            Request::MiddlewareComplete { invocation_id } => {
+                let (_, tx) = self
+                    .state
+                    .lock()
+                    .middleware
+                    .remove(&invocation_id)
+                    .ok_or("stale invocation")?;
+                let _ = tx.send(());
+                Ok(Reply::Ok)
+            }
             Request::RequestRunloopPause { bus_id, token } => {
                 let mut state = self.state.lock();
                 let bus = state.buses.get(&bus_id).ok_or("unknown bus")?;

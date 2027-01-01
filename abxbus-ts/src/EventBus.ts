@@ -966,6 +966,7 @@ export class EventBus {
     ) {
       return original_event as T
     }
+    const source = original_event.event_bus?._session
     if (!original_event.event_bus) {
       // if we are the first bus to emit this event, set the event_bus property on the original event object
       original_event.event_bus = this
@@ -980,7 +981,7 @@ export class EventBus {
       original_event._setDispatchContext(captureAsyncContext())
     }
     if (this._session) {
-      this._session.emit(original_event)
+      this._session.emit(original_event, source)
       return original_event as T
     }
     const should_skip_handler_execution = original_event._shouldSkipHandlerExecution()
@@ -1190,6 +1191,7 @@ export class EventBus {
   // Stronger idle check: no queued work, no in-flight processing, _runloop not
   // active, and no handlers pending/running for this bus.
   isIdleAndQueueEmpty(): boolean {
+    if (this._session) return this._session.isIdleAndQueueEmpty()
     return this.pending_event_queue.length === 0 && this.in_flight_event_ids.size === 0 && this.isIdle() && !this.runloop_running
   }
 

@@ -192,6 +192,8 @@ class EventBus:
 
     @property
     def _is_running(self) -> bool:
+        if self._session is not None and not self._destroyed:
+            return bool(self._session.request('get_runloop', bus_id=self.id)['running'])
         return self._runloop.running
 
     @property
@@ -1750,25 +1752,25 @@ class EventBus:
     async def wait_until_idle(self, timeout: float | None = None) -> None:
         """Wait until the event bus is idle (no events being processed and all handlers completed)"""
 
-        if self._session is not None:
-            self._session.start()
-            remaining_timeout = timeout if timeout and timeout > 0 else None
-            async with asyncio.timeout(remaining_timeout):
-                reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=remaining_timeout)
-                if not reply['idle']:
-                    raise TimeoutError(f'Timed out waiting for {self} to become idle')
-                # The daemon has settled, but terminal replies can still be
-                # queued on this loop. Cancelling a waiter must not cancel them.
-                if self._session.completions:
-                    await asyncio.wait(self._session.completions)
-            return
-        self._start()
-        assert self._on_idle and self.pending_event_queue, 'EventBus._start() must be called before wait_until_idle() is reached'
-
         start_time = asyncio.get_event_loop().time()
         remaining_timeout = timeout if timeout is not None and timeout > 0 else None
 
         try:
+            if self._session is not None:
+                self._session.start()
+                async with asyncio.timeout(remaining_timeout):
+                    reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=remaining_timeout)
+                    if not reply['idle']:
+                        raise TimeoutError()
+                    # The daemon can settle before terminal replies reach this
+                    # loop. Cancelling a waiter must not cancel those replies.
+                    if self._session.completions:
+                        await asyncio.wait(self._session.completions)
+                return
+            self._start()
+            assert self._on_idle and self.pending_event_queue, (
+                'EventBus._start() must be called before wait_until_idle() is reached'
+            )
             # Wait until both queue and inflight execution are empty.
             # Avoid relying on queue.join() because unfinished-task counters can
             # drift under queue-jump paths while observable runtime state is idle.

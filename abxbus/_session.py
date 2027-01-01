@@ -67,6 +67,16 @@ class _EventHistory(EventHistory[BaseEvent[Any]]):
         super().__init__(history.max_history_size, history.max_history_drop)
         self.session = session
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ('max_history_size', 'max_history_drop') and hasattr(self, 'session'):
+            self.session.request(
+                'update_history',
+                bus_id=self.session.bus.id,
+                max_history_size=value if name == 'max_history_size' else self.max_history_size,
+                max_history_drop=value if name == 'max_history_drop' else self.max_history_drop,
+            )
+        super().__setattr__(name, value)
+
     def _read(self, key: str | None = None, ids_only: bool = False) -> dict[str, Any]:
         return self.session.request('event_history', bus_id=self.session.bus.id, event_id=key, ids_only=ids_only)
 
@@ -174,6 +184,13 @@ class Session:
         bus.id = reply['bus_id']
         self.handle = reply['handle']
         bus.event_history = _EventHistory(self, bus.event_history)
+        if bus.middlewares:
+            self.request('subscribe_middleware', bus_id=bus.id)
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self.start()
 
     @property
     def bus(self) -> EventBus:
@@ -210,6 +227,11 @@ class Session:
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
         reply = _decode(self.transport.request(to_json({'type': operation, **fields})))
+        if reply['type'] == 'history_limit_reached':
+            raise RuntimeError(
+                f'{self.bus} history limit reached ({reply["size"]}/{reply["max_history_size"]}); '
+                'set event_history.max_history_drop=True to drop old history instead of rejecting new events'
+            )
         for handle, removed in reply.get('pruned_results', {}).items():
             event = self.transport.resolve_event(handle)
             if event is not None:
@@ -241,7 +263,7 @@ class Session:
         return future
 
     def start(self) -> None:
-        if self.event_types and self.listener is None:
+        if self.listener is None and (self.event_types or self.bus.middlewares):
             # A remote emitter must not inherit the context of whoever
             # happened to register the first handler on this connection.
             self.listener = asyncio.create_task(self.listen(), context=Context())
@@ -296,9 +318,10 @@ class Session:
                 owner = self.transport.resolve_event(call['handle'])
                 context = owner._get_dispatch_context() if owner is not None else None  # pyright: ignore[reportPrivateUsage]
                 # Siblings may mutate independent ContextVars concurrently.
-                task = asyncio.create_task(self.invoke(call, owner), context=context.copy() if context is not None else Context())
+                work = self.middleware(call, owner) if call['type'] == 'middleware' else self.invoke(call, owner)
+                task = asyncio.create_task(work, context=context.copy() if context is not None else Context())
                 # The receive loop can be idle indefinitely after this call.
-                del owner, context
+                del owner, context, work
                 self.calls[key] = task
                 task.add_done_callback(lambda _, key=key: self.calls.pop(key))
         except RuntimeError:
@@ -306,6 +329,29 @@ class Session:
             for task in self.calls.values():
                 task.cancel()
             raise
+
+    async def middleware(self, call: dict[str, Any], owner: BaseEvent[Any] | None) -> None:
+        try:
+            record = call['event']
+            if owner is not None:
+                record['event_result_type'] = owner.event_result_type
+                event = type(owner).model_validate(record)
+            else:
+                event = self.hydrate(record)
+            status = EventStatus(call['status'])
+            handler_id = call['handler_id']
+            if handler_id is None:
+                await self.bus.on_event_change(event, status)
+            else:
+                result = event.event_results[handler_id]
+                if handler_id in self.bus.handlers:
+                    result.handler = self.bus.handlers[handler_id]
+                await self.bus.on_event_result_change(event, result, status)
+        finally:
+            # The runner may be waiting for a durable write. Never leave
+            # a bus paused if the user's middleware raises.
+            if not self.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
+                await self.submit('middleware_complete', invocation_id=call['invocation_id'])
 
     async def invoke(self, call: dict[str, Any], owner: BaseEvent[Any] | None) -> None:
         handler_id = call['handler_id']
@@ -327,6 +373,11 @@ class Session:
                 for key, entry in event.event_results.items():
                     if key == handler_id or key not in owner.event_results:
                         owner.event_results[key] = entry
+                # Validation above checks the declared handler type. When
+                # the emitter is local, deliver its actual instance so a
+                # retained reference sees later forwards and terminal results.
+                if self.event_types[handler_id] is BaseEvent[Any] or isinstance(owner, self.event_types[handler_id]):
+                    event = owner
 
             def publish(value: Any) -> None:
                 self.request('event_result_update', invocation_id=call['invocation_id'], result=value)
@@ -398,11 +449,19 @@ class Session:
         else:
             reply = self.request('emit_event', bus_id=self.bus.id, event=event)
             self.transport.bind_event(reply['handle'], event)
-        if self.bus.label not in event.event_path:
-            event.event_path.append(self.bus.label)
-        if event.event_status == EventStatus.COMPLETED:
+        if settled := reply.get('event'):
+            event.event_path = settled['event_path']
+            event.event_pending_bus_count = settled['event_pending_bus_count']
+            event.event_started_at = settled['event_started_at']
+            event.event_completed_at = settled['event_completed_at']
+            event.event_status = EventStatus(settled['event_status'])
+            event._set_dispatch_context(None)  # pyright: ignore[reportPrivateUsage]
+            if event.event_status == EventStatus.COMPLETED and (signal := event.event_completed_signal):
+                signal.set()
             self.request('release_event', event_id=event.event_id)
             return
+        if self.bus.label not in event.event_path:
+            event.event_path.append(self.bus.label)
         event.event_pending_bus_count += 1
         event._session = self  # pyright: ignore[reportPrivateUsage]
         # Unawaited events must still receive their terminal state and

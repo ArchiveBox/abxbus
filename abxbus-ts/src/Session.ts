@@ -14,6 +14,8 @@ import { _runWithAsyncContext, createAsyncLocalStorage } from './async_context.j
 import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
 
 type Reply = {
+  size: number
+  max_history_size: number
   message: string
   handle: string
   handles: string[]
@@ -26,6 +28,8 @@ type Reply = {
   events: unknown[]
   event_ids: string[]
   idle: boolean
+  paused: boolean
+  status: BaseEvent['event_status']
 }
 
 type Transport = {
@@ -83,7 +87,12 @@ export class Session {
   private static readonly handles = new Map<string, WeakRef<BaseEvent>>()
   private static readonly cleanup = new FinalizationRegistry<string>((key) => Session.handles.delete(key))
 
-  private static prune(reply: Reply): void {
+  private accept(reply: Reply, event: BaseEvent): void {
+    if (reply.type === 'history_limit_reached') {
+      throw new Error(
+        `${this.bus.toString()}.emit(${event.event_type}) rejected: history limit reached (${reply.size}/${reply.max_history_size}); set event_history.max_history_drop=true to drop old history instead.`
+      )
+    }
     if (!reply.pruned_results) return
     for (const [key, removed] of Object.entries(reply.pruned_results)) {
       const event = Session.handles.get(key)?.deref()
@@ -126,6 +135,32 @@ export class Session {
     bus.id = reply.bus_id
     this.handle = reply.handle
     bus.event_history._session = this
+    const history = bus.event_history
+    for (const key of ['max_history_size', 'max_history_drop'] as const) {
+      let value = history[key]
+      Object.defineProperty(history, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => value,
+        set: (next: typeof value) => {
+          if (!this.closed) {
+            this.transport.request({
+              type: 'update_history',
+              bus_id: bus.id,
+              max_history_size: history.max_history_size,
+              max_history_drop: history.max_history_drop,
+              [key]: next,
+            })
+          }
+          value = next
+        },
+      })
+    }
+    if (bus.middlewares.length) {
+      this.transport.request({ type: 'subscribe_middleware', bus_id: bus.id })
+      this.listening = true
+      Session.listen(new WeakRef(this))
+    }
     for (const key of ['event_ttl', 'event_result_ttl'] as const) {
       let value = bus[key]
       Object.defineProperty(bus, key, {
@@ -274,6 +309,8 @@ export class Session {
       if (call.type === 'no_work') return
       if (call.type === 'slow_warning') {
         console.warn(`[abxbus] ${call.message}`)
+      } else if (call.type === 'middleware') {
+        void this.middleware(call)
       } else if (call.type === 'cancel_handler') {
         const result = this.calls.get(call.invocation_id)
         if (result) this.abort(result, new Error('stale invocation'))
@@ -310,6 +347,24 @@ export class Session {
     const error = new EventHandlerAbortedError(cause.message, { event_result: result, cause })
     result._markError(error, false)
     result._signalAbort(error)
+  }
+
+  private async middleware(call: Reply): Promise<void> {
+    try {
+      const original = Session.handles.get(call.handle)?.deref()
+      const event = hydrate(BaseEvent.fromJSON(call.event), original)
+      event.event_bus = this.bus
+      if (call.handler_id) {
+        const result = event.event_results.get(call.handler_id)!
+        result.event = event
+        await this.bus.onEventResultChange(event, result, call.status)
+      } else {
+        if (call.status === 'completed') this.applySnapshot(event, call.event)
+        await this.bus.onEventChange(event, call.status)
+      }
+    } finally {
+      if (!this.closed) await this.transport.requestAsync({ type: 'middleware_complete', invocation_id: call.invocation_id })
+    }
   }
 
   private async invoke(call: Reply): Promise<void> {
@@ -386,8 +441,9 @@ export class Session {
     return typeof id === 'number' && this.calls.has(id) ? id : null
   }
 
-  emit(event: BaseEvent): void {
-    const source = event.event_bus?._session
+  emit(event: BaseEvent, source?: Session | null): void {
+    // A deserialized event can already have a path without a live owner.
+    // Only forward when it was attached before the call to emit().
     if (source && !source.closed && event.event_path.length) {
       // The original session owns the event through its final completion.
       const reply = source.transport.request({
@@ -396,7 +452,7 @@ export class Session {
         event_id: event.event_id,
         event_timeout: event.event_timeout,
       })
-      Session.prune(reply)
+      this.accept(reply, event)
       const snapshot = reply.event as Pick<BaseEvent, 'event_path' | 'event_pending_bus_count'>
       event.event_path = snapshot.event_path
       event.event_pending_bus_count = snapshot.event_pending_bus_count
@@ -408,8 +464,15 @@ export class Session {
       invocation_id && event.event_parent_id
         ? this.transport.request({ type: 'emit_child', invocation_id, event: payload })
         : this.transport.request({ type: 'emit_event', bus_id: this.bus.id, event: payload })
-    Session.prune(reply)
+    this.accept(reply, event)
     Session.bind(reply.handle, event)
+    if (reply.event) {
+      // Keep the supplied results and timestamp precision intact on replay.
+      Object.assign(event, reply.event)
+      event._setDispatchContext(null)
+      this.transport.request({ type: 'release_event', event_id: event.event_id })
+      return
+    }
     // The daemon already put ready calls on the transport. Deliver them
     // after emit returns, before timers, as with embedded callbacks.
     if (this.listening) queueMicrotask(() => this.receive())
@@ -554,6 +617,18 @@ export class Session {
     } finally {
       if (waiter_id && !this.closed) this.transport.request({ type: 'release_waiter', waiter_id })
     }
+  }
+
+  runloop(): Reply {
+    return this.transport.request({ type: 'get_runloop', bus_id: this.bus.id })
+  }
+
+  isIdleAndQueueEmpty(): boolean {
+    return this.closed || (!this.completions.size && this.runloop().idle)
+  }
+
+  async waitUntilRunloopResumed(): Promise<void> {
+    await this.transport.requestAsync({ type: 'wait_until_runloop_resumed', bus_id: this.bus.id })
   }
 
   requestRunloopPause(): () => void {

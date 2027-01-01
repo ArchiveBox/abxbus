@@ -15,13 +15,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum Runloop {
     #[default]
     Stopped,
+    // An immediate host dispatch starts the bus without a queue thread.
+    // The first contended emit must still be able to start that thread.
+    #[cfg(not(abxbus_dispatch))]
+    Inline,
     Running,
     Destroyed,
 }
 
 impl Runloop {
     pub fn start(&mut self) -> bool {
-        if *self != Self::Stopped {
+        if self.destroyed() || *self == Self::Running {
             return false;
         }
         *self = Self::Running;
@@ -39,7 +43,7 @@ impl Runloop {
     }
 
     pub fn running(&self) -> bool {
-        *self == Self::Running
+        !matches!(self, Self::Stopped | Self::Destroyed)
     }
     pub fn destroyed(&self) -> bool {
         *self == Self::Destroyed
