@@ -1,0 +1,23 @@
+docs/concurrency/immediate-execution.mdx
+  s_3c9c0e1e9e732b::t_b2feda04277027 23
+  s_3c9c0e1e9e732b::t_8c7095f13230f4 16,20,25,30
+  s_3c9c0e1e9e732b::t_9d4a7ef915925f 18-19,26,28
+  s_3c9c0e1e9e732b::t_ba590a09a01b65 17,21-22,24,27,29
+  s_3c9c0e1e9e732b::t_5e649e07c77fe4 31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3f46da5c15a45733028c4ead344b112a9311224b",
+  "prompts": {},
+  "sessions": {
+    "s_3c9c0e1e9e732b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cffd-f6b0-7251-886c-839712464253",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
