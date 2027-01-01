@@ -629,11 +629,12 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
 
                     handler_task.add_done_callback(consume_late_task_exception)
 
-    def _on_handler_timeout(self, event: 'BaseEvent[T_EventResultType]') -> EventHandlerTimeoutError:
+    def _handler_timeout_error(self, event: 'BaseEvent[T_EventResultType]') -> EventHandlerTimeoutError:
         children = f' and interrupted any processing of {len(event.event_children)} child events' if event.event_children else ''
-        timeout_error = EventHandlerTimeoutError(
-            f'Event handler {self.handler.label}({event}) timed out after {self.timeout}s{children}'
-        )
+        return EventHandlerTimeoutError(f'Event handler {self.handler.label}({event}) timed out after {self.timeout}s{children}')
+
+    def _on_handler_timeout(self, event: 'BaseEvent[T_EventResultType]') -> EventHandlerTimeoutError:
+        timeout_error = self._handler_timeout_error(event)
         self._handler_timeout_expired = True
         self.update(error=timeout_error)
         event._cancel_pending_child_processing(timeout_error)  # pyright: ignore[reportPrivateUsage]
@@ -654,6 +655,11 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         self._handler_timeout_expired = False
         self._timeout_diagnostic_logged = False
 
+    def _normalize_handler_error(self, event: 'BaseEvent[T_EventResultType]', exc: Exception) -> Exception:
+        if isinstance(exc, TimeoutError) and not isinstance(exc, EventHandlerTimeoutError):
+            return EventHandlerTimeoutError(str(exc) or f'Event handler {self.handler.label}({event}) timed out')
+        return exc
+
     def _on_handler_error(
         self,
         event: 'BaseEvent[T_EventResultType]',
@@ -662,10 +668,7 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         *,
         format_exception_for_log: Callable[[BaseException], str],
     ) -> None:
-        normalized_error: Exception = exc
-        if isinstance(exc, TimeoutError) and not isinstance(exc, EventHandlerTimeoutError):
-            timeout_message = str(exc) or f'Event handler {self.handler.label}({event}) timed out'
-            normalized_error = EventHandlerTimeoutError(timeout_message)
+        normalized_error = self._normalize_handler_error(event, exc)
 
         self.update(error=normalized_error)
         red = '\033[91m'
@@ -916,6 +919,15 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
         if name in ('event_ttl', 'event_result_ttl') and self.event_status == EventStatus.COMPLETED:
+            if self._session is not None and not self._session.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
+                self._session.request(
+                    'update_ttl',
+                    bus_id=self._session.bus.id,
+                    event_id=self.event_id,
+                    event_ttl=self.event_ttl,
+                    event_result_ttl=self.event_result_ttl,
+                )
+                return
             from abxbus.event_bus import EventBus
 
             for bus in EventBus.iter_all_instances():

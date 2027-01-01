@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"strings"
@@ -24,7 +25,16 @@ type session struct {
 	deliveries atomic.Int64
 }
 
+type eventTtl struct {
+	EventTTL         *float64           `json:"event_ttl"`
+	EventResultTTL   *float64           `json:"event_result_ttl"`
+	HandlerResultTTL map[string]float64 `json:"handler_result_ttl"`
+}
+
 type coreReply struct {
+	EventTTL          *float64            `json:"event_ttl"`
+	EventResultTTL    *float64            `json:"event_result_ttl"`
+	Retained          map[string]eventTtl `json:"retained"`
 	Type              string              `json:"type"`
 	BusID             string              `json:"bus_id"`
 	HandlerID         string              `json:"handler_id"`
@@ -153,6 +163,9 @@ func (event *BaseEvent) decodeErrors() {
 				if detail["type"] == "EventHandlerAbortedError" && message == "timeout" {
 					message = "Aborted running handler due to event timeout"
 				}
+				if detail["type"] == "EventHandlerTimeoutError" && message == "timeout" && result.HandlerTimeout != nil {
+					message = fmt.Sprintf("%s.on(%s, %s) timed out after %.3fs", result.EventBusName, event.EventType, result.HandlerName, *result.HandlerTimeout)
+				}
 				result.Error = message
 			}
 		}
@@ -198,6 +211,10 @@ func (s *session) listen(bus *EventBus) {
 		if err != nil {
 			s.cancel()
 			return
+		}
+		if call.Type == "slow_warning" {
+			SlowWarningLogger("[abxbus] " + call.Message)
+			continue
 		}
 		if call.Type == "cancel_handler" {
 			if interrupt, ok := calls.LoadAndDelete(call.InvocationID); ok {
@@ -262,11 +279,63 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 	}
 }
 
+func sameTTL(a, b *float64) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+func (s *session) retrackTTL(bus *EventBus) {
+	// Only the core knows which completed events still participate in
+	// trimming. Public fields can be changed or cleared without setters.
+	reply := s.must(map[string]any{"type": "get_ttl", "bus_id": bus.ID})
+	if !sameTTL(bus.EventTTL, reply.EventTTL) || !sameTTL(bus.EventResultTTL, reply.EventResultTTL) {
+		s.must(map[string]any{"type": "update_ttl", "bus_id": bus.ID, "event_ttl": bus.EventTTL, "event_result_ttl": bus.EventResultTTL})
+	}
+	for handle, previous := range reply.Retained {
+		ref, ok := eventHandles.Load(handle)
+		if !ok {
+			continue
+		}
+		event := ref.(weak.Pointer[BaseEvent]).Value()
+		if event == nil {
+			continue
+		}
+		event.mu.Lock()
+		if event.Bus != bus || event.EventStatus != "completed" {
+			event.mu.Unlock()
+			continue
+		}
+		ttl, resultTTL := event.EventTTL, event.EventResultTTL
+		var handlers map[string]*float64
+		for id, result := range event.EventResults {
+			if result.Handler == nil || result.EventBusID != bus.ID {
+				continue
+			}
+			old, set := previous.HandlerResultTTL[id]
+			current := result.Handler.HandlerResultTTL
+			if (current == nil && !set) || (current != nil && set && *current == old) {
+				continue
+			}
+			if handlers == nil {
+				handlers = make(map[string]*float64)
+			}
+			handlers[id] = current
+		}
+		event.mu.Unlock()
+		if !sameTTL(ttl, previous.EventTTL) || !sameTTL(resultTTL, previous.EventResultTTL) || handlers != nil {
+			update := map[string]any{"type": "update_ttl", "bus_id": bus.ID, "event_id": event.EventID, "handle": handle, "event_ttl": ttl, "event_result_ttl": resultTTL}
+			if handlers != nil {
+				update["handler_result_ttl"] = handlers
+			}
+			s.must(update)
+		}
+	}
+}
+
 func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	if source := event.Bus; source != nil && source.session != nil && source.session.ctx.Err() == nil {
 		// Forwarding must not create a second delivery or release the
 		// emitter's event before the last bus has finished.
-		snapshot := source.session.must(map[string]any{"type": "forward_event", "bus_id": bus.ID, "event_id": event.EventID}).Event
+		snapshot := source.session.must(map[string]any{"type": "forward_event", "bus_id": bus.ID, "event_id": event.EventID, "event_timeout": event.EventTimeout}).Event
 		event.mu.Lock()
 		if event.EventStatus != "completed" || snapshot.EventStatus == "completed" {
 			event.EventPath = snapshot.EventPath
@@ -275,6 +344,7 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 		event.mu.Unlock()
 		return
 	}
+	s.retrackTTL(bus)
 	var reply coreReply
 	if active := bus.locks.currentHandler().result; active != nil && event.EventParentID != nil && *event.EventParentID == active.EventID {
 		reply = s.must(map[string]any{"type": "emit_child", "invocation_id": active.Event.invocationID, "event": event})
@@ -380,8 +450,13 @@ func (event *BaseEvent) applySnapshot(snapshot *BaseEvent) {
 	event.EventPendingBusCount = snapshot.EventPendingBusCount
 	event.EventResults = snapshot.EventResults
 	event.eventResultOrder = snapshot.eventResultOrder
+	event.Bus.mu.Lock()
+	defer event.Bus.mu.Unlock()
 	for _, result := range event.EventResults {
 		result.Event = event
+		if result.EventBusID == event.Bus.ID {
+			result.Handler = event.Bus.handlers[result.HandlerID]
+		}
 	}
 }
 

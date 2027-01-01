@@ -67,7 +67,7 @@ impl EventBus {
                 id: Some(bus_id),
                 ..options
             },
-            false,
+            true,
             false,
             Some(host.clone()),
         );
@@ -86,6 +86,10 @@ impl EventBus {
                     .request_async(Request::WaitInvocation { timeout: None });
                 drop(bus);
                 let (invocation_id, handler_id, event) = match next.await {
+                    Ok(Reply::SlowWarning { message }) => {
+                        eprintln!("{message}");
+                        continue;
+                    }
                     Ok(Reply::CancelHandler { invocation_id, .. }) => {
                         if let Some(handle) = calls.lock().remove(&invocation_id) {
                             handle.abort();
@@ -304,6 +308,66 @@ impl TachyonTransport {
         event_ids.into_iter().zip(events)
     }
 
+    fn retrack_ttl(&self, bus: &EventBus) -> Result<(), String> {
+        let Reply::Ttl {
+            event_ttl,
+            event_result_ttl,
+            retained,
+        } = self.request_sync(Request::GetTtl {
+            bus_id: bus.id.clone(),
+        })?
+        else {
+            return Err("expected TTLs".into());
+        };
+        if bus.event_ttl != event_ttl || bus.event_result_ttl != event_result_ttl {
+            self.request_sync(Request::UpdateTtl {
+                bus_id: bus.id.clone(),
+                event_id: None,
+                handle: None,
+                event_ttl: bus.event_ttl,
+                event_result_ttl: bus.event_result_ttl,
+                handler_result_ttl: HashMap::new(),
+            })?;
+        }
+        for (handle, previous) in retained {
+            // Drop the registry lock before upgrading the next handle: a
+            // last Arc being dropped unregisters itself under the same lock.
+            let event = HANDLES.lock().get(&handle).and_then(Weak::upgrade);
+            let Some(event) = event else { continue };
+            if event.runtime_eventbus_id().as_deref() != Some(&bus.id) {
+                continue;
+            }
+            let data = event.inner.lock();
+            if data.event_status != EventStatus::Completed {
+                continue;
+            }
+            let current = crate::protocol::EventTtl::read(&data, &bus.id);
+            if current == previous {
+                continue;
+            }
+            let handler_result_ttl = previous
+                .handler_result_ttl
+                .keys()
+                .chain(current.handler_result_ttl.keys())
+                .filter(|id| {
+                    current.handler_result_ttl.get(*id) != previous.handler_result_ttl.get(*id)
+                })
+                .map(|id| (id.clone(), current.handler_result_ttl.get(id).copied()))
+                .collect();
+            let request = Request::UpdateTtl {
+                bus_id: bus.id.clone(),
+                event_id: Some(data.event_id.clone()),
+                handle: Some(handle),
+                event_ttl: data.event_ttl,
+                event_result_ttl: data.event_result_ttl,
+                handler_result_ttl,
+            };
+            drop(data);
+            self.request_sync(request)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn emit(
         self: &Arc<Self>,
         bus: &EventBus,
@@ -325,6 +389,7 @@ impl TachyonTransport {
                 } = source.request_sync(Request::ForwardEvent {
                     bus_id: bus.id.clone(),
                     event_id,
+                    event_timeout: event.inner.lock().event_timeout,
                 })?
                 else {
                     return Err("expected event_snapshot".into());
@@ -342,6 +407,7 @@ impl TachyonTransport {
                 return Ok(());
             }
         }
+        self.retrack_ttl(bus)?;
         let Value::Object(payload) = event.to_json_value() else {
             return Err("invalid event".into());
         };
@@ -478,6 +544,13 @@ impl TachyonTransport {
             inner.event_pending_bus_count = data.event_pending_bus_count;
             inner.event_blocks_parent_completion = data.event_blocks_parent_completion;
             inner.event_results = data.event_results;
+            // JSON null represents an absent value on a failed invocation.
+            // A successful handler returning JSON null still has a result.
+            for result in inner.event_results.values_mut() {
+                if result.status == EventResultStatus::Error && result.result == Some(Value::Null) {
+                    result.result = None;
+                }
+            }
             inner.event_result_order = data.event_result_order;
             if inner.event_status == EventStatus::Completed {
                 event.completed.notify(usize::MAX);

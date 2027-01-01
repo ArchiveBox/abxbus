@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 from collections.abc import Iterator
 from contextvars import ContextVar
@@ -36,6 +37,7 @@ _ERRORS: dict[str, type[BaseException]] = {
         RuntimeError,
         ValueError,
         TypeError,
+        TimeoutError,
     )
 }
 
@@ -47,6 +49,8 @@ def _decode(data: bytes) -> dict[str, Any]:
     records = [reply['event']] if 'event' in reply else reply.get('events', ())
     for record in records:
         for result in record.get('event_results', {}).values():
+            if result.pop('handler_timeout_expired', False):
+                reply.setdefault('expired', set()).add(result['id'])
             error: dict[str, str] | None = result.get('error')
             if error is not None and error['type'] in _ERRORS:
                 result['error'] = _ERRORS[error['type']](error['message'])
@@ -224,6 +228,9 @@ class Session:
         try:
             while True:
                 call = await self.submit('wait_invocation')
+                if call['type'] == 'slow_warning':
+                    logging.getLogger('abxbus').warning('%s', call['message'])
+                    continue
                 key = call['invocation_id']
                 if call['type'] == 'cancel_handler':
                     task = self.calls.get(key)
@@ -264,10 +271,15 @@ class Session:
                 assert callback is not None
                 try:
                     result = await callback(event)
+                    if isinstance(result, BaseException):
+                        raise result
+                except Exception as exc:
+                    # Retain the original exception on its actual result,
+                    # including a parent re-raising a child's exception.
+                    current.error = current._normalize_handler_error(event, exc)  # pyright: ignore[reportPrivateUsage]
+                    raise current.error
                 finally:
                     current._publish_result = None  # pyright: ignore[reportPrivateUsage]
-                if isinstance(result, BaseException):
-                    raise result
                 if result is not None and not isinstance(result, BaseEvent) and event.event_result_type is not None:
                     result = validate_result_against_type(event.event_result_type, result)
                 reply = self.submit(
@@ -292,7 +304,9 @@ class Session:
         if source is not None and not source.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
             # Forward the daemon's original event. Only the original emitter
             # owns a completion subscription and its matching release.
-            snapshot = source.request('forward_event', bus_id=self.bus.id, event_id=event.event_id)['event']
+            snapshot = source.request(
+                'forward_event', bus_id=self.bus.id, event_id=event.event_id, event_timeout=event.event_timeout
+            )['event']
             event.event_path = snapshot['event_path']
             event.event_pending_bus_count = snapshot['event_pending_bus_count']
             return
@@ -357,6 +371,13 @@ class Session:
             return
         record = reply['event']
         for key, result in record.get('event_results', {}).items():
+            local = event.event_results.get(key)
+            error = result.get('error')
+            if local is not None and local.id == result['id'] and local.error is not None:
+                # A deadline or first-mode cancellation can win before the
+                # response. Never replace that authoritative outcome.
+                if type(local.error) is type(error) and str(local.error) == str(error):
+                    result['error'] = local.error
             value = result.get('result')
             if isinstance(value, dict) and 'event_type' in value and 'event_id' in value:
                 # The daemon only knows the event schema. Restore the exact
@@ -377,6 +398,12 @@ class Session:
             if field != 'event_result_type':
                 setattr(event, field, getattr(snapshot, field))
         if snapshot.event_status == EventStatus.COMPLETED:
+            if expired := reply.get('expired'):
+                for entry in event.event_results.values():
+                    if entry.id in expired:
+                        entry.error = entry._handler_timeout_error(event)  # pyright: ignore[reportPrivateUsage]
+                        entry._handler_timeout_expired = True  # pyright: ignore[reportPrivateUsage]
+                        entry._log_timeout_diagnostic_if_needed(event)  # pyright: ignore[reportPrivateUsage]
             signal = event.event_completed_signal
             if signal is not None:
                 signal.set()

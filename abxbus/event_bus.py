@@ -383,6 +383,11 @@ class EventBus:
         # Register this instance
         type(self).all_instances.add(self)
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name in ('event_ttl', 'event_result_ttl') and (session := self.__dict__.get('_session')) and not self._destroyed:
+            session.request('update_ttl', bus_id=self.id, event_ttl=self.event_ttl, event_result_ttl=self.event_result_ttl)
+
     def _raise_if_destroyed(self) -> None:
         if self._destroyed:
             raise RuntimeError(f'{self} has been destroyed and cannot be used again')
@@ -1804,8 +1809,9 @@ class EventBus:
 
         if self._session is not None:
             self._session.start()
-            async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
-                reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=timeout)
+            remaining_timeout = timeout if timeout and timeout > 0 else None
+            async with asyncio.timeout(remaining_timeout):
+                reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=remaining_timeout)
                 if not reply['idle']:
                     raise TimeoutError(f'Timed out waiting for {self} to become idle')
                 # The daemon has settled, but terminal replies can still be

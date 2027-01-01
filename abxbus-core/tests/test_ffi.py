@@ -143,7 +143,13 @@ def test_shared_dispatch(runtime: str):
     # bus names, so give each its own daemon even when pytest runs in parallel.
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
-    suites = ('eventbus_forwarding', 'eventbus_dispatch_parent_tracking', 'event_handler_first', 'eventbus_find')
+    suites = (
+        'eventbus_forwarding',
+        'eventbus_dispatch_parent_tracking',
+        'event_handler_first',
+        'eventbus_find',
+        'eventbus_timeout',
+    )
     if runtime == 'python':
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
@@ -156,6 +162,7 @@ def test_shared_dispatch(runtime: str):
             'tests/EventBus_dispatch_parent_tracking.test.ts',
             'tests/EventHandler_first.test.ts',
             'tests/EventBus_find.test.ts',
+            'tests/EventBus_timeout.test.ts',
         ]
     elif runtime == 'go':
         # Build the whole package so file-local selections still have access

@@ -189,6 +189,7 @@ struct Invocation {
 }
 
 enum Delivery {
+    SlowWarning(String),
     Invoke(u64),
     Cancel(u64, String),
 }
@@ -205,6 +206,10 @@ struct State {
     waiters: HashMap<String, (String, Sender<()>, Arc<Waiter>)>,
     process_id: Option<u32>,
     buses: HashMap<String, Arc<EventBus>>,
+    // Compare directly writable defaults with what this host last supplied.
+    // A peer changing the shared defaults must not cause an unrelated emit
+    // on this connection to silently restore the old values.
+    bus_ttl: HashMap<String, (Option<f64>, Option<f64>)>,
     handlers: HashMap<(String, String), String>,
     // A caller can retain a BaseEvent after eviction (including max_history_size=0).
     // Keep its actual Arc until ReleaseEvent, never a second copy of the results.
@@ -252,6 +257,8 @@ fn duration(seconds: f64) -> Result<Duration, String> {
 impl<S: EventStore> Session<S> {
     fn detach(&self, state: &mut State, bus_id: &str) -> Result<(), String> {
         let bus = state.buses.remove(bus_id).ok_or("unknown bus")?;
+        state.bus_ttl.remove(bus_id);
+        bus.set_slow_warning_listener(std::ptr::from_ref(self) as usize, None);
         state
             .pauses
             .retain(|_, guard| !guard.is_for_manager(&bus.locks));
@@ -474,6 +481,7 @@ impl<S: EventStore + 'static> Session<S> {
                 return Err("session closed".into());
             }
             let id = match delivery {
+                Delivery::SlowWarning(message) => return Ok(Reply::SlowWarning { message }),
                 Delivery::Cancel(invocation_id, error) => {
                     return Ok(Reply::CancelHandler {
                         invocation_id,
@@ -556,7 +564,21 @@ impl<S: EventStore + 'static> Session<S> {
                     return Err("session process changed".into());
                 }
                 state.process_id = process_id;
+                options.validate()?;
+                let ttl = (options.event_ttl, options.event_result_ttl);
                 let bus = self.core.store.register_bus(name, options, process_id)?;
+                state.bus_ttl.insert(bus.id.clone(), ttl);
+                // Only hosts with a callback listener receive diagnostics.
+                // The timer remains on the core's clock, alongside deadlines.
+                if process_id.is_some() {
+                    let tx = self.tx.clone();
+                    bus.set_slow_warning_listener(
+                        Arc::as_ptr(self) as usize,
+                        Some(Arc::new(move |message| {
+                            let _ = tx.try_send(Delivery::SlowWarning(message.to_owned()));
+                        })),
+                    );
+                }
                 let bus_id = bus.id.clone();
                 if state.buses.insert(bus_id.clone(), bus).is_some() {
                     self.core.store.unregister_bus(&bus_id, process_id);
@@ -613,6 +635,70 @@ impl<S: EventStore + 'static> Session<S> {
                 state.handlers.insert((bus_id, id.clone()), event_pattern);
                 Ok(Reply::HandlerRegistered { handler_id: id })
             }
+            Request::UpdateHandler {
+                bus_id,
+                handler_id,
+                options,
+            } => {
+                let state = self.state.lock();
+                let pattern = state
+                    .handlers
+                    .get(&(bus_id.clone(), handler_id.clone()))
+                    .ok_or("unknown handler")?;
+                state.buses[&bus_id].update_handler(pattern, &handler_id, options)?;
+                Ok(Reply::Ok)
+            }
+            Request::GetTtl { bus_id } => {
+                let bus = self.bus(&bus_id)?;
+                let (event_ttl, event_result_ttl) = *self
+                    .state
+                    .lock()
+                    .bus_ttl
+                    .get(&bus_id)
+                    .ok_or("unknown bus")?;
+                // Public fields in Go and Rust have no mutation hooks. Return
+                // handles and TTLs only, never payloads or expired objects.
+                let mut retained = HashMap::new();
+                for id in bus.event_history_ids() {
+                    let Some(event) = bus.event_by_id(&id) else {
+                        continue;
+                    };
+                    let data = event.inner.lock();
+                    if data.event_status == abxbus::types::EventStatus::Completed {
+                        retained.insert(
+                            event.handle(),
+                            crate::protocol::EventTtl::read(&data, &bus_id),
+                        );
+                    }
+                }
+                Ok(Reply::Ttl {
+                    event_ttl,
+                    event_result_ttl,
+                    retained,
+                })
+            }
+            Request::UpdateTtl {
+                bus_id,
+                event_id,
+                handle,
+                handler_result_ttl,
+                event_ttl,
+                event_result_ttl,
+            } => {
+                self.bus(&bus_id)?.update_ttl(
+                    event_id.as_deref(),
+                    handle.as_deref(),
+                    handler_result_ttl,
+                    event_ttl,
+                    event_result_ttl,
+                )?;
+                if event_id.is_none() {
+                    if let Some(values) = self.state.lock().bus_ttl.get_mut(&bus_id) {
+                        *values = (event_ttl, event_result_ttl);
+                    }
+                }
+                Ok(Reply::Ok)
+            }
             Request::UnregisterHandler { bus_id, handler_id } => {
                 let mut state = self.state.lock();
                 let pattern = state
@@ -629,7 +715,7 @@ impl<S: EventStore + 'static> Session<S> {
                 integer_fields,
             } => {
                 let bus = self.bus(&bus_id)?;
-                let event = BaseEvent::try_new("", event)?;
+                let event = BaseEvent::from_host(event)?;
                 if !integer_fields.is_empty() {
                     let _ = event.integer_fields.set(integer_fields);
                 }
@@ -646,7 +732,7 @@ impl<S: EventStore + 'static> Session<S> {
                 event,
                 integer_fields,
             } => {
-                let child = BaseEvent::try_new("", event)?;
+                let child = BaseEvent::from_host(event)?;
                 if !integer_fields.is_empty() {
                     let _ = child.integer_fields.set(integer_fields);
                 }
@@ -667,11 +753,17 @@ impl<S: EventStore + 'static> Session<S> {
                 )?;
                 Ok(state.emitted(event_id, child))
             }
-            Request::ForwardEvent { bus_id, event_id } => {
-                let (event, pruned_results) = self
-                    .core
-                    .store
-                    .forward_event(&bus_id, self.event(&event_id)?)?;
+            Request::ForwardEvent {
+                bus_id,
+                event_id,
+                event_timeout,
+            } => {
+                let event = self.event(&event_id)?;
+                if let Some(timeout) = event_timeout {
+                    duration(timeout)?;
+                    event.inner.lock().event_timeout = Some(timeout);
+                }
+                let (event, pruned_results) = self.core.store.forward_event(&bus_id, event)?;
                 Ok(Reply::EventSnapshot {
                     pruned_results,
                     event: event.to_invocation_json(),

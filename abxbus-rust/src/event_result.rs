@@ -41,6 +41,9 @@ pub struct EventResult {
     // Only a remote invocation needs an interrupt across the transport.
     // Local callbacks should pay no allocation cost for a cancellation signal.
     interrupted: Option<Arc<event_listener::Event>>,
+    // A callback may itself propagate another handler's timeout. Only a
+    // deadline won by this invocation should trigger timeout diagnostics.
+    pub(crate) handler_timeout_expired: bool,
     // JSON alone cannot distinguish an untyped native integer from a
     // JavaScript number. Keep that distinction out of public event JSON.
     #[doc(hidden)]
@@ -135,6 +138,7 @@ impl<'de> Deserialize<'de> for EventResult {
                 event_children: nested.event_children,
                 queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
                 interrupted: None,
+                handler_timeout_expired: false,
                 result_type: None,
             });
         }
@@ -159,6 +163,7 @@ impl EventResult {
             event_children: vec![],
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
+            handler_timeout_expired: false,
             result_type: None,
         }
     }
@@ -410,6 +415,7 @@ impl EventResult {
             "RuntimeError",
             "ValueError",
             "TypeError",
+            "TimeoutError",
             "Exception",
         ] {
             let prefix = format!("{error_type}: ");
@@ -561,6 +567,7 @@ impl EventResult {
             event_children,
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
+            handler_timeout_expired: false,
             result_type: None,
         })
     }

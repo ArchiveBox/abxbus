@@ -282,12 +282,27 @@ impl BaseEvent {
         event_type: impl Into<String>,
         payload: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
+        Self::from_payload(event_type, payload, false)
+    }
+
+    #[doc(hidden)]
+    pub fn from_host(payload: Map<String, Value>) -> Result<Arc<Self>, String> {
+        Self::from_payload("", payload, true)
+    }
+
+    fn from_payload(
+        event_type: impl Into<String>,
+        payload: Map<String, Value>,
+        from_host: bool,
+    ) -> Result<Arc<Self>, String> {
         let mut payload = payload;
         let event_type = payload
             .remove("event_type")
             .and_then(|value| serde_json::from_value::<String>(value).ok())
             .unwrap_or_else(|| event_type.into());
-        Self::validate_event_type(&event_type)?;
+        // A hyphen is legal in a TypeScript event type but not a Rust
+        // identifier. Preserve the original key for routing and history.
+        Self::validate_event_type(&event_type, from_host)?;
 
         let event_version =
             take_string(&mut payload, "event_version")?.unwrap_or_else(|| "0.0.1".to_string());
@@ -383,7 +398,7 @@ impl BaseEvent {
             .map(|eventbus_id| eventbus_id.to_string())
     }
 
-    fn validate_event_type(event_type: &str) -> Result<(), String> {
+    fn validate_event_type(event_type: &str, from_host: bool) -> Result<(), String> {
         let mut chars = event_type.chars();
         let Some(first) = chars.next() else {
             return Err("Invalid event name: empty".to_string());
@@ -391,7 +406,7 @@ impl BaseEvent {
         if first == '_' || !first.is_ascii_alphabetic() {
             return Err(format!("Invalid event name: {event_type}"));
         }
-        if !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric()) {
+        if !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric() || (from_host && ch == '-')) {
             return Err(format!("Invalid event name: {event_type}"));
         }
         Ok(())
@@ -954,6 +969,9 @@ impl BaseEvent {
                         let mut value = result.to_flat_json_value();
                         if include_result_metadata {
                             value["timeout"] = serde_json::json!(result.timeout);
+                            if result.handler_timeout_expired {
+                                value["handler_timeout_expired"] = Value::Bool(true);
+                            }
                         }
                         if include_result_metadata && value["result"].is_i64() {
                             if let Some(kind) = &result.result_type {

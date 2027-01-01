@@ -1697,6 +1697,9 @@ func (b *EventBus) WaitUntilIdle(timeout *float64) bool {
 	}
 	if b.session != nil {
 		start := time.Now()
+		if timeout != nil && *timeout <= 0 {
+			timeout = nil
+		}
 		if !b.session.must(map[string]any{"type": "wait_bus_idle", "bus_id": b.ID, "timeout": timeout}).Idle {
 			return false
 		}

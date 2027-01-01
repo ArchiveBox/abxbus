@@ -533,6 +533,10 @@ export class EventBus {
   }
 
   _trackRuntimeTTLChange(event: BaseEvent): void {
+    if (this._session) {
+      this._session.updateTTL(event)
+      return
+    }
     this._trackCompletedEventTTLDeadlinesAcrossBuses(event)
   }
 

@@ -3,11 +3,14 @@ import { BaseEvent, type EventWaitOptions } from './BaseEvent.js'
 import type { EventBus } from './EventBus.js'
 import { EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerTimeoutError, type EventHandler } from './EventHandler.js'
 import { EventResult } from './EventResult.js'
+import { RetryTimeoutError } from './retry.js'
 import { createAsyncLocalStorage } from './async_context.js'
 import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
 
 type Reply = {
+  message: string
   handle: string
+  handles: string[]
   pruned_results?: Record<string, string[]>
   type: string
   bus_id: string
@@ -39,11 +42,12 @@ function hydrate<T extends BaseEvent>(event: T): T {
       continue
     }
     if (result.result === null) result.result = undefined
-    const cause = new Error(error.message)
+    const expired = error.type === 'EventHandlerAbortedError' && error.message === 'timeout'
+    const cause = expired ? new EventHandlerTimeoutError('event timeout', { event_result: result }) : new Error(error.message)
     const params = { event_result: result, cause }
     switch (error.type) {
       case 'EventHandlerAbortedError':
-        result.error = new EventHandlerAbortedError(error.message, params)
+        result.error = new EventHandlerAbortedError(expired ? 'Aborted running handler due to event timeout' : error.message, params)
         break
       case 'EventHandlerCancelledError':
         result.error = new EventHandlerCancelledError(error.message, params)
@@ -106,6 +110,18 @@ export class Session {
     }
     bus.id = this.transport.request({ type: 'register_bus', name: bus.name, process_id: process.pid, options }).bus_id
     bus.event_history._session = this
+    for (const key of ['event_ttl', 'event_result_ttl'] as const) {
+      let value = bus[key]
+      Object.defineProperty(bus, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => value,
+        set: (next: number | null) => {
+          value = next
+          this.updateTTL()
+        },
+      })
+    }
   }
 
   history(event_id: string | null, ids_only: boolean): Reply {
@@ -123,10 +139,24 @@ export class Session {
   children(event_id: string): BaseEvent[] | undefined {
     if (this.closed) return undefined
     const reply = this.transport.request({ type: 'event_children', bus_id: this.bus.id, event_id })
-    return reply.events.map((record) => {
+    return reply.events.map((record, index) => {
+      const original = Session.handles.get(reply.handles[index]!)?.deref()
+      if (original) return original
       const child = hydrate(BaseEvent.fromJSON(record))
       child.event_bus = this.bus
       return child
+    })
+  }
+
+  updateTTL(event?: BaseEvent): void {
+    if (this.closed) return
+    const source = event ?? this.bus
+    this.transport.request({
+      type: 'update_ttl',
+      bus_id: this.bus.id,
+      event_id: event?.event_id,
+      event_ttl: source.event_ttl,
+      event_result_ttl: source.event_result_ttl,
     })
   }
 
@@ -144,6 +174,43 @@ export class Session {
     } = handler
     const options = { id, handler_file_path, handler_timeout, handler_slow_timeout, handler_result_ttl, handler_registered_at }
     this.transport.request({ type: 'register_handler', bus_id: eventbus_id, event_pattern, handler_name, options })
+    // Shared registrations have writable options. Publish edits when made,
+    // without scanning or comparing the registry on each emit.
+    const owner = new WeakRef(this)
+    const update = () => {
+      const session = owner.deref()
+      if (!session || session.closed || session.bus.handlers.get(id) !== handler) return
+      session.transport.request({
+        type: 'update_handler',
+        bus_id: eventbus_id,
+        handler_id: id,
+        options: {
+          handler_timeout: handler.handler_timeout,
+          handler_slow_timeout: handler.handler_slow_timeout,
+          handler_result_ttl: handler.handler_result_ttl,
+        },
+      })
+    }
+    for (const key of ['handler_timeout', 'handler_slow_timeout'] as const) {
+      let value = handler[key]
+      Object.defineProperty(handler, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => value,
+        set: (next: number | null | undefined) => {
+          value = next
+          update()
+        },
+      })
+    }
+    const ttl = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(handler), 'handler_result_ttl')!
+    Object.defineProperty(handler, 'handler_result_ttl', {
+      ...ttl,
+      set: (next) => {
+        ttl.set!.call(handler, next)
+        update()
+      },
+    })
     if (!this.listening) {
       this.listening = true
       void this.listen()
@@ -160,6 +227,10 @@ export class Session {
         const call = await new Promise<Reply>((resolve, reject) => {
           this.transport.waitInvocation((error, reply) => (error ? reject(error) : resolve(reply)))
         })
+        if (call.type === 'slow_warning') {
+          console.warn(`[abxbus] ${call.message}`)
+          continue
+        }
         if (call.type === 'cancel_handler') {
           const result = this.calls.get(call.invocation_id)
           if (result) this.abort(result, new Error('stale invocation'))
@@ -192,6 +263,8 @@ export class Session {
       if (!handler) throw new Error('unknown handler')
       const result = new EventResult({ event, handler })
       this.calls.set(call.invocation_id, result)
+      const owner = Session.handles.get(call.handle)?.deref()
+      if (owner && owner.event_status !== 'completed') owner.event_results.set(handler.id, result)
       const abort = result._markStarted(false)
       const scoped = this.bus._getEventProxyScopedToThisBus(event, result)
       const value = await Promise.race([handler._handler_async(scoped), abort])
@@ -203,7 +276,17 @@ export class Session {
       outcome = { status: 'completed', result: returned instanceof BaseEvent ? returned.toJSON() : (returned ?? null) }
     } catch (error) {
       if (error instanceof EventHandlerAbortedError && this.calls.get(call.invocation_id)?.error === error) return
-      outcome = { status: 'error', error: error instanceof Error ? error.message : String(error) }
+      const result = this.calls.get(call.invocation_id)
+      if (error instanceof RetryTimeoutError && result) {
+        result.error = new EventHandlerTimeoutError(error.message, {
+          event_result: result,
+          cause: error,
+          timeout_seconds: error.timeout_seconds,
+        })
+        outcome = { status: 'error', error: `EventHandlerTimeoutError: ${error.message}` }
+      } else {
+        outcome = { status: 'error', error: error instanceof Error ? error.message : String(error) }
+      }
     } finally {
       this.calls.delete(call.invocation_id)
     }
@@ -223,6 +306,7 @@ export class Session {
         type: 'forward_event',
         bus_id: this.bus.id,
         event_id: event.event_id,
+        event_timeout: event.event_timeout,
       })
       Session.prune(reply)
       const snapshot = reply.event as Pick<BaseEvent, 'event_path' | 'event_pending_bus_count'>
@@ -274,11 +358,40 @@ export class Session {
     event.event_pending_bus_count = snapshot.event_pending_bus_count
     event.event_blocks_parent_completion = snapshot.event_blocks_parent_completion
     event.event_status = snapshot.event_status
-    event.event_results.clear()
     for (const [id, result] of snapshot.event_results) {
       result.event = event
-      event.event_results.set(id, result)
+      const local = event.event_results.get(id)?.error
+      if (
+        local instanceof EventHandlerTimeoutError &&
+        result.error instanceof EventHandlerTimeoutError &&
+        local.message === result.error.message
+      ) {
+        local.event_result = result
+        result.error = local
+      }
+      if (result.error instanceof EventHandlerAbortedError && result.error.cause instanceof EventHandlerTimeoutError) {
+        // A parent's deadline cancels its awaited child. Both snapshots
+        // describe the same cause but can be delivered in either order.
+        const cause = result.error.cause
+        for (const child of result.event_children) {
+          const link = () => {
+            for (const entry of child.event_results.values()) {
+              const error = entry.error
+              if (
+                (error instanceof EventHandlerAbortedError || error instanceof EventHandlerCancelledError) &&
+                error.message.includes('due to parent error: parent event timed out')
+              ) {
+                error.cause = cause
+              }
+            }
+          }
+          if (child.event_status === 'completed') link()
+          else void child._completion?.then(link, () => undefined)
+        }
+      }
     }
+    event.event_results.clear()
+    for (const [id, result] of snapshot.event_results) event.event_results.set(id, result)
     return event
   }
 
@@ -331,7 +444,11 @@ export class Session {
 
   async waitUntilIdle(timeout: number | null): Promise<boolean> {
     const start = performance.now()
-    const reply = await this.transport.requestAsync({ type: 'wait_bus_idle', bus_id: this.bus.id, timeout })
+    const reply = await this.transport.requestAsync({
+      type: 'wait_bus_idle',
+      bus_id: this.bus.id,
+      timeout: timeout && timeout > 0 ? timeout : null,
+    })
     if (!reply.idle || !this.completions.size) return reply.idle
     // Idle is decided by Rust. Drain only outstanding JS deliveries, using
     // what remains of the original timeout rather than restarting the clock.

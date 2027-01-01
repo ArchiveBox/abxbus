@@ -9,6 +9,31 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct EventTtl {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_ttl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_result_ttl: Option<f64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub handler_result_ttl: HashMap<String, f64>,
+}
+
+impl EventTtl {
+    pub fn read(data: &crate::base_event::BaseEventData, bus_id: &str) -> Self {
+        Self {
+            event_ttl: data.event_ttl,
+            event_result_ttl: data.event_result_ttl,
+            handler_result_ttl: data
+                .event_results
+                .iter()
+                .filter(|(_, r)| r.handler.eventbus_id == bus_id)
+                .filter_map(|(id, r)| Some((id.clone(), r.handler.handler_result_ttl?)))
+                .collect(),
+        }
+    }
+}
+
 // Python distinguishes future=True (no deadline) from future=1.0.
 // Keep that distinction on the wire, including for MessagePack peers.
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,6 +84,23 @@ pub enum HostToCoreMessage {
         bus_id: String,
         handler_id: String,
     },
+    UpdateHandler {
+        bus_id: String,
+        handler_id: String,
+        options: EventHandlerOptions,
+    },
+    GetTtl {
+        bus_id: String,
+    },
+    UpdateTtl {
+        bus_id: String,
+        event_id: Option<String>,
+        handle: Option<String>,
+        #[serde(default)]
+        handler_result_ttl: HashMap<String, Option<f64>>,
+        event_ttl: Option<f64>,
+        event_result_ttl: Option<f64>,
+    },
     EmitEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integer_fields: Vec<String>,
@@ -74,6 +116,7 @@ pub enum HostToCoreMessage {
     ForwardEvent {
         bus_id: String,
         event_id: String,
+        event_timeout: Option<f64>,
     },
     AwaitEvent {
         event_id: String,
@@ -206,6 +249,9 @@ pub enum CoreToHostMessage {
         handle: String,
         event: Value,
     },
+    SlowWarning {
+        message: String,
+    },
     CancelHandler {
         invocation_id: u64,
         error: String,
@@ -214,6 +260,11 @@ pub enum CoreToHostMessage {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         pruned_results: HashMap<String, Vec<String>>,
         event: Value,
+    },
+    Ttl {
+        event_ttl: Option<f64>,
+        event_result_ttl: Option<f64>,
+        retained: HashMap<String, EventTtl>,
     },
     EventHistory {
         event_ids: Vec<String>,

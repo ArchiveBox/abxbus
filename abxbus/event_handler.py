@@ -253,6 +253,23 @@ class EventHandler(BaseModel):
         super().__setattr__(name, value)
         if name == 'handler_result_ttl':
             _core.handler_ttl_changed()
+        if name in ('handler_timeout', 'handler_slow_timeout', 'handler_result_ttl'):
+            from abxbus.event_bus import EventBus
+
+            # Look up the registration only on an explicit edit. A copied
+            # handler or a handler returned by off() is not a live subscription.
+            for bus in EventBus.iter_all_instances():
+                if bus.handlers.get(self.id) is self and (session := bus._session) and not bus._destroyed:  # pyright: ignore[reportPrivateUsage]
+                    session.request(
+                        'update_handler',
+                        bus_id=bus.id,
+                        handler_id=self.id,
+                        options={
+                            'handler_timeout': self.handler_timeout,
+                            'handler_slow_timeout': self.handler_slow_timeout,
+                            'handler_result_ttl': self.handler_result_ttl,
+                        },
+                    )
 
     @field_validator('handler_name', mode='before')
     @classmethod

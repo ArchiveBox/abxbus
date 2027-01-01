@@ -132,6 +132,7 @@ impl FindRegistration {
 }
 
 struct BusRuntime {
+    host_callbacks: bool,
     queue: Mutex<PendingEventQueue<Arc<BaseEvent>>>,
     queue_notify: Event,
     // Completion wakes before runner bookkeeping is cleared. Keep idle
@@ -150,12 +151,30 @@ struct BusRuntime {
     max_history_size: Option<usize>,
     max_history_drop: bool,
     ttl_deadlines: Mutex<crate::dispatch::TTLDeadlines>,
+    // Shared buses live behind Arc. A host can change the defaults after
+    // registration without replacing the bus being used by other processes.
+    shared_ttl: Mutex<Option<(Option<f64>, Option<f64>)>>,
+    slow_warning_listeners: Mutex<HashMap<usize, SlowWarningListener>>,
     find_waiters: Mutex<Vec<FindWaiter>>,
     next_waiter_id: Mutex<u64>,
 }
 
 type HandlerJob = Box<dyn FnOnce() + Send + 'static>;
 type SlowWarningJob = Box<dyn FnOnce() + Send + 'static>;
+type SlowWarningListener = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl BusRuntime {
+    fn slow_warning(&self, message: String) {
+        let listeners = self.slow_warning_listeners.lock();
+        if listeners.is_empty() {
+            eprintln!("{message}");
+        } else {
+            for send in listeners.values() {
+                send(&message);
+            }
+        }
+    }
+}
 
 struct HandlerExecutor {
     sender: std_mpsc::Sender<HandlerJob>,
@@ -322,6 +341,21 @@ pub struct EventBusOptions {
     pub event_handler_slow_timeout: Option<f64>,
     pub event_handler_detect_file_paths: bool,
     pub max_handler_recursion_depth: usize,
+}
+
+impl EventBusOptions {
+    #[doc(hidden)]
+    pub fn validate(&self) -> Result<(), String> {
+        use crate::event_handler::validate_optional_seconds_at_least_minus_one;
+        validate_optional_seconds_nonnegative("event_timeout", self.event_timeout)?;
+        validate_optional_seconds_nonnegative("event_slow_timeout", self.event_slow_timeout)?;
+        validate_optional_seconds_nonnegative(
+            "event_handler_slow_timeout",
+            self.event_handler_slow_timeout,
+        )?;
+        validate_optional_seconds_at_least_minus_one("event_ttl", self.event_ttl)?;
+        validate_optional_seconds_at_least_minus_one("event_result_ttl", self.event_result_ttl)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -612,6 +646,9 @@ impl EventBus {
         #[cfg(all(unix, feature = "tachyon"))]
         if let (Some(name), Some(path)) = (&name, std::env::var_os("ABXBUS_CORE_SOCKET")) {
             if !path.is_empty() {
+                options
+                    .validate()
+                    .unwrap_or_else(|message| panic!("{message}"));
                 return Self::connect(name.clone(), options, path.as_ref());
             }
         }
@@ -629,7 +666,7 @@ impl EventBus {
         Self::new_with_options_and_loop(
             name,
             options,
-            false,
+            enforce_unique_name,
             enforce_unique_name,
             #[cfg(all(unix, feature = "tachyon"))]
             None,
@@ -639,42 +676,15 @@ impl EventBus {
     fn new_with_options_and_loop(
         name: Option<String>,
         options: EventBusOptions,
-        start_loop: bool,
+        native: bool,
         enforce_unique_name: bool,
         #[cfg(all(unix, feature = "tachyon"))] transport: Option<
             Arc<crate::tachyon::TachyonTransport>,
         >,
     ) -> Arc<Self> {
-        if let Some(timeout) = options.event_timeout {
-            assert!(
-                timeout.is_finite() && timeout >= 0.0,
-                "event_timeout must be finite and >= 0 or None"
-            );
-        }
-        if let Some(timeout) = options.event_slow_timeout {
-            assert!(
-                timeout.is_finite() && timeout >= 0.0,
-                "event_slow_timeout must be finite and >= 0 or None"
-            );
-        }
-        if let Some(timeout) = options.event_handler_slow_timeout {
-            assert!(
-                timeout.is_finite() && timeout >= 0.0,
-                "event_handler_slow_timeout must be finite and >= 0 or None"
-            );
-        }
-        if let Some(ttl) = options.event_ttl {
-            assert!(
-                ttl.is_finite() && ttl >= -1.0,
-                "event_ttl must be finite and >= -1 or None"
-            );
-        }
-        if let Some(ttl) = options.event_result_ttl {
-            assert!(
-                ttl.is_finite() && ttl >= -1.0,
-                "event_result_ttl must be finite and >= -1 or None"
-            );
-        }
+        options
+            .validate()
+            .unwrap_or_else(|message| panic!("{message}"));
         let event_timeout = Some(options.event_timeout.unwrap_or(60.0));
         let event_slow_timeout = Some(options.event_slow_timeout.unwrap_or(300.0));
         let event_handler_slow_timeout = Some(options.event_handler_slow_timeout.unwrap_or(30.0));
@@ -682,14 +692,17 @@ impl EventBus {
         let id = options.id.unwrap_or_else(uuid_v7_string);
         let requested_name =
             name.unwrap_or_else(|| format!("EventBus_{}", &id[id.len().saturating_sub(8)..]));
+        // Other languages accept names (e.g. hyphenated names in JS) that
+        // aren't Rust identifiers. Native construction still checks its API.
         assert!(
-            requested_name
-                .chars()
-                .next()
-                .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
-                && requested_name
+            (!native && !requested_name.trim().is_empty())
+                || requested_name
                     .chars()
-                    .all(|ch| ch == '_' || ch.is_ascii_alphanumeric()),
+                    .next()
+                    .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+                    && requested_name
+                        .chars()
+                        .all(|ch| ch == '_' || ch.is_ascii_alphanumeric()),
             "EventBus name must be a unique identifier string, got: {requested_name}"
         );
 
@@ -719,6 +732,7 @@ impl EventBus {
             locks: Arc::new(LockManager::default()),
             handlers: Arc::new(Mutex::new(HashMap::new())),
             runtime: Arc::new(BusRuntime {
+                host_callbacks: !native,
                 queue: Mutex::default(),
                 queue_notify: Event::new(),
                 idle_notify: Event::new(),
@@ -735,6 +749,8 @@ impl EventBus {
                 max_history_size: options.max_history_size,
                 max_history_drop: options.max_history_drop,
                 ttl_deadlines: Mutex::default(),
+                shared_ttl: Mutex::default(),
+                slow_warning_listeners: Mutex::default(),
                 find_waiters: Mutex::new(Vec::new()),
                 next_waiter_id: Mutex::new(0),
             }),
@@ -742,9 +758,6 @@ impl EventBus {
         });
         instances.push(Arc::downgrade(&bus));
         drop(instances);
-        if start_loop {
-            bus.ensure_loop_started();
-        }
         bus
     }
 
@@ -935,6 +948,16 @@ impl EventBus {
             self.name,
             &self.id[self.id.len().saturating_sub(4)..]
         )
+    }
+
+    #[doc(hidden)]
+    pub fn set_slow_warning_listener(&self, session: usize, listener: Option<SlowWarningListener>) {
+        let mut listeners = self.runtime.slow_warning_listeners.lock();
+        if let Some(listener) = listener {
+            listeners.insert(session, listener);
+        } else {
+            listeners.remove(&session);
+        }
     }
 
     pub fn max_history_size(&self) -> Option<usize> {
@@ -1492,7 +1515,7 @@ impl EventBus {
         let bus = Self::new_with_options_and_loop(
             name,
             options,
-            false,
+            true,
             false,
             #[cfg(all(unix, feature = "tachyon"))]
             None,
@@ -1811,13 +1834,26 @@ impl EventBus {
     ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         let _guard = self.runtime.shared_emit.lock();
         let id = event.inner.lock().event_id.clone();
-        if self
-            .event_by_id(&id)
-            .is_some_and(|existing| !Arc::ptr_eq(&existing, &event))
-        {
-            return Err("duplicate event id".into());
-        }
         let mut pruned = HashMap::new();
+        if let Some(stored) = self
+            .event_by_id(&id)
+            .filter(|stored| !Arc::ptr_eq(stored, &event))
+        {
+            // Duplicate-ID cleanup applies to the retained object, not the
+            // incoming copy. Never let a replacement expire a running event.
+            if !self.completed_event_expired_for_history(&stored)
+                || event.inner.lock().event_status != EventStatus::Completed
+            {
+                return Err("duplicate event id".into());
+            }
+            self.remove_history_entry(&id);
+            self.runtime.history_order.lock().retain(|key| *key != id);
+            pruned.insert(
+                stored.handle(),
+                stored.inner.lock().event_results.keys().cloned().collect(),
+            );
+            return Ok((event, pruned));
+        }
         let event = self.enqueue_base_with_relation(event, false, child, Some(&mut pruned));
         Ok((event, pruned))
     }
@@ -2350,8 +2386,121 @@ impl EventBus {
         Some((Self::now_epoch_seconds() - completed_at).max(0.0))
     }
 
+    #[doc(hidden)]
+    pub fn update_handler(
+        &self,
+        pattern: &str,
+        id: &str,
+        options: EventHandlerOptions,
+    ) -> Result<(), String> {
+        validate_optional_seconds_nonnegative("handler_timeout", options.handler_timeout)?;
+        validate_optional_seconds_nonnegative(
+            "handler_slow_timeout",
+            options.handler_slow_timeout,
+        )?;
+        crate::event_handler::validate_optional_seconds_at_least_minus_one(
+            "handler_result_ttl",
+            options.handler_result_ttl,
+        )?;
+        let ttl_changed = {
+            let mut handlers = self.handlers.lock();
+            let handler = handlers
+                .get_mut(pattern)
+                .and_then(|entries| entries.get_mut(id))
+                .ok_or("unknown handler")?;
+            let changed = handler.handler_result_ttl != options.handler_result_ttl;
+            handler.handler_timeout = options.handler_timeout;
+            handler.handler_slow_timeout = options.handler_slow_timeout;
+            handler.handler_result_ttl = options.handler_result_ttl;
+            changed
+        };
+        // Retained results share the registration's TTL, but a timeout
+        // already selected for an active invocation must not be restarted.
+        if ttl_changed {
+            let events: Vec<_> = self.runtime.events.lock().values().cloned().collect();
+            for event in events {
+                let mut data = event.inner.lock();
+                if let Some(result) = data
+                    .event_results
+                    .get_mut(id)
+                    .filter(|r| r.handler.eventbus_id == self.id)
+                {
+                    result.handler.handler_result_ttl = options.handler_result_ttl;
+                    drop(data);
+                    self.track_event_ttl_deadline(&event);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn update_ttl(
+        &self,
+        event_id: Option<&str>,
+        handle: Option<&str>,
+        handler_result_ttl: HashMap<String, Option<f64>>,
+        ttl: Option<f64>,
+        result_ttl: Option<f64>,
+    ) -> Result<(), String> {
+        if [ttl, result_ttl]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v < -1.0)
+        {
+            return Err("invalid TTL".into());
+        }
+        if let Some(id) = event_id {
+            // A retained public object may already have left the history, or
+            // the same user ID may have been reused for a different event.
+            let Some(event) = self.event_by_id(id) else {
+                return Ok(());
+            };
+            if handle.is_some_and(|handle| event.handle() != handle) {
+                return Ok(());
+            }
+            for ttl in handler_result_ttl.values() {
+                crate::event_handler::validate_optional_seconds_at_least_minus_one(
+                    "handler_result_ttl",
+                    *ttl,
+                )?;
+            }
+            let mut data = event.inner.lock();
+            for (id, ttl) in handler_result_ttl {
+                if let Some(result) = data
+                    .event_results
+                    .get_mut(&id)
+                    .filter(|r| r.handler.eventbus_id == self.id)
+                {
+                    result.handler.handler_result_ttl = ttl;
+                }
+            }
+            data.event_ttl = ttl;
+            data.event_result_ttl = result_ttl;
+            drop(data);
+            self.track_completed_event_ttl_deadlines_across_buses(&event);
+        } else {
+            let mut defaults = self.runtime.shared_ttl.lock();
+            if defaults.unwrap_or((self.event_ttl, self.event_result_ttl)) == (ttl, result_ttl) {
+                return Ok(());
+            }
+            *defaults = Some((ttl, result_ttl));
+            drop(defaults);
+            let events: Vec<_> = self.runtime.events.lock().values().cloned().collect();
+            for event in events {
+                self.track_event_ttl_deadline(&event);
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_event_ttl(&self, event: &BaseEventData) -> Option<f64> {
-        event.event_ttl.or(self.event_ttl)
+        event.event_ttl.or_else(|| {
+            self.runtime
+                .shared_ttl
+                .lock()
+                .map_or(self.event_ttl, |v| v.0)
+        })
     }
 
     fn completed_event_expired_for_history(&self, event: &Arc<BaseEvent>) -> bool {
@@ -2370,7 +2519,12 @@ impl EventBus {
             .handler
             .handler_result_ttl
             .or(event.event_result_ttl)
-            .or(self.event_result_ttl)
+            .or_else(|| {
+                self.runtime
+                    .shared_ttl
+                    .lock()
+                    .map_or(self.event_result_ttl, |v| v.1)
+            })
     }
 
     fn untrack_event_ttl_deadline(&self, event_id: &str) {
@@ -3237,6 +3391,7 @@ impl EventBus {
             if should_warn(event_slow_timeout, event_timeout.unwrap_or_default()) {
                 let event_for_warning = Arc::downgrade(&event);
                 let bus_name_for_warning = self.name.clone();
+                let runtime = Arc::downgrade(&self.runtime);
                 Self::slow_warning_scheduler().schedule(
                     Duration::from_secs_f64(event_slow_timeout),
                     move || {
@@ -3253,9 +3408,11 @@ impl EventBus {
                             .values()
                             .filter(|result| result.status == EventResultStatus::Started)
                             .count();
-                        eprintln!(
-                        "Slow event processing: {bus_name_for_warning}.on({event_type_for_slow_warning}, {running_handler_count} handlers) still running after {event_slow_timeout:.3}s"
-                    );
+                        if let Some(runtime) = runtime.upgrade() {
+                            runtime.slow_warning(format!(
+                                "Slow event processing: {bus_name_for_warning}.on({event_type_for_slow_warning}, {running_handler_count} handlers) still running after {event_slow_timeout:.3}s"
+                            ));
+                        }
                     }
                     },
                 );
@@ -3740,6 +3897,7 @@ impl EventBus {
                 return false;
             }
             result.status = EventResultStatus::Started;
+            result.handler_timeout_expired = false;
             result.started_at = Some(now_iso());
         }
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
@@ -3761,6 +3919,7 @@ impl EventBus {
             let handler_id_for_warning = handler.id.clone();
             let handler_name_for_warning = handler.handler_name.clone();
             let bus_name_for_warning = self.name.clone();
+            let runtime = Arc::downgrade(&self.runtime);
             Self::slow_warning_scheduler().schedule(
                 Duration::from_secs_f64(slow_timeout),
                 move || {
@@ -3774,9 +3933,11 @@ impl EventBus {
                         .get(&handler_id_for_warning)
                         .is_some_and(|result| result.status == EventResultStatus::Started);
                     if still_running {
-                        eprintln!(
-                        "Slow event handler: {bus_name_for_warning}.on({event_type_for_slow_warning}, {handler_name_for_warning}) still running after {slow_timeout:.3}s"
-                    );
+                        if let Some(runtime) = runtime.upgrade() {
+                            runtime.slow_warning(format!(
+                                "Slow event handler: {bus_name_for_warning}.on({event_type_for_slow_warning}, {handler_name_for_warning}) still running after {slow_timeout:.3}s"
+                            ));
+                        }
                     }
                 },
             );
@@ -3805,7 +3966,7 @@ impl EventBus {
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = expired.clone();
             let input = event.clone();
-            Self::handler_call_executor().spawn_ok(async move {
+            let work = async move {
                 // Handlers can resume on another thread. Even creating a sync
                 // callback's future can run user code, so enter on every poll.
                 let work = async move { call(input).await };
@@ -3827,7 +3988,20 @@ impl EventBus {
                 let result =
                     dcontext::ContextFutureExt::attach(work, context.unwrap_or_default()).await;
                 let _ = tx.send(result.unwrap_or_else(|_| Err("handler panicked".into())));
-            });
+            };
+            if self.runtime.host_callbacks {
+                // Session::invoke only queues a delivery and waits for the
+                // host. Queue it in dispatch order, without charging pool
+                // startup or a worker backlog to the handler's deadline.
+                // The pending future must outlive a timeout: it sends the
+                // cancellation after the result has been committed.
+                let mut work = Box::pin(work);
+                if work.as_mut().now_or_never().is_none() {
+                    Self::handler_call_executor().spawn_ok(work);
+                }
+            } else {
+                Self::handler_call_executor().spawn_ok(work);
+            }
 
             // A sync callback may sleep past its deadline. The timer must
             // be polled independently, and late emits must stay suppressed
@@ -3851,8 +4025,8 @@ impl EventBus {
 
         // Validation can call user code. Commit under the event lock *after*
         // validation so a late response cannot undo cancellation or lose children.
-        let event_timed_out =
-            matches!(&call_result, Err(e) if e == "timeout") && !handler_timeout_won_on_timeout;
+        let timed_out = matches!(&call_result, Err(e) if e == "timeout");
+        let event_timed_out = timed_out && !handler_timeout_won_on_timeout;
         let outcome = match call_result {
             Ok(Ok(value)) => event.validate_result_value(value),
             Ok(Err(error)) => Err(error),
@@ -3874,6 +4048,7 @@ impl EventBus {
             return false;
         }
         current.completed_at = Some(now_iso());
+        current.handler_timeout_expired = timed_out && handler_timeout_won_on_timeout;
         match outcome {
             Ok(value) => {
                 // The host's outcome has already been received. Drop the
