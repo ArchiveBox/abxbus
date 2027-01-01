@@ -1,0 +1,92 @@
+abxbus-go/session_unsupported.go
+  s_13875c652141e9::t_63cd1a3beddef6 1-7
+abxbus-go/event_bus.go
+  s_13875c652141e9::t_6b7aab53941976 124-125,534,568,606,1865-1866,2280-2285,2385-2387,2564,2566
+  s_13875c652141e9::t_d67be004199e2b 497-500
+  s_13875c652141e9::t_1d4668c993b5b4 9,123,181,260-263,494-496,501,533,535,567,569,605,607-608,1867,2286,2565,2567
+abxbus/base_event.py
+  s_13875c652141e9::t_a335232491322d 1438,1440-1443,1450-1454,1466
+  s_13875c652141e9::t_51b8abb93ebb81 1445-1449
+  s_13875c652141e9::t_76dfac97ec3e18 1444
+abxbus-core/src/node.rs
+  s_13875c652141e9::t_2657b8851ce2df 1-41
+abxbus-core/Cargo.toml
+  s_13875c652141e9::t_2657b8851ce2df 21,26-27
+  s_13875c652141e9::t_63cd1a3beddef6 37-38
+.github/workflows/test_rust.yaml
+  s_13875c652141e9::t_d85e80b153fef5 95-98
+abxbus-ts/src/Session.ts
+  s_13875c652141e9::t_750b5e4224ff98 1-29,36-56,70-76,78-82,84-99,102-103,105,107,109-111,113-121,123,125-130,132-137,142,145-159,161-162,172-189,191-192
+  s_13875c652141e9::t_0a5628a5c3b8f6 30-35,69,77,83,100-101,104,106,108,112,122,124,131,138-141,160,163-171,190
+  s_13875c652141e9::t_247354e4992c1f 57-68
+  s_13875c652141e9::t_d85e80b153fef5 144
+  s_13875c652141e9::t_9ecfa7815eb624 143
+abxbus-ts/src/EventResult.ts
+  s_13875c652141e9::t_9ecfa7815eb624 478-480
+abxbus-go/go.mod
+  s_13875c652141e9::t_32fd98c8f4a1ca 8
+abxbus-core/tests/handler.mjs
+  s_13875c652141e9::t_acf1781c71cc6b 3,8-10,12-25,27
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_63cd1a3beddef6 5,9,16,28,32
+  s_13875c652141e9::t_2657b8851ce2df 6,17-21,67
+abxbus-core/tests/handler.go
+  s_13875c652141e9::t_a0f3ac97c4ba20 19-27
+  s_13875c652141e9::t_89306787cba83d 49
+  s_13875c652141e9::t_c9eb5846eb18f3 4,6,17-18,29-31,33,35-36,38-45,47-48,50-56
+abxbus-go/session.go
+  s_13875c652141e9::t_6b7aab53941976 4-8,12-17,21-28,32-51,55-59,64-76,81-82,87-99,102-128,131,133-151,154-191,194-223
+  s_13875c652141e9::t_7c522ab4b22ef2 1-3,9-11,18-20,29-31,52-54,60-62,77-78,84-86,100-101,129-130,152-153,192-193,224
+  s_13875c652141e9::t_d67be004199e2b 79,83,132
+  s_13875c652141e9::t_63cd1a3beddef6 63,80
+abxbus-ts/src/BaseEvent.ts
+  s_13875c652141e9::t_17015684c84345 637,1603,1605,1634-1637,1639
+  s_13875c652141e9::t_0a5628a5c3b8f6 1604,1638
+abxbus-ts/src/EventBus.ts
+  s_13875c652141e9::t_17015684c84345 4,244-245,277-280,961,1017,1041,1078-1081,1200-1202,1239
+  s_13875c652141e9::t_a335232491322d 1164,1171-1172
+  s_13875c652141e9::t_247354e4992c1f 1165-1170
+abxbus-core/src/ffi.rs
+  s_13875c652141e9::t_63cd1a3beddef6 23
+  s_13875c652141e9::t_1d829b23b7efae 60-68
+  s_06443f41d0b963::t_f01eb479de7650 59
+abxbus-core/include/abxbus.h
+  s_13875c652141e9::t_1d829b23b7efae 2,13
+abxbus-go/base_event.go
+  s_13875c652141e9::t_6b7aab53941976 64-65,726,728-730,747,749-751,788-789
+  s_13875c652141e9::t_1d4668c993b5b4 725,727,746,748,886
+  s_13875c652141e9::t_786beb1482750c 790
+abxbus-go/session_unix.go
+  s_13875c652141e9::t_63cd1a3beddef6 1-40
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_d85e80b153fef5 146,150,156
+  s_13875c652141e9::t_d67be004199e2b 151-153
+abxbus-core/Cargo.lock
+  s_13875c652141e9::t_b38f52a2d4fd97 34-35,181,199-207,238-246,540-555,589-654,905-910,1100-1105
+abxbus-go/go.sum
+  s_13875c652141e9::t_cfb59d9cd0aa0c 1-2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3f4e4a5499023cb8241dc0f583a0e449c8de594f",
+  "prompts": {},
+  "sessions": {
+    "s_06443f41d0b963": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c63b-b898-7de0-bf45-189a5b3b13fc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
