@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import re
-import threading
 import time
 import traceback
 from collections import deque
@@ -24,22 +23,6 @@ _MONOTONIC_DATETIME_REGEX = re.compile(
     r'(Z|[+-]\d{2}:\d{2})$'
 )
 _MONOTONIC_DATETIME_LENGTH = 30  # YYYY-MM-DDTHH:MM:SS.fffffffffZ
-_MONOTONIC_EPOCH_ANCHOR_NS = time.time_ns()
-_MONOTONIC_CLOCK_ANCHOR_NS = time.monotonic_ns()
-_last_monotonic_datetime_ns = _MONOTONIC_EPOCH_ANCHOR_NS
-_last_monotonic_datetime_lock = threading.Lock()
-
-
-def _format_epoch_ns_to_iso(epoch_ns: int) -> str:
-    seconds, fractional_ns = divmod(epoch_ns, 1_000_000_000)
-    base_datetime = datetime.fromtimestamp(seconds, tz=UTC)
-    if base_datetime.year <= 1990 or base_datetime.year >= 2500:
-        raise ValueError('Datetime year must be >1990 and <2500')
-    normalized = f'{base_datetime.strftime("%Y-%m-%dT%H:%M:%S")}.{fractional_ns:09d}Z'
-    assert len(normalized) == _MONOTONIC_DATETIME_LENGTH, (
-        f'Expected canonical datetime length {_MONOTONIC_DATETIME_LENGTH}, got {len(normalized)}: {normalized!r}'
-    )
-    return normalized
 
 
 def monotonic_datetime(isostring: str | None = None) -> str:
@@ -61,14 +44,7 @@ def monotonic_datetime(isostring: str | None = None) -> str:
         )
         return normalized
 
-    global _last_monotonic_datetime_ns
-    elapsed_ns = time.monotonic_ns() - _MONOTONIC_CLOCK_ANCHOR_NS
-    epoch_ns = _MONOTONIC_EPOCH_ANCHOR_NS + elapsed_ns
-    with _last_monotonic_datetime_lock:
-        if epoch_ns <= _last_monotonic_datetime_ns:
-            epoch_ns = _last_monotonic_datetime_ns + 1
-        _last_monotonic_datetime_ns = epoch_ns
-    return _format_epoch_ns_to_iso(epoch_ns)
+    return _core.monotonic_datetime()
 
 
 async def run_with_timeout(awaitable: Awaitable[R], timeout: float | None = None) -> R:

@@ -64,6 +64,32 @@ fn close_session_at_flow_control_boundary() {
 }
 
 #[test]
+fn close_session_drains_pending_invocations() {
+    let (_dir, _daemon, path) = start();
+    let host = std::sync::Arc::new(TachyonTransport::connect(&path).unwrap());
+    let waits: Vec<_> = (0..48)
+        .map(|_| host.request_async(Request::WaitInvocation { timeout: None }))
+        .collect();
+    // Closing wakes all pending invocations, which fills several reply
+    // windows. The reader must stay alive until their credits arrive.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let closing = host.clone();
+    std::thread::spawn(move || tx.send(closing.request(Request::CloseSession)).unwrap());
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        Reply::Ok
+    ));
+    for wait in waits {
+        assert_eq!(
+            futures::executor::block_on(wait).unwrap_err(),
+            "session closed"
+        );
+    }
+}
+
+#[test]
 fn emitting_and_handling_on_the_same_connection() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();

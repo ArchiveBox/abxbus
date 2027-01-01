@@ -1,3 +1,5 @@
+import { core } from './core.js'
+
 const MONOTONIC_DATETIME_REGEX = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/
 const MONOTONIC_DATETIME_LENGTH = 30 // YYYY-MM-DDTHH:MM:SS.fffffffffZ
 const NS_PER_MS = 1_000_000n
@@ -6,7 +8,6 @@ const NS_PER_SECOND = 1_000_000_000n
 const has_performance_now = typeof performance !== 'undefined' && typeof performance.now === 'function'
 const monotonic_clock_anchor_ms = has_performance_now ? performance.now() : 0
 const monotonic_epoch_anchor_ns = BigInt(Date.now()) * NS_PER_MS
-let last_monotonic_datetime_ns = monotonic_epoch_anchor_ns
 
 function assertYearRange(date: Date, context: string): void {
   const year = date.getUTCFullYear()
@@ -56,10 +57,5 @@ export function monotonicDatetime(isostring?: string): string {
 
   const elapsed_ms = has_performance_now ? performance.now() - monotonic_clock_anchor_ms : 0
   const elapsed_ns = BigInt(Math.max(0, Math.floor(elapsed_ms * 1_000_000)))
-  let epoch_ns = monotonic_epoch_anchor_ns + elapsed_ns
-  if (epoch_ns <= last_monotonic_datetime_ns) {
-    epoch_ns = last_monotonic_datetime_ns + 1n
-  }
-  last_monotonic_datetime_ns = epoch_ns
-  return formatEpochNs(epoch_ns)
+  return formatEpochNs(core.abxbus_monotonic_ns(monotonic_epoch_anchor_ns + elapsed_ns))
 }

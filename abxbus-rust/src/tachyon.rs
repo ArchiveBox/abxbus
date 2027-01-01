@@ -208,6 +208,9 @@ impl TachyonTransport {
             if pending.closed {
                 Err("session closed".to_string())
             } else {
+                // Close is the final request. The reader still delivers
+                // every outstanding response while its writer drains.
+                pending.closed = matches!(request, Request::CloseSession);
                 let id = pending.next;
                 pending.next += 1;
                 pending.replies.insert(id, tx);

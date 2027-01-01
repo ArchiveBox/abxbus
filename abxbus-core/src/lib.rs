@@ -143,6 +143,17 @@ mod _core {
     }
 
     #[pyfunction]
+    fn monotonic_datetime() -> PyResult<String> {
+        let stamp = abxbus::base_event::now_iso();
+        if stamp.as_str() < "1991" || stamp.as_str() >= "2500" {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Datetime year must be >1990 and <2500",
+            ));
+        }
+        Ok(stamp)
+    }
+
+    #[pyfunction]
     fn handler_source_path(path: &str) -> Option<String> {
         // Use the OS resolver for real source files. Generated code and
         // missing files still need Python's non-strict path semantics.

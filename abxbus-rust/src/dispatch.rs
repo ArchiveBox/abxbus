@@ -4,6 +4,23 @@
 
 use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode};
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Two calls can read the same clock tick. The registration timestamp is
+// part of the handler ID, so reserve a distinct nanosecond even on coarse
+// clocks. Only this counter needs ordering, not any event or handler data.
+#[no_mangle]
+pub extern "C" fn abxbus_monotonic_ns(epoch_ns: u64) -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = epoch_ns.max(last + 1);
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => last = observed,
+        }
+    }
+}
 
 // Resolve overrides before touching a lock. Native hosts pass lazy lock
 // accessors; WASM returns an index into the host's native wakeup handles.

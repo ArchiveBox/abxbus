@@ -17,7 +17,23 @@ use crate::{
 };
 
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    use std::{
+        sync::LazyLock,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    // Anchor once to wall time so an adjustment to the system clock does
+    // not reorder event, handler and result timestamps within a runtime.
+    static ANCHOR: LazyLock<(Instant, Duration)> = LazyLock::new(|| {
+        (
+            Instant::now(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
+        )
+    });
+    let epoch_ns = (ANCHOR.1 + ANCHOR.0.elapsed()).as_nanos() as u64;
+    let ns = crate::dispatch::abxbus_monotonic_ns(epoch_ns);
+    chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
