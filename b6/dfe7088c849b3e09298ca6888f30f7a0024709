@@ -1,0 +1,55 @@
+.github/workflows/ci.yml
+  s_13875c652141e9::t_3f3c0d4936b33d 175-182
+abxbus/_core.pyi
+  s_13875c652141e9::t_b056e4295033b9 1-8
+abxbus-rust/src/lock_manager.rs
+  s_13875c652141e9::t_b056e4295033b9 2,12,25,72,80,101-102,105
+abxbus-ts/src/LockManager.ts
+  s_13875c652141e9::t_8528636c4e22ac 2,40-41,44-46,50-58,65-70,72,80-84
+abxbus-core/build-wasm.sh
+  s_13875c652141e9::t_b534e6520dffa5 7,11
+abxbus-go/lock_manager.go
+  s_13875c652141e9::t_01903ab6a5c5bf 80
+  s_13875c652141e9::t_cc0219839432e5 32-35,42-47,51-67,69,72-75,81-83,87-91
+  s_13875c652141e9::t_f537e31692bf31 92-93
+abxbus-ts/src/BaseEvent.ts
+  s_13875c652141e9::t_8528636c4e22ac 20,22
+abxbus/lock_manager.py
+  s_13875c652141e9::t_0faa9ad3a2ddcf 7,48,54,58-63,99-110,121-122,128,130
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_9de00a08148131 3
+abxbus-go/dispatch.go
+  s_13875c652141e9::t_e1decdd7832f61 12-13,27-32,41-43,47
+  s_13875c652141e9::t_cc0219839432e5 6,33-40,44-46
+  s_13875c652141e9::t_ecc172e29f26f0 48
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_13b1f6b6696d45 19,22-24,26,32-35,39-40,47-48,52-59,63-64
+  s_13875c652141e9::t_b534e6520dffa5 2,7-18,20-21,25,27-31,36-38,41-46,49-51,60-62
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_8528636c4e22ac 1-13
+abxbus-rust/src/dispatch.rs
+  s_13875c652141e9::t_13b1f6b6696d45 16-19
+  s_13875c652141e9::t_b056e4295033b9 5-15,20-54
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_13b1f6b6696d45 28-30,32-34,36-40,52-54
+  s_13875c652141e9::t_b056e4295033b9 19-27,31,35,41-51,55-60
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_0faa9ad3a2ddcf 13,49-76
+  s_13875c652141e9::t_99f3fe49fe78af 77-78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b6dfe7088c849b3e09298ca6888f30f7a0024709",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
