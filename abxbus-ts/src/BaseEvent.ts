@@ -17,18 +17,9 @@ import { toJsonSchema, type JsonSchema } from './jsonschema.js'
 import { isZodSchema, normalizeEventResultType } from './types.js'
 import type { EventHandlerCallable, EventResultType } from './types.js'
 import { monotonicDatetime } from './helpers.js'
-import { wasm } from './dispatch_wasm.js'
+import { core } from './core.js'
 
-// The same synchronous Rust entry point works in Node, Bun, Deno and
-// browsers. It imports no host functions or shared mutable memory.
-const dispatchModule = new WebAssembly.Module(Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0)))
-const dispatch = new WebAssembly.Instance(dispatchModule).exports.abxbus_dispatch as (
-  parallel: boolean,
-  first: boolean,
-  remaining: number,
-  completed: boolean,
-  result: boolean
-) => number
+const dispatch = core.abxbus_dispatch
 const INVOKE = 1
 const RACE = 3
 const CANCEL = 4

@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from abxbus.lock_manager import ReentrantLock
 from tests.test_cross_runtime_roundtrip import PyTsIntResultEvent
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +44,36 @@ def connect(path=None):
         yield request
     finally:
         lib.abxbus_disconnect(handle)
+
+
+async def test_cancel_after_lock_handoff():
+    lock = ReentrantLock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    order = []
+
+    async def hold():
+        async with lock:
+            started.set()
+            await release.wait()
+        # The waiter now owns the permit, but hasn't resumed yet.
+        second.cancel()
+
+    async def wait_for_lock(position):
+        async with lock:
+            order.append(position)
+
+    first = asyncio.create_task(hold())
+    await started.wait()
+    second = asyncio.create_task(wait_for_lock(2))
+    third = asyncio.create_task(wait_for_lock(3))
+    release.set()
+    async with asyncio.timeout(5):
+        await first
+        await third
+    assert second.cancelled()
+    assert order == [3]
+    assert not lock.locked()
 
 
 def test_embedded():

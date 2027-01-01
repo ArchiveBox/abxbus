@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Condvar, Mutex as StdMutex},
     thread::{self, ThreadId},
     time::{Duration, Instant},
@@ -9,6 +9,7 @@ use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 use crate::{
     base_event::BaseEvent,
+    dispatch::AsyncLockState,
     event_bus::EventBus,
     event_result::EventResult,
     types::{EventConcurrencyMode, EventHandlerConcurrencyMode},
@@ -21,14 +22,8 @@ pub struct AsyncLock {
 
 struct AsyncLockInner {
     size: Option<usize>,
-    state: StdMutex<AsyncLockState>,
+    state: StdMutex<AsyncLockState<Arc<AsyncLockWaiter>>>,
     waiters_changed: Condvar,
-}
-
-#[derive(Default)]
-struct AsyncLockState {
-    in_use: usize,
-    waiters: VecDeque<Arc<AsyncLockWaiter>>,
 }
 
 #[derive(Default)]
@@ -74,18 +69,15 @@ impl AsyncLock {
 
         let waiter = {
             let mut state = self.inner.state.lock().expect("async lock state");
-            if state.in_use < size && state.waiters.is_empty() {
-                state.in_use += 1;
+            if state.acquire(size, || Arc::new(AsyncLockWaiter::default())) {
                 return AsyncLockGuard {
                     lock: self.clone(),
                     active: true,
                 };
             }
 
-            let waiter = Arc::new(AsyncLockWaiter::default());
-            state.waiters.push_back(waiter.clone());
             self.inner.waiters_changed.notify_all();
-            waiter
+            state.waiters.back().expect("queued waiter").clone()
         };
 
         let mut ready = waiter.ready.lock().expect("async lock waiter");
@@ -106,13 +98,11 @@ impl AsyncLock {
 
         let next_waiter = {
             let mut state = self.inner.state.lock().expect("async lock state");
-            if let Some(waiter) = state.waiters.pop_front() {
+            let next = state.release();
+            if next.is_some() {
                 self.inner.waiters_changed.notify_all();
-                Some(waiter)
-            } else {
-                state.in_use = state.in_use.saturating_sub(1);
-                None
             }
+            next
         };
 
         if let Some(waiter) = next_waiter {

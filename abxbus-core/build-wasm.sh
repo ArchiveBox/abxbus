@@ -4,11 +4,11 @@ cd "$(dirname "$0")/.."
 mkdir -p abxbus-core/target
 wasm=abxbus-core/target/dispatch.wasm
 rustc --edition 2021 --crate-type cdylib --target wasm32-unknown-unknown \
-    -C opt-level=z -C panic=abort -C strip=symbols -C link-arg=-zstack-size=0 \
+    -C opt-level=z -C lto=yes -C panic=abort -C strip=symbols \
     abxbus-core/src/wasm.rs -o "$wasm"
 # Go embeds the module with go:embed. Inline the same bytes in TS so its
 # synchronous browser entry point never needs a fetch or Node filesystem.
-cp "$wasm" abxbus-go/dispatch.wasm
+install -m 644 "$wasm" abxbus-go/dispatch.wasm
 node --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs"
     const bytes = readFileSync(process.argv[1]).toString("base64")

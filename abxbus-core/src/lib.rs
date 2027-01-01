@@ -16,6 +16,48 @@ use std::sync::Arc;
 mod _core {
     use pyo3::prelude::*;
 
+    #[pyclass]
+    #[derive(Default)]
+    struct AsyncLock {
+        state: abxbus::dispatch::AsyncLockState<Py<PyAny>>,
+    }
+
+    #[pymethods]
+    impl AsyncLock {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn locked(&self) -> bool {
+            self.state.in_use != 0
+        }
+
+        fn acquire(
+            &mut self,
+            py: Python<'_>,
+            event_loop: &Bound<'_, PyAny>,
+        ) -> PyResult<Option<Py<PyAny>>> {
+            // asyncio owns Future instances; avoid allocating one for the
+            // uncontended path. All callbacks are invoked on the owning loop.
+            if !self.locked() {
+                self.state.acquire(1, || unreachable!());
+                return Ok(None);
+            }
+            let future = event_loop.call_method0("create_future")?.unbind();
+            self.state.acquire(1, || future.clone_ref(py));
+            Ok(Some(future))
+        }
+
+        fn release(&mut self) -> Option<Py<PyAny>> {
+            self.state.release()
+        }
+
+        fn cancel(&mut self, future: &Bound<'_, PyAny>) -> Option<Py<PyAny>> {
+            self.state.cancel(|waiter| waiter.is(future))
+        }
+    }
+
     #[pyfunction]
     fn dispatch(
         parallel: bool,

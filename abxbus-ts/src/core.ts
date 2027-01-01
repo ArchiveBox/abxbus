@@ -1,0 +1,13 @@
+import { wasm } from './dispatch_wasm.js'
+
+// Instantiation is synchronous even in browsers, so EventBus construction
+// does not depend on I/O. Only Rust may read or mutate the module memory.
+const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
+export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
+  abxbus_dispatch: (parallel: boolean, first: boolean, remaining: number, completed: boolean, result: boolean) => number
+  abxbus_lock_new: () => number
+  abxbus_lock_free: (id: number) => void
+  abxbus_lock_acquire: (id: number, size: number, waiter: number) => number
+  abxbus_lock_release: (id: number) => number
+  abxbus_lock_in_use: (id: number) => number
+}

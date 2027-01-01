@@ -29,30 +29,66 @@ const (
 )
 
 type AsyncLock struct {
-	ch chan struct{}
+	id        uint64
+	size      uint64
+	next      uint32
+	callbacks map[uint32]chan struct{}
 }
 
 func NewAsyncLock(size int) *AsyncLock {
 	if size <= 0 {
 		size = 1
 	}
-	return &AsyncLock{ch: make(chan struct{}, size)}
+	wasmMemory.Lock()
+	id := lockCall("abxbus_lock_new")
+	wasmMemory.Unlock()
+	l := &AsyncLock{id: id, size: uint64(size)}
+	runtime.AddCleanup(l, freeLock, id)
+	return l
 }
 
 func (l *AsyncLock) Acquire(ctx context.Context) error {
+	defer runtime.KeepAlive(l)
+	wasmMemory.Lock()
+	l.next++
+	for l.next == 0 || l.callbacks[l.next] != nil {
+		l.next++
+	}
+	token := l.next
+	if lockCall("abxbus_lock_acquire", l.id, l.size, uint64(token)) != 0 {
+		wasmMemory.Unlock()
+		return nil
+	}
+	ready := make(chan struct{})
+	if l.callbacks == nil {
+		l.callbacks = make(map[uint32]chan struct{})
+	}
+	l.callbacks[token] = ready
+	wasmMemory.Unlock()
 	select {
-	case l.ch <- struct{}{}:
+	case <-ready:
 		return nil
 	case <-ctx.Done():
+		wasmMemory.Lock()
+		delete(l.callbacks, token)
+		l.wake(lockCall("abxbus_lock_cancel", l.id, uint64(token)))
+		wasmMemory.Unlock()
 		return ctx.Err()
 	}
 }
 
-func (l *AsyncLock) Release() {
-	select {
-	case <-l.ch:
-	default:
+func (l *AsyncLock) wake(token uint64) {
+	if token != 0 {
+		close(l.callbacks[uint32(token)])
+		delete(l.callbacks, uint32(token))
 	}
+}
+
+func (l *AsyncLock) Release() {
+	defer runtime.KeepAlive(l)
+	wasmMemory.Lock()
+	l.wake(lockCall("abxbus_lock_release", l.id))
+	wasmMemory.Unlock()
 }
 
 var shared_global_event_lock = NewAsyncLock(1)

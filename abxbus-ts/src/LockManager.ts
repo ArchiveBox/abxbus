@@ -1,4 +1,5 @@
 import type { BaseEvent } from './BaseEvent.js'
+import { core } from './core.js'
 import type { EventResult } from './EventResult.js'
 import { createAsyncLocalStorage, type AsyncLocalStorageLike } from './async_context.js'
 
@@ -36,27 +37,39 @@ export type EventHandlerCompletionMode = (typeof EVENT_HANDLER_COMPLETION_MODES)
 
 // ─── AsyncLock ───────────────────────────────────────────────────────────────
 
+const lockHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_free(id))
+
 export class AsyncLock {
   size: number
-  in_use: number
-  waiters: Array<() => void>
+  private readonly id = core.abxbus_lock_new()
+  private next = 0
+  private readonly callbacks = new Map<number, () => void>()
 
   constructor(size: number) {
     this.size = size
-    this.in_use = 0
-    this.waiters = []
+    lockHandles.register(this, this.id)
+  }
+
+  get in_use(): number {
+    return core.abxbus_lock_in_use(this.id)
+  }
+
+  get waiters(): Array<() => void> {
+    return Array.from(this.callbacks.values())
   }
 
   async acquire(): Promise<void> {
     if (this.size === Infinity) {
       return
     }
-    if (this.in_use < this.size) {
-      this.in_use += 1
-      return
-    }
+    // Rust owns FIFO order; the only native references here are Promise
+    // resolvers, identified by a nonzero token for the lifetime of a wait.
+    do {
+      this.next = (this.next + 1) | 0
+    } while (this.next === 0 || this.callbacks.has(this.next))
+    if (core.abxbus_lock_acquire(this.id, this.size, this.next)) return
     await new Promise<void>((resolve) => {
-      this.waiters.push(resolve)
+      this.callbacks.set(this.next, resolve)
     })
   }
 
@@ -64,13 +77,11 @@ export class AsyncLock {
     if (this.size === Infinity) {
       return
     }
-    const next = this.waiters.shift()
-    if (next) {
-      // Handoff: keep permit accounted for and transfer directly to next waiter.
-      next()
-      return
-    }
-    this.in_use = Math.max(0, this.in_use - 1)
+    const token = core.abxbus_lock_release(this.id)
+    if (!token) return
+    const wake = this.callbacks.get(token)!
+    this.callbacks.delete(token)
+    wake()
   }
 }
 

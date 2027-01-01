@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
+from abxbus import _core
 from abxbus.base_event import BaseEvent, EventConcurrencyMode, EventHandlerConcurrencyMode, EventResult
 
 if TYPE_CHECKING:
@@ -44,31 +45,22 @@ class LockManagerProtocol(Protocol):
 
 
 class ReentrantLock:
-    """Context-aware re-entrant lock over an asyncio semaphore.
-
-    Lifecycle:
-    1. `__aenter__` acquires the semaphore when this context does not already hold
-       the lock id.
-    2. Nested entries in the same context only bump the local depth counter.
-    3. `__aexit__` decrements depth and releases semaphore at depth zero.
-    """
+    """Carry reentrant ownership through asyncio contexts for the Rust lock."""
 
     # Context variable storing lock-id -> re-entrant depth for the current async context.
     _held_lock_depths: ContextVar[dict[int, int]] = ContextVar('held_lock_depths', default={})
 
     def __init__(self):
-        self._semaphore: asyncio.Semaphore | None = None
+        self._lock: _core.AsyncLock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock_id = id(self)
 
-    def _get_semaphore(self) -> asyncio.Semaphore:
-        """Get or create the semaphore for the current event loop."""
-        current_loop = asyncio.get_running_loop()
-        if self._semaphore is None or self._loop != current_loop:
-            # Create new semaphore for this event loop
-            self._semaphore = asyncio.Semaphore(1)
-            self._loop = current_loop
-        return self._semaphore
+    @staticmethod
+    def _wake(waiter: asyncio.Future[None] | None) -> None:
+        # A cancelled Future's task will relinquish its permit via cancel().
+        # Advancing the queue here as well would release the permit twice.
+        if waiter is not None and not waiter.cancelled():
+            waiter.set_result(None)
 
     def _depth(self) -> int:
         return ReentrantLock._held_lock_depths.get().get(self._lock_id, 0)
@@ -104,8 +96,18 @@ class ReentrantLock:
             self._set_depth(depth + 1)
             return self
 
-        # Acquire the lock
-        await self._get_semaphore().acquire()
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._loop is not loop:
+            self._loop = loop
+            self._lock = _core.AsyncLock()
+        lock = self._lock
+        waiter = lock.acquire(loop)
+        if waiter is not None:
+            try:
+                await waiter
+            except asyncio.CancelledError:
+                self._wake(lock.cancel(waiter))
+                raise
         self._set_depth(1)
         return self
 
@@ -116,17 +118,16 @@ class ReentrantLock:
 
         next_depth = depth - 1
         self._set_depth(next_depth)
-        if next_depth == 0:
-            self._get_semaphore().release()
+        if next_depth == 0 and self._lock is not None:
+            self._wake(self._lock.release())
 
     def locked(self) -> bool:
         """Check if the lock is currently held."""
-        # If semaphore doesn't exist yet or is from a different loop, it's not locked
         try:
             current_loop = asyncio.get_running_loop()
-            if self._semaphore is None or self._loop != current_loop:
+            if self._lock is None or self._loop is not current_loop:
                 return False
-            return self._semaphore.locked()
+            return self._lock.locked()
         except RuntimeError:
             # No running loop, can't check
             return False

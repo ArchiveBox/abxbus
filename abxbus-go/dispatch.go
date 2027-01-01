@@ -3,13 +3,14 @@ package abxbus
 import (
 	"context"
 	_ "embed"
+	"sync"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 )
 
-// The Rust module has no imports and no mutable state. Keep the compiled
-// code, not a function's call stack: wazero functions are not goroutine safe.
+// The Rust module has no host imports. Each dispatch gets a distinct
+// stack because wazero functions cannot be called concurrently.
 //
 //go:embed dispatch.wasm
 var dispatchWasm []byte
@@ -22,6 +23,28 @@ var dispatchModule = func() api.Module {
 	}
 	return module
 }()
+
+// wasm32 has a single linear memory. Only hold this across synchronous
+// access to Rust objects and their Go wakeup handles. No user code, event
+// processing or waiting runs under this guard.
+var wasmMemory sync.Mutex
+
+func lockCall(name string, args ...uint64) uint64 {
+	values, err := dispatchModule.ExportedFunction(name).Call(context.Background(), args...)
+	if err != nil {
+		panic(err)
+	}
+	if len(values) == 0 {
+		return 0
+	}
+	return values[0]
+}
+
+func freeLock(id uint64) {
+	wasmMemory.Lock()
+	lockCall("abxbus_lock_free", id)
+	wasmMemory.Unlock()
+}
 
 const (
 	dispatchComplete uint64 = iota

@@ -172,7 +172,14 @@ jobs:
             smoke_env="$(mktemp -d)/.venv"
             uv venv --python 3.12 "$smoke_env"
             uv pip install --no-cache --python "$smoke_env" "$artifact"
-            VIRTUAL_ENV="$smoke_env" uv run --no-cache --active --no-project python -c 'import importlib.metadata; import abxbus; assert importlib.metadata.version("abxbus") == __import__("sys").argv[1]' "$version"
+            # The checkout would shadow the actual installed wheel and its
+            # native extension on sys.path without isolated mode.
+            VIRTUAL_ENV="$smoke_env" uv run --no-cache --active --no-project python -I -c '
+          import importlib.metadata, pathlib, sys
+          from abxbus import _core
+          assert importlib.metadata.version("abxbus") == sys.argv[1]
+          assert pathlib.Path(_core.__file__).is_relative_to(sys.prefix)
+          ' "$version"
           done
 
       - name: Smoke-test exact npm distribution
