@@ -917,6 +917,16 @@ mod _core {
     }
 
     #[pyfunction]
+    fn default_result_include(
+        completed: bool,
+        has_value: bool,
+        error: bool,
+        forwarded: bool,
+    ) -> bool {
+        abxbus::dispatch::abxbus_default_result_include(completed, has_value, error, forwarded)
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (event, default))]
     fn parallel_handlers(event: Option<&str>, default: &str) -> bool {
         use abxbus::EventHandlerConcurrencyMode::*;

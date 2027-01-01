@@ -29,7 +29,7 @@ use crate::{
     },
     event_handler::{
         validate_optional_seconds_nonnegative, EventHandler, EventHandlerCallable,
-        EventHandlerOptions,
+        EventHandlerOptions, HandlerFuture,
     },
     event_result::{EventResult, EventResultStatus},
     id::uuid_v7_string,
@@ -41,6 +41,7 @@ use crate::{
 
 pub(crate) static GLOBAL_SERIAL_LOCK: OnceLock<Arc<ReentrantLock>> = OnceLock::new();
 static HANDLER_CALL_EXECUTOR: OnceLock<ThreadPool> = OnceLock::new();
+static PARALLEL_EVENT_EXECUTOR: OnceLock<ThreadPool> = OnceLock::new();
 static QUEUE_JUMP_EXECUTOR: OnceLock<HandlerExecutor> = OnceLock::new();
 static SLOW_WARNING_SCHEDULER: OnceLock<SlowWarningScheduler> = OnceLock::new();
 static ALL_INSTANCES: OnceLock<Mutex<Vec<Weak<EventBus>>>> = OnceLock::new();
@@ -50,6 +51,21 @@ thread_local! {
     static CURRENT_EVENT_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CURRENT_HANDLER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CURRENT_EVENT_CONCURRENCY: std::cell::RefCell<Option<EventConcurrencyMode>> = const { std::cell::RefCell::new(None) };
+}
+
+// A remote invocation listens for the committed cancellation reason. The
+// event driver owns its future during normal execution, but a timeout or a
+// first-mode winner drops that driver before the host has been notified.
+struct HostCall(Option<HandlerFuture>);
+
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        if let Some(pending) = self.0.take() {
+            EventBus::handler_call_executor().spawn_ok(async move {
+                let _ = pending.await;
+            });
+        }
+    }
 }
 
 // Workers and the transport reader are shared by unrelated handlers. Restore
@@ -878,7 +894,6 @@ impl EventBus {
                     };
                     if let Some(event) = next_event {
                         drop(listener);
-                        let bus_for_task = bus.clone();
                         let event_id = event.inner.lock().event_id.clone();
                         let mode = event
                             .inner
@@ -887,15 +902,7 @@ impl EventBus {
                             .unwrap_or(bus.event_concurrency);
                         match mode {
                             EventConcurrencyMode::Parallel => {
-                                thread::spawn(move || {
-                                    block_on(bus_for_task.process_event(event));
-                                    bus_for_task
-                                        .runtime
-                                        .active_event_ids
-                                        .lock()
-                                        .remove(&event_id);
-                                    bus_for_task.runtime.idle_notify.notify(usize::MAX);
-                                });
+                                bus.start_parallel_event(event, event_id);
                             }
                             EventConcurrencyMode::GlobalSerial
                             | EventConcurrencyMode::BusSerial => {
@@ -936,15 +943,19 @@ impl EventBus {
         if !removed {
             return;
         }
-        if self.has_completed_on_bus(&event) {
-            self.runtime.active_event_ids.lock().remove(&event_id);
-            self.runtime.idle_notify.notify(usize::MAX);
-            return;
-        }
+        self.start_parallel_event(event, event_id);
+    }
 
+    fn start_parallel_event(&self, event: Arc<BaseEvent>, event_id: String) {
+        // Parallel events own no thread-affine guard. Poll them on a fixed
+        // pool instead of allocating an OS thread and stack per event.
+        // Blocking user callbacks must not occupy these workers: the event
+        // future is responsible for timing out those same callbacks.
+        let pool =
+            PARALLEL_EVENT_EXECUTOR.get_or_init(|| ThreadPool::new().expect("parallel event pool"));
         let bus = self.clone();
-        thread::spawn(move || {
-            block_on(bus.process_event(event));
+        pool.spawn_ok(async move {
+            bus.process_claimed_immediately(event, &event_id).await;
             bus.runtime.active_event_ids.lock().remove(&event_id);
             bus.runtime.idle_notify.notify(usize::MAX);
         });
@@ -3966,20 +3977,39 @@ impl EventBus {
             .as_ref()
             .expect("handler callable missing")
             .clone();
-        let context = self.context_for_event(&event);
-        let (event_id, mode) = {
-            let inner = event.inner.lock();
-            (
-                inner.event_id.clone(),
-                inner.event_concurrency.unwrap_or(self.event_concurrency),
-            )
-        };
-        let bus_id = self.id.clone();
-        let handler_id = handler.id.clone();
         let runloop_pause = self.locks.request_runloop_pause();
         let call_result = if call_timeout.is_some_and(|timeout| timeout <= 0.0) {
             Err("timeout".to_string())
+        } else if self.runtime.host_callbacks {
+            // Session::invoke only enqueues and awaits the remote outcome.
+            // Poll it alongside the deadline so an already received reply
+            // cannot lose to a timer while waiting for another worker.
+            let mut pending = HostCall(Some(call(event.clone())));
+            let reply = pending.0.as_mut().unwrap();
+            let result = if let Some(seconds) = call_timeout {
+                let timer = Delay::new(Duration::from_secs_f64(seconds));
+                match futures::future::select(reply, timer).await {
+                    futures::future::Either::Left((outcome, _)) => Ok(outcome),
+                    futures::future::Either::Right(_) => Err("timeout".to_string()),
+                }
+            } else {
+                Ok(reply.await)
+            };
+            if result.is_ok() {
+                pending.0.take();
+            }
+            result
         } else {
+            let context = self.context_for_event(&event);
+            let (event_id, mode) = {
+                let inner = event.inner.lock();
+                (
+                    inner.event_id.clone(),
+                    inner.event_concurrency.unwrap_or(self.event_concurrency),
+                )
+            };
+            let bus_id = self.id.clone();
+            let handler_id = handler.id.clone();
             let (tx, rx) = futures::channel::oneshot::channel();
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = expired.clone();
@@ -4007,16 +4037,7 @@ impl EventBus {
                     dcontext::ContextFutureExt::attach(work, context.unwrap_or_default()).await;
                 let _ = tx.send(result.unwrap_or_else(|_| Err("handler panicked".into())));
             };
-            if self.runtime.host_callbacks {
-                // Session::invoke only queues a delivery and waits for the
-                // host. Queue it in dispatch order, without charging pool
-                // startup or a worker backlog to the handler's deadline.
-                // The pending future must outlive a timeout: it sends the
-                // cancellation after the result has been committed.
-                Self::poll_host_work(work);
-            } else {
-                Self::handler_call_executor().spawn_ok(work);
-            }
+            Self::handler_call_executor().spawn_ok(work);
 
             // A sync callback may sleep past its deadline. The timer must
             // be polled independently, and late emits must stay suppressed

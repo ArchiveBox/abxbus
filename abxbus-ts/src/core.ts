@@ -24,6 +24,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_settle_buses: (pending: number, settled: number) => number
   abxbus_blocks_parent_completion: (sameEvent: boolean, sameParent: boolean, sameHandler: boolean, linked: boolean) => number
   abxbus_update_result: (current: number, status: number, fields: number) => number
+  abxbus_default_result_include: (completed: boolean, hasValue: boolean, error: boolean, forwarded: boolean) => number
   abxbus_completion_ready: (force: boolean, pending: boolean, blocked: boolean) => number
   abxbus_track_ttl: (id: number, deadline: number) => void
   abxbus_ttl: (handler: number, event: number, bus: number) => number

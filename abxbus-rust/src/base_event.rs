@@ -733,9 +733,12 @@ impl BaseEvent {
         result: Option<&Value>,
         event_result: &EventResult,
     ) -> bool {
-        event_result.status == EventResultStatus::Completed
-            && event_result.error.is_none()
-            && result.is_some_and(|value| !value.is_null() && !Self::is_base_event_json(value))
+        crate::dispatch::abxbus_default_result_include(
+            event_result.status == EventResultStatus::Completed,
+            result.is_some_and(|value| !value.is_null()),
+            event_result.error.is_some(),
+            result.is_some_and(Self::is_base_event_json),
+        )
     }
 
     pub(crate) fn is_base_event_json(value: &Value) -> bool {

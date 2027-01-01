@@ -1135,27 +1135,31 @@ func (e *BaseEvent) notifyResultReady(value any) {
 }
 
 func isBaseEventResult(result any) bool {
-	if _, ok := result.(*BaseEvent); ok {
+	// Only custom types may need MarshalJSON to reveal an event reference.
+	// Do not serialize and parse every native result while scanning a list.
+	var object map[string]any
+	switch value := result.(type) {
+	case *BaseEvent:
 		return true
+	case map[string]any:
+		object = value
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, float32, float64, string, []byte, []any:
+		return false
+	default:
+		object, _ = normalizeJSONValue(value).(map[string]any)
 	}
-	if object, ok := normalizeJSONValue(result).(map[string]any); ok {
-		_, hasEventType := object["event_type"]
-		_, hasEventID := object["event_id"]
-		return hasEventType && hasEventID
-	}
-	return false
+	_, hasEventType := object["event_type"]
+	_, hasEventID := object["event_id"]
+	return hasEventType && hasEventID
 }
 
-func defaultResultInclude(result any, event_result *EventResult) bool {
-	status, _, _, _ := event_result.snapshot()
-	if status != EventResultCompleted || result == nil {
-		return false
-	}
-	return !isBaseEventResult(result)
+func defaultResultInclude(status EventResultStatus, result, failure any) bool {
+	return dispatchCall("abxbus_default_result_include", flag(status == EventResultCompleted), flag(result != nil), flag(failure != nil), flag(isBaseEventResult(result))) != 0
 }
 
 func defaultEventResultInclude(result any, event_result *EventResult) bool {
-	return defaultResultInclude(result, event_result)
+	status, _, failure, _ := event_result.snapshot()
+	return defaultResultInclude(status, result, failure)
 }
 
 func (e *BaseEvent) validateResultValue(value any) error {

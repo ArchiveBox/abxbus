@@ -366,6 +366,18 @@ pub extern "C" fn abxbus_completion_ready(force: bool, pending: bool, blocked: b
     force || !(pending || blocked)
 }
 
+// Dispatch and result readers must agree on the winner. Forwarding returns
+// an event reference, not the downstream handler's value.
+#[no_mangle]
+pub extern "C" fn abxbus_default_result_include(
+    completed: bool,
+    has_value: bool,
+    error: bool,
+    forwarded: bool,
+) -> bool {
+    completed && has_value && !error && !forwarded
+}
+
 // A published subset is readable while siblings still run. Between the
 // last return and completion, list readers need the completion barrier;
 // first-result readers must not delay the remaining work.

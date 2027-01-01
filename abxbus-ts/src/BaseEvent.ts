@@ -1145,23 +1145,17 @@ export class BaseEvent {
     return Array.from(original.event_results.values()).filter((result) => result.eventbus_id === this.event_bus!.id)
   }
 
-  private _isFirstModeWinningResult(entry: EventResult): boolean {
-    return BaseEvent._defaultResultInclude(entry.result, entry)
-  }
-
   private static _defaultResultInclude<TEvent extends BaseEvent>(
     result: EventResult<TEvent>['result'],
     event_result: EventResult<TEvent>
   ): boolean {
-    return (
-      event_result.status === 'completed' &&
-      result !== undefined &&
-      result !== null &&
-      !(result instanceof Error) &&
-      !(result instanceof BaseEvent) &&
-      // Preserve explicit null on the wire, but both null and undefined
-      // represent an absent error in a successful handler outcome.
-      event_result.error == null
+    return Boolean(
+      core.abxbus_default_result_include(
+        event_result.status === 'completed',
+        result != null,
+        event_result.error != null || result instanceof Error,
+        result instanceof BaseEvent
+      )
     )
   }
 
@@ -1203,7 +1197,7 @@ export class BaseEvent {
         while (action >= 0) {
           const entry = pending_results[action]
           await this._runHandlerWithLock(original, entry, event_timeout)
-          action = core.abxbus_dispatch_finish(dispatch, first && this._isFirstModeWinningResult(entry))
+          action = core.abxbus_dispatch_finish(dispatch, first && BaseEvent._defaultResultInclude(entry.result, entry))
           if (action === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
           }
@@ -1216,7 +1210,7 @@ export class BaseEvent {
         // rejects. Drain outstanding calls before propagating the first error.
         const calls = pending_results.map(async (entry) => {
           await this._runHandlerWithLock(original, entry, event_timeout)
-          if (core.abxbus_dispatch_finish(dispatch, this._isFirstModeWinningResult(entry)) === CANCEL) {
+          if (core.abxbus_dispatch_finish(dispatch, BaseEvent._defaultResultInclude(entry.result, entry)) === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
           }
           original._notifyResultReady(entry)
@@ -1595,7 +1589,7 @@ export class BaseEvent {
 
   _notifyResultReady(entry: EventResult): void {
     const original = this._event_original ?? this
-    if (original._result_ready && original._isFirstModeWinningResult(entry)) {
+    if (original._result_ready && BaseEvent._defaultResultInclude(entry.result, entry)) {
       original._result_ready.resolve()
       original._result_ready = undefined
     }

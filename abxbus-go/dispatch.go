@@ -304,8 +304,8 @@ func (l *LockManager) popDue(now float64) (string, bool) {
 func finishDispatch(id uint64, first bool, completed *EventResult) int32 {
 	included := false
 	if first {
-		status, value, _, _ := completed.snapshot()
-		included = status == EventResultCompleted && value != nil && !isBaseEventResult(value)
+		status, value, failure, _ := completed.snapshot()
+		included = defaultResultInclude(status, value, failure)
 	}
 	return dispatchCall("abxbus_dispatch_finish", id, flag(included))
 }

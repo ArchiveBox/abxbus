@@ -1448,15 +1448,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             pending_results[handler_id] = event_result
         return pending_results
 
-    @staticmethod
-    def _is_first_mode_winning_result(event_result: 'EventResult[Any]') -> bool:
-        return (
-            event_result.status == 'completed'
-            and event_result.error is None
-            and event_result.result is not None
-            and not isinstance(event_result.result, BaseEvent)
-        )
-
     async def _mark_remaining_first_mode_result_cancelled(
         self,
         event_result: 'EventResult[Any]',
@@ -1511,7 +1502,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                 except Exception:
                     logger.debug('Handler %s failed', handler_id, exc_info=True)
                 result = self.event_results.get(handler_id) if first else None
-                action = dispatch.finish(result is not None and self._is_first_mode_winning_result(result))
+                action = dispatch.finish(result is not None and self._event_result_is_truthy(result.result, result))
                 if action == _CANCEL:
                     for remaining in handler_ids[index + 1 :]:
                         if remaining in self.event_results:
@@ -1539,7 +1530,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                     if not task.cancelled():
                         task.exception()
                     result = self.event_results.get(tasks[task])
-                    included = result is not None and self._is_first_mode_winning_result(result)
+                    included = result is not None and self._event_result_is_truthy(result.result, result)
                     if dispatch.finish(included) == _CANCEL:
                         winner = tasks[task]
                 if winner is not None:
@@ -1562,13 +1553,11 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
 
     @staticmethod
     def _event_result_is_truthy(result: Any, event_result: 'EventResult[Any]') -> bool:
-        # omit BaseEvent results, they are forwarded event refs not actual return values
-        return (
-            event_result.status == 'completed'
-            and result is not None
-            and not isinstance(result, BaseException)
-            and not event_result.error
-            and not isinstance(result, BaseEvent)
+        return _core.default_result_include(
+            event_result.status == 'completed',
+            result is not None,
+            event_result.error is not None or isinstance(result, BaseException),
+            isinstance(result, BaseEvent),
         )
 
     def _is_unattached_pending_event(self) -> bool:
