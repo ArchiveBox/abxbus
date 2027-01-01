@@ -1,0 +1,59 @@
+abxbus-go/base_event.go
+  s_13875c652141e9::t_9b1a4c204612aa 1114
+  s_13875c652141e9::t_4afa508327c3e8 12,70,546,1089-1098,1105,1112-1113,1115-1117
+  s_13875c652141e9::t_8317f56d1f765b 695,697-710,809,917,930,1118
+  s_13875c652141e9::t_caa46848f34c02 1119-1120
+abxbus-rust/src/dispatch.rs
+  s_13875c652141e9::t_d23adffcad6bcb 36-42
+abxbus-ts/src/EventResult.ts
+  s_13875c652141e9::t_4afa508327c3e8 293-294
+  s_13875c652141e9::t_07ea3785cecd3b 243-246
+  s_13875c652141e9::t_9b1a4c204612aa 240-242,292,418-420
+abxbus-go/event_result.go
+  s_13875c652141e9::t_4afa508327c3e8 135-137,377-379
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_0b85138c0b2815 3
+abxbus-ts/src/BaseEvent.ts
+  s_13875c652141e9::t_4afa508327c3e8 638-639,1210,1222,1586-1600,1602,1604-1610,1740-1741,1804-1806
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_d23adffcad6bcb 2227-2231
+abxbus-ts/src/EventBus.ts
+  s_13875c652141e9::t_4afa508327c3e8 1142,1377,1549-1551
+  s_13875c652141e9::t_d23adffcad6bcb 1519-1521
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_d23adffcad6bcb 51-54
+  s_13875c652141e9::t_8317f56d1f765b 316-317,327-329
+  s_13875c652141e9::t_815e937eaf4de1 318-319,326
+  s_13875c652141e9::t_9b1a4c204612aa 79,105-106,108-114,119,158,320-325
+  s_13875c652141e9::t_b370b3c74fc155 50
+  s_13875c652141e9::t_b52c7ca8de74dd 315
+abxbus-go/event_bus.go
+  s_13875c652141e9::t_8317f56d1f765b 1647-1656
+  s_13875c652141e9::t_d23adffcad6bcb 1711-1713,1717,1797
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_d23adffcad6bcb 158-166,174-175,179-188
+  s_13875c652141e9::t_e6367e24c92f8f 167-173,176-178
+  s_13875c652141e9::t_e2b528dd8e59d0 156-157
+abxbus/_core.pyi
+  s_13875c652141e9::t_d23adffcad6bcb 24-26
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_d23adffcad6bcb 12
+abxbus/base_event.py
+  s_13875c652141e9::t_d23adffcad6bcb 1068,1083-1091,1105-1108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4700d65d3cded806e541f433891cb0b9f9341755",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
