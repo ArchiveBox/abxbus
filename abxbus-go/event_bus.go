@@ -1547,29 +1547,11 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 	if event.dispatchCtx != nil {
 		ctx2 = mergeHandlerContext(ctx, event.dispatchCtx)
 	}
-	explicit_handler_timeout := handler.HandlerTimeout
-	if explicit_handler_timeout == nil {
-		explicit_handler_timeout = event.EventHandlerTimeout
+	eventTimeout := event.EventTimeout
+	if eventTimeout == nil {
+		eventTimeout = bus.EventTimeout
 	}
-	if explicit_handler_timeout != nil && *explicit_handler_timeout <= 0 {
-		explicit_handler_timeout = nil
-	}
-	resolved_event_timeout := event.EventTimeout
-	if resolved_event_timeout == nil {
-		resolved_event_timeout = bus.EventTimeout
-	}
-	if resolved_event_timeout != nil && *resolved_event_timeout <= 0 {
-		resolved_event_timeout = nil
-	}
-	resolved_handler_timeout := explicit_handler_timeout
-	handler_timeout_from_event_timeout := false
-	if resolved_handler_timeout == nil {
-		resolved_handler_timeout = resolved_event_timeout
-		handler_timeout_from_event_timeout = resolved_handler_timeout != nil
-	} else if resolved_event_timeout != nil && *resolved_event_timeout < *resolved_handler_timeout {
-		resolved_handler_timeout = resolved_event_timeout
-		handler_timeout_from_event_timeout = true
-	}
+	resolved_handler_timeout := handlerTimeout(handler.HandlerTimeout, event.EventHandlerTimeout, eventTimeout)
 	result.mu.Lock()
 	result.HandlerTimeout = resolved_handler_timeout
 	result.mu.Unlock()
@@ -1598,13 +1580,13 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 		})
 	}
 	var return_value any
-	err := runWithTimeout(ctx2, resolved_handler_timeout, func() error {
-		if handler_timeout_from_event_timeout {
-			return &EventHandlerAbortedError{Message: "Aborted running handler due to event timeout"}
-		}
-		if resolved_handler_timeout == nil {
-			return &EventHandlerTimeoutError{Message: fmt.Sprintf("%s.on(%s, %s) timed out", bus.Name, event.EventType, handler.HandlerName), TimeoutSeconds: 0}
-		}
+	// The event already owns its deadline and interrupts running handlers.
+	// Only a tighter handler limit needs a second goroutine and timer.
+	deadline := resolved_handler_timeout
+	if deadline != nil && eventTimeout != nil && *deadline == *eventTimeout {
+		deadline = nil
+	}
+	err := runWithTimeout(ctx2, deadline, func() error {
 		return &EventHandlerTimeoutError{Message: fmt.Sprintf("%s.on(%s, %s) timed out after %.3fs", bus.Name, event.EventType, handler.HandlerName, *resolved_handler_timeout), TimeoutSeconds: *resolved_handler_timeout}
 	}, func(ctx3 context.Context) error {
 		var err error
@@ -1623,17 +1605,6 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return ctx.Err()
-		}
-		var eventTimeoutAbort *EventHandlerAbortedError
-		if handler_timeout_from_event_timeout && errors.As(err, &eventTimeoutAbort) {
-			if result.markError(&EventHandlerAbortedError{Message: "Aborted running handler due to event timeout"}) {
-				bus.notifyEventResultChange(event, result, "completed")
-			}
-			timeoutSeconds := 0.0
-			if resolved_handler_timeout != nil {
-				timeoutSeconds = *resolved_handler_timeout
-			}
-			return &EventTimeoutError{Message: fmt.Sprintf("%s.on(%s) timed out after %.3fs", bus.Name, event.EventType, timeoutSeconds), TimeoutSeconds: timeoutSeconds}
 		}
 		if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
 			if ctx.Value(handlerCancelReasonContextKey{}) == "first-completion" {

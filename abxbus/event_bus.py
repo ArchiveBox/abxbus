@@ -983,36 +983,12 @@ class EventBus:
         eventbus: 'EventBus',
         timeout_override: float | None = None,
     ) -> float | None:
-        if 'handler_timeout' in handler.model_fields_set and handler.handler_timeout is not None:
-            resolved_handler_timeout = handler.handler_timeout
-        elif event.event_handler_timeout is not None:
-            resolved_handler_timeout = event.event_handler_timeout
-        else:
-            resolved_handler_timeout = None
-
-        if resolved_handler_timeout is not None and resolved_handler_timeout <= 0:
-            resolved_handler_timeout = None
-
-        raw_event_timeout = event.event_timeout if event.event_timeout is not None else eventbus.event_timeout
-        resolved_event_timeout = raw_event_timeout if raw_event_timeout is not None and raw_event_timeout > 0 else None
-
-        if resolved_handler_timeout is None and resolved_event_timeout is None:
-            resolved_timeout = None
-        elif resolved_handler_timeout is None:
-            resolved_timeout = resolved_event_timeout
-        elif resolved_event_timeout is None:
-            resolved_timeout = resolved_handler_timeout
-        else:
-            resolved_timeout = min(resolved_handler_timeout, resolved_event_timeout)
-
-        if timeout_override is not None and timeout_override <= 0:
-            timeout_override = None
-
-        if timeout_override is None:
-            return resolved_timeout
-        if resolved_timeout is None:
-            return timeout_override
-        return min(resolved_timeout, timeout_override)
+        return _core.handler_timeout(
+            handler.handler_timeout,
+            event.event_handler_timeout,
+            event.event_timeout if event.event_timeout is not None else eventbus.event_timeout,
+            timeout_override,
+        )
 
     def _slow_event_warning_monitor(self, event: BaseEvent[Any]) -> None:
         if event.event_status == EventStatus.COMPLETED:

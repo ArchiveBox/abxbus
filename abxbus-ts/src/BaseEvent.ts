@@ -1170,12 +1170,12 @@ export class BaseEvent {
     return include(event_result.result, event_result)
   }
 
-  private _runHandlerWithLock(original: BaseEvent, entry: EventResult): Promise<void> {
+  private _runHandlerWithLock(original: BaseEvent, entry: EventResult, event_timeout: number | null): Promise<void> {
     if (!this.event_bus) {
       throw new Error('event has no bus attached')
     }
     return this.event_bus.locks._runWithHandlerLock(original, this.event_bus.event_handler_concurrency, (handler_lock) =>
-      entry.runHandler(handler_lock)
+      entry._runHandler(handler_lock, event_timeout)
     )
   }
 
@@ -1184,7 +1184,8 @@ export class BaseEvent {
     pending_entries?: Array<{
       handler: EventHandler
       result: EventResult
-    }>
+    }>,
+    event_timeout: number | null = null
   ): Promise<void> {
     const original = this._event_original ?? this
     const pending_results = this._collectPendingResults(original, pending_entries)
@@ -1199,7 +1200,7 @@ export class BaseEvent {
       if (action >= 0) {
         while (action >= 0) {
           const entry = pending_results[action]
-          await this._runHandlerWithLock(original, entry)
+          await this._runHandlerWithLock(original, entry, event_timeout)
           action = core.abxbus_dispatch_finish(dispatch, first && this._isFirstModeWinningResult(entry))
           if (action === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
@@ -1211,7 +1212,7 @@ export class BaseEvent {
         // No callback may touch a released dispatch, including after a sibling
         // rejects. Drain outstanding calls before propagating the first error.
         const calls = pending_results.map(async (entry) => {
-          await this._runHandlerWithLock(original, entry)
+          await this._runHandlerWithLock(original, entry, event_timeout)
           if (core.abxbus_dispatch_finish(dispatch, this._isFirstModeWinningResult(entry)) === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
           }
@@ -1224,7 +1225,7 @@ export class BaseEvent {
         }
         return
       }
-      await Promise.all(pending_results.map((entry) => this._runHandlerWithLock(original, entry)))
+      await Promise.all(pending_results.map((entry) => this._runHandlerWithLock(original, entry, event_timeout)))
     } finally {
       core.abxbus_dispatch_free(dispatch)
     }

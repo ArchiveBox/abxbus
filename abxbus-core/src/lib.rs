@@ -113,6 +113,19 @@ mod _core {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (handler, default, event, timeout_override))]
+    fn handler_timeout(
+        handler: Option<f64>,
+        default: Option<f64>,
+        event: Option<f64>,
+        timeout_override: Option<f64>,
+    ) -> Option<f64> {
+        use abxbus::dispatch::handler_timeout;
+        let cap = handler_timeout(event, None, timeout_override);
+        handler_timeout(handler, default, cap)
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (slow, timeout))]
     fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {
         abxbus::dispatch::should_warn(slow.unwrap_or_default(), timeout.unwrap_or_default())

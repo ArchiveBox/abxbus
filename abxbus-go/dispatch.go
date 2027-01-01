@@ -157,6 +157,22 @@ func flag(value bool) uint64 {
 	return 0
 }
 
+func handlerTimeout(handler, defaultTimeout, event *float64) *float64 {
+	seconds := func(value *float64) uint64 {
+		if value == nil {
+			return math.Float64bits(-1)
+		}
+		return math.Float64bits(*value)
+	}
+	wasmMemory.Lock()
+	result := lockCall("abxbus_handler_timeout", seconds(handler), seconds(defaultTimeout), seconds(event))
+	wasmMemory.Unlock()
+	if result == 0 {
+		return nil
+	}
+	return ptr(math.Float64frombits(result))
+}
+
 func shouldWarn(slow, timeout *float64) bool {
 	if slow == nil {
 		return false

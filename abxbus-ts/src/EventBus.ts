@@ -1362,7 +1362,7 @@ export class EventBus {
         () =>
           this._runHandlersWithTimeout(event, pending_entries, resolved_event_timeout, () =>
             _runWithSlowMonitor(event._createSlowEventWarningTimer(resolved_event_slow_timeout, this.name), () =>
-              scoped_event._runHandlers(pending_entries)
+              scoped_event._runHandlers(pending_entries, resolved_event_timeout)
             )
           ),
         options

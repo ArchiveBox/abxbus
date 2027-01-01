@@ -13,6 +13,18 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 #[no_mangle]
+pub extern "C" fn abxbus_handler_timeout(handler: f64, default: f64, event: f64) -> f64 {
+    // Negative values cannot be supplied by callers and encode an absent
+    // override without confusing it with an explicit zero.
+    dispatch::handler_timeout(
+        (handler >= 0.0).then_some(handler),
+        Some(default),
+        Some(event),
+    )
+    .unwrap_or_default()
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_event_lock(event: u32, default: u32) -> u32 {
     use types::EventConcurrencyMode::*;
     let mode = |value| match value {

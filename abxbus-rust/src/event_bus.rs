@@ -3517,24 +3517,11 @@ impl EventBus {
         handler: &EventHandler,
         event_timeout: Option<f64>,
     ) -> Option<f64> {
-        let mut resolved_handler_timeout = handler.handler_timeout.or(event_handler_timeout);
-        if resolved_handler_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            resolved_handler_timeout = None;
-        }
-        let mut resolved_event_timeout = event_timeout;
-        if resolved_event_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            resolved_event_timeout = None;
-        }
-        if resolved_handler_timeout.is_none() {
-            resolved_handler_timeout = resolved_event_timeout;
-        }
-
-        match (resolved_handler_timeout, resolved_event_timeout) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        crate::dispatch::handler_timeout(
+            handler.handler_timeout,
+            event_handler_timeout,
+            event_timeout,
+        )
     }
 
     fn handler_completion_for_event(&self, event: &Arc<BaseEvent>) -> EventHandlerCompletionMode {
@@ -3732,39 +3719,20 @@ impl EventBus {
         event_timeout: Option<f64>,
     ) -> bool {
         let event_handler_timeout = event.inner.lock().event_handler_timeout;
-        let mut explicit_handler_timeout = handler.handler_timeout.or(event_handler_timeout);
-        if explicit_handler_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            explicit_handler_timeout = None;
-        }
-        let mut resolved_event_timeout = event_timeout.or(self.event_timeout);
-        if resolved_event_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            resolved_event_timeout = None;
-        }
-        let resolved_handler_timeout = explicit_handler_timeout.or(resolved_event_timeout);
-
-        let result_timeout = Self::result_timeout_for_handler(
-            event_handler_timeout,
-            handler,
-            resolved_event_timeout,
-        );
-
-        let remaining_event_timeout = resolved_event_timeout.map(|timeout| {
-            let elapsed = event_started_at.elapsed().as_secs_f64();
-            (timeout - elapsed).max(0.0)
-        });
-
-        let call_timeout = match (resolved_handler_timeout, remaining_event_timeout) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        // event_timeout was resolved before dispatch. In particular, a
+        // disabled event deadline must not re-enable the bus default here.
+        let result_timeout =
+            Self::result_timeout_for_handler(event_handler_timeout, handler, event_timeout);
+        let remaining =
+            event_timeout.map(|limit| (limit - event_started_at.elapsed().as_secs_f64()).max(0.0));
         let handler_timeout_won_on_timeout =
-            explicit_handler_timeout.is_some_and(|handler_timeout| {
-                remaining_event_timeout
-                    .map(|event_remaining| handler_timeout <= event_remaining)
-                    .unwrap_or(true)
-            });
+            result_timeout.is_some_and(|limit| remaining.is_none_or(|left| limit < left));
+        // An exhausted event deadline is an immediate timeout, not disabled.
+        let call_timeout = if handler_timeout_won_on_timeout {
+            result_timeout
+        } else {
+            remaining
+        };
 
         let recursion_depth = self.handler_dispatched_ancestor(&event, &handler.id);
         if recursion_depth > self.max_handler_recursion_depth {

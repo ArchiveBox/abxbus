@@ -175,33 +175,13 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
   // Resolve handler timeout in seconds using event-local values plus the executing bus defaults.
   get handler_timeout(): number | null {
     const original = this.event._event_original ?? this.event
-    const raw_event_timeout = original.event_timeout ?? this.bus.event_timeout
-    const resolved_event_timeout =
-      raw_event_timeout !== null && raw_event_timeout !== undefined && raw_event_timeout > 0 ? raw_event_timeout : null
-
-    let resolved_handler_timeout: number | null
-    if (this.handler.handler_timeout !== undefined && this.handler.handler_timeout !== null) {
-      resolved_handler_timeout = this.handler.handler_timeout
-    } else if (original.event_handler_timeout !== undefined && original.event_handler_timeout !== null) {
-      resolved_handler_timeout = original.event_handler_timeout
-    } else {
-      resolved_handler_timeout = resolved_event_timeout
-    }
-
-    if (resolved_handler_timeout !== null && resolved_handler_timeout <= 0) {
-      resolved_handler_timeout = null
-    }
-
-    if (resolved_handler_timeout === null && resolved_event_timeout === null) {
-      return null
-    }
-    if (resolved_handler_timeout === null) {
-      return resolved_event_timeout
-    }
-    if (resolved_event_timeout === null) {
-      return resolved_handler_timeout
-    }
-    return Math.min(resolved_handler_timeout, resolved_event_timeout)
+    return (
+      core.abxbus_handler_timeout(
+        this.handler.handler_timeout ?? -1,
+        original.event_handler_timeout ?? 0,
+        original.event_timeout ?? this.bus.event_timeout ?? 0
+      ) || null
+    )
   }
 
   // Resolve slow handler warning threshold in seconds using event-local values plus the executing bus defaults.
@@ -341,6 +321,10 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
   // Run one handler invocation with timeout/slow-monitor/error handling.
   // Handler lock acquisition is owned by BaseEvent._runHandlers(...).
   async runHandler(handler_lock: HandlerLock | null): Promise<void> {
+    return this._runHandler(handler_lock, null)
+  }
+
+  async _runHandler(handler_lock: HandlerLock | null, event_timeout: number | null): Promise<void> {
     if (this.status === 'error' && this.error instanceof EventHandlerCancelledError) {
       return
     }
@@ -372,7 +356,9 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
           // Timeout and cancellation interrupt the same await. One race
           // observes both the interrupt and any late rejection by the user
           // callback, without retaining a second chain of promises.
-          if (timeout !== null && timeout > 0) {
+          // A bus dispatch arms the event timer first. Standalone runHandler
+          // has no enclosing timer and must still enforce the entire limit.
+          if (timeout !== null && timeout !== event_timeout) {
             deadline = setTimeout(() => this._signalAbort(this._createHandlerTimeoutError(event)), timeout * 1000)
           }
           const task = Promise.resolve().then(() => this.handler._handler_async(handler_event))

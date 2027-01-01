@@ -46,6 +46,21 @@ impl IdleCheck {
     }
 }
 
+// Select the override before discarding a disabled timeout: zero suppresses
+// the handler default but cannot extend the enclosing event's deadline.
+pub fn handler_timeout(
+    handler: Option<f64>,
+    default: Option<f64>,
+    event: Option<f64>,
+) -> Option<f64> {
+    let handler = handler.or(default).filter(|seconds| *seconds > 0.0);
+    let event = event.filter(|seconds| *seconds > 0.0);
+    match (handler, event) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => handler.or(event),
+    }
+}
+
 // A warning at or beyond the hard deadline cannot fire while the call
 // is still running. Zero disables a deadline in every runtime.
 pub fn should_warn(slow: f64, timeout: f64) -> bool {
