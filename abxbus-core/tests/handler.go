@@ -26,6 +26,18 @@ func main() {
 	if err != nil || number != float64(18) {
 		panic(fmt.Sprintf("unexpected increment: %v (%T), %v", number, number, err))
 	}
+	history := bus.EventHistory
+	if history.GetEvent(done.EventID) != done || !history.RemoveEvent(done.EventID) || history.RemoveEvent(done.EventID) {
+		panic("unexpected shared history after removal")
+	}
+	history.AddEvent(done)
+	if history.GetEvent(done.EventID) != done {
+		panic("restored event lost its identity")
+	}
+	history.Clear()
+	if history.Size() != 0 {
+		panic("shared history was not cleared")
+	}
 	received := make(chan string, 1)
 	bus.On("PyTsIntResultEvent", "double", func(event *abxbus.BaseEvent, ctx context.Context) (any, error) {
 		payload, err := abxbus.EventPayloadAs[PyTsIntResultEvent](event)

@@ -2474,14 +2474,38 @@ impl EventBus {
     }
 
     #[doc(hidden)]
-    pub fn add_event(&self, record: Value) -> Result<Arc<BaseEvent>, String> {
+    pub fn add_event(
+        &self,
+        record: Value,
+        integer_fields: Vec<String>,
+    ) -> Result<Arc<BaseEvent>, String> {
         let _guard = self.runtime.shared_emit.lock();
         let event = BaseEvent::try_from_json_value(record)?;
+        let _ = event.integer_fields.set(integer_fields);
         if !self.register_in_history(event.clone(), None) {
             return Err("EventBus history limit reached".into());
         }
         self.track_event_ttl_deadline(&event);
         Ok(event)
+    }
+
+    #[doc(hidden)]
+    pub fn remove_event(&self, id: Option<&str>) -> bool {
+        // Only history owns these references. An in-flight invocation, a
+        // queue entry or a waiter can still finish using its own Arc.
+        let _guard = self.runtime.shared_emit.lock();
+        if let Some(id) = id {
+            if self.runtime.events.lock().remove(id).is_none() {
+                return false;
+            }
+            self.runtime.history_order.lock().retain(|key| key != id);
+            self.untrack_event_ttl_deadline(id);
+        } else {
+            self.runtime.history_order.lock().clear();
+            self.runtime.events.lock().clear();
+            self.runtime.ttl_deadlines.lock().clear();
+        }
+        true
     }
 
     fn register_in_history(

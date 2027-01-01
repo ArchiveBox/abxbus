@@ -127,6 +127,10 @@ func (h *EventHistory) Values() []*BaseEvent {
 }
 
 func (h *EventHistory) Clear() {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		h.bus.session.must(map[string]any{"type": "clear_history", "bus_id": h.bus.ID})
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.events = map[string]*BaseEvent{}
@@ -224,6 +228,10 @@ func EventIsChildOfStatic(h *EventHistory, event *BaseEvent, ancestor *BaseEvent
 }
 
 func (h *EventHistory) RemoveEvent(event_id string) bool {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		reply := h.bus.session.must(map[string]any{"type": "remove_event", "bus_id": h.bus.ID, "event_id": event_id})
+		return len(reply.EventIDs) != 0
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	event, ok := h.events[event_id]

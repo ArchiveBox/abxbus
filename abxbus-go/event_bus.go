@@ -2202,7 +2202,10 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 	if clear {
 		b.handlers = map[string]*EventHandler{}
 		b.handlersByKey = map[string][]string{}
-		b.EventHistory.Clear()
+		// Disconnecting this host must not erase the history of its peers.
+		if b.session == nil {
+			b.EventHistory.Clear()
+		}
 		dispatchCall("abxbus_clear_ttl", b.locks.id)
 	}
 	if !first {

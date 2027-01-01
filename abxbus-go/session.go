@@ -70,7 +70,7 @@ func bindEvent(handle string, event *BaseEvent) {
 func (s *session) call(operation map[string]any) (coreReply, error) {
 	defer runtime.KeepAlive(s)
 	var reply coreReply
-	if event, ok := operation["event"].(*BaseEvent); ok && operation["type"] != "add_event" {
+	if event, ok := operation["event"].(*BaseEvent); ok {
 		// Keep native int fields distinct from untyped JSON numbers. The
 		// schema and public payload remain identical for other runtimes.
 		var fields []string

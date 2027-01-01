@@ -356,11 +356,15 @@ impl<S: EventStore + 'static> Session<S> {
             .unwrap_or_else(|| self.include_result_metadata.load(Ordering::Relaxed));
         let mut events = Vec::new();
         let mut handles = Vec::new();
+        let mut integer_fields_by_id = HashMap::new();
         event_ids.retain(|id| {
             let Some(event) = bus.event_by_id(id) else {
                 return false;
             };
             if !ids_only {
+                if let Some(keys) = event.integer_fields.get().filter(|keys| !keys.is_empty()) {
+                    integer_fields_by_id.insert(id.clone(), keys.clone());
+                }
                 handles.push(event.handle());
                 events.push(event.snapshot(metadata));
             }
@@ -369,6 +373,7 @@ impl<S: EventStore + 'static> Session<S> {
         Reply::EventHistory {
             event_ids,
             handles,
+            integer_fields_by_id,
             events,
         }
     }
@@ -846,8 +851,15 @@ impl<S: EventStore + 'static> Session<S> {
                     .collect();
                 let mut handles = Vec::new();
                 let mut events = Vec::new();
+                let mut integer_fields_by_id = HashMap::new();
                 if !ids_only {
                     for event in pending {
+                        if let Some(keys) =
+                            event.integer_fields.get().filter(|keys| !keys.is_empty())
+                        {
+                            integer_fields_by_id
+                                .insert(event.inner.lock().event_id.clone(), keys.clone());
+                        }
                         handles.push(event.handle());
                         events.push(self.snapshot(&event));
                     }
@@ -855,19 +867,38 @@ impl<S: EventStore + 'static> Session<S> {
                 Ok(Reply::EventHistory {
                     event_ids,
                     handles,
+                    integer_fields_by_id,
                     events,
                 })
             }
-            Request::AddEvent { bus_id, event } => {
+            Request::AddEvent {
+                bus_id,
+                event,
+                integer_fields,
+            } => {
                 // Direct history writes restore records without scheduling
                 // handlers or changing the event's path.
-                let stored = self.bus(&bus_id)?.add_event(event)?;
+                let stored = self.bus(&bus_id)?.add_event(event, integer_fields)?;
                 let event_id = stored.inner.lock().event_id.clone();
                 Ok(Reply::EventHistory {
                     event_ids: vec![event_id],
                     handles: vec![stored.handle()],
+                    integer_fields_by_id: HashMap::new(),
                     events: vec![],
                 })
+            }
+            Request::RemoveEvent { bus_id, event_id } => {
+                let removed = self.bus(&bus_id)?.remove_event(Some(&event_id));
+                Ok(Reply::EventHistory {
+                    event_ids: removed.then_some(event_id).into_iter().collect(),
+                    handles: Vec::new(),
+                    integer_fields_by_id: HashMap::new(),
+                    events: Vec::new(),
+                })
+            }
+            Request::ClearHistory { bus_id } => {
+                self.bus(&bus_id)?.remove_event(None);
+                Ok(Reply::Ok)
             }
             Request::EventHistory {
                 bus_id,
@@ -882,6 +913,7 @@ impl<S: EventStore + 'static> Session<S> {
                         return Ok(Reply::EventHistory {
                             event_ids: bus.event_history_ids(),
                             handles: Vec::new(),
+                            integer_fields_by_id: HashMap::new(),
                             events: Vec::new(),
                         })
                     }

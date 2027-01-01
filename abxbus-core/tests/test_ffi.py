@@ -400,8 +400,18 @@ async def test_shared_event_bus():
             assert child is not None and child.event_parent_id == parent.event_id
             assert child.event_blocks_parent_completion
             await bus.wait_until_idle(timeout=5)
+            history = bus.event_history
+            assert history[parent.event_id] is parent
+            assert history.remove_event(child.event_id)
+            assert not history.remove_event(child.event_id)
+            assert child.event_id not in peer('event_history', bus_id=bus_id, ids_only=True)['event_ids']
+            history.clear()
+            assert peer('event_history', bus_id=bus_id, ids_only=True)['event_ids'] == []
+            history.add_event(parent)
+            assert history[parent.event_id] is parent
         finally:
             await bus.destroy()
+        assert peer('event_history', bus_id=bus_id, ids_only=True)['event_ids'] == [parent.event_id]
 
 
 async def test_shared_bus_disconnect():

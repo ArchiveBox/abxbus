@@ -80,10 +80,20 @@ class _EventHistory(EventHistory[BaseEvent[Any]]):
         return iter(self._read(ids_only=True)['event_ids'])
 
     def __getitem__(self, key: str) -> BaseEvent[Any]:
-        entries = self._read(key)['events']
+        entries = self.session.resolve_events(self._read(key))
         if not entries:
             raise KeyError(key)
-        return self.session.hydrate(entries[0])
+        return entries[0]
+
+    def remove_event(self, event_id: str) -> bool:
+        return bool(self.session.request('remove_event', bus_id=self.session.bus.id, event_id=event_id)['event_ids'])
+
+    def __delitem__(self, key: str) -> None:
+        if not self.remove_event(key):
+            raise KeyError(key)
+
+    def clear(self) -> None:
+        self.session.request('clear_history', bus_id=self.session.bus.id)
 
     def __setitem__(self, key: str, event: BaseEvent[Any]) -> None:
         if key != event.event_id:
@@ -94,11 +104,11 @@ class _EventHistory(EventHistory[BaseEvent[Any]]):
     def get(self, key: object, default: Any = None, /) -> Any:
         if not isinstance(key, str):
             return default
-        entries = self._read(key)['events']
-        return self.session.hydrate(entries[0]) if entries else default
+        entries = self.session.resolve_events(self._read(key))
+        return entries[0] if entries else default
 
     def copy(self) -> dict[str, BaseEvent[Any]]:
-        return {record['event_id']: self.session.hydrate(record) for record in self._read()['events']}
+        return {event.event_id: event for event in self.session.resolve_events(self._read())}
 
     def keys(self):
         return self.copy().keys()
@@ -121,7 +131,7 @@ class _PendingEventQueue(CleanShutdownQueue[BaseEvent[Any]]):
 
     def iter_items(self) -> tuple[BaseEvent[Any], ...]:
         reply = self.session.request('pending_event_queue', bus_id=self.session.bus.id)
-        return tuple(self.session.hydrate(event) for event in reply['events'])
+        return tuple(self.session.resolve_events(reply))
 
     def empty(self) -> bool:
         return self.qsize() == 0
@@ -187,11 +197,16 @@ class Session:
 
     def children(self, event: BaseEvent[Any]) -> list[BaseEvent[Any]]:
         reply = self.request('event_children', bus_id=self.bus.id, event_id=event.event_id)
-        children: list[BaseEvent[Any]] = []
+        return self.resolve_events(reply)
+
+    def resolve_events(self, reply: dict[str, Any]) -> list[BaseEvent[Any]]:
+        # The Rust handle, unlike the event ID, distinguishes a restored
+        # record from a different live event with the same public ID.
+        events: list[BaseEvent[Any]] = []
         for handle, record in zip(reply['handles'], reply['events'], strict=True):
             original = self.transport.resolve_event(handle)
-            children.append(original if original is not None else self.hydrate(record))
-        return children
+            events.append(original if original is not None else self.hydrate(record))
+        return events
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
         reply = _decode(self.transport.request(to_json({'type': operation, **fields})))

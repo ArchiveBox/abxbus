@@ -154,6 +154,15 @@ pub enum HostToCoreMessage {
     AddEvent {
         bus_id: String,
         event: Value,
+        #[serde(default)]
+        integer_fields: Vec<String>,
+    },
+    RemoveEvent {
+        bus_id: String,
+        event_id: String,
+    },
+    ClearHistory {
+        bus_id: String,
     },
     EventResult {
         event_id: String,
@@ -286,6 +295,8 @@ pub enum CoreToHostMessage {
     EventHistory {
         event_ids: Vec<String>,
         handles: Vec<String>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        integer_fields_by_id: HashMap<String, Vec<String>>,
         events: Vec<Value>,
     },
     EventResult {

@@ -144,6 +144,14 @@ export class Session {
     return this.transport.request({ type: 'event_history', bus_id: this.bus.id, event_id, ids_only })
   }
 
+  removeEvent(event_id: string): boolean {
+    return this.transport.request({ type: 'remove_event', bus_id: this.bus.id, event_id }).event_ids.length !== 0
+  }
+
+  clearHistory(): void {
+    this.transport.request({ type: 'clear_history', bus_id: this.bus.id })
+  }
+
   addEvent(event: BaseEvent): void {
     const reply = this.transport.request({ type: 'add_event', bus_id: this.bus.id, event: event.toJSON() })
     Session.bind(reply.handles[0]!, event)

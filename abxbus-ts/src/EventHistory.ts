@@ -69,6 +69,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   clear(): void {
+    if (this._session) return this._session.clearHistory()
     this._events.clear()
   }
 
@@ -93,6 +94,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   delete(event_id: string): boolean {
+    if (this._session) return this._session.removeEvent(event_id)
     return this._events.delete(event_id)
   }
 
@@ -105,7 +107,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   removeEvent(event_id: string): boolean {
-    return this._events.delete(event_id)
+    return this.delete(event_id)
   }
 
   hasEvent(event_id: string): boolean {
