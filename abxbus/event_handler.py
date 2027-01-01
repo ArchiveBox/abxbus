@@ -4,10 +4,11 @@ import os
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FunctionType, MethodType
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, overload, runtime_checkable
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidatorFunctionWrapHandler, field_validator, model_validator
 from typing_extensions import TypeVar
 
 from abxbus import _core
@@ -277,6 +278,16 @@ class EventHandler(BaseModel):
                         },
                     )
 
+    @field_validator('handler', mode='wrap')
+    @classmethod
+    def _validate_handler(cls, value: Any, validate: ValidatorFunctionWrapHandler) -> Any:
+        # Both runtime protocols require only __call__. Native functions and
+        # bound methods always supply it, including coroutine functions. Keep
+        # structural validation for user-defined objects and serialized data.
+        if type(value) is FunctionType or type(value) is MethodType:
+            return value
+        return validate(value)
+
     @field_validator('handler_name', mode='before')
     @classmethod
     def _validate_handler_name_field(cls, value: Any) -> str:
@@ -310,6 +321,10 @@ class EventHandler(BaseModel):
 
     @staticmethod
     def get_callable_handler_name(handler: Callable[..., Any]) -> str:
+        if type(handler) is FunctionType:
+            # __qualname__ identifies class members; the live __name__ is
+            # authoritative for renamed closures and module functions.
+            return _defined_class_method_name(handler) or f'{handler.__module__}.{handler.__name__}'
         assert hasattr(handler, '__name__'), f'Handler {handler} has no __name__ attribute!'
         if inspect.ismethod(handler):
             defined_name = _defined_class_method_name(handler.__func__)

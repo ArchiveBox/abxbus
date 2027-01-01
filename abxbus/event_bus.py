@@ -972,19 +972,6 @@ class EventBus:
     def _has_inflight_events_fast(self) -> bool:
         return bool(self._runloop.active() or self._parallel_event_tasks or self._pending_middleware_tasks)
 
-    def _mark_event_complete_on_all_buses(self, event: BaseEvent[Any]) -> None:
-        event_id = event.event_id
-        for bus in list(type(self).all_instances):
-            if bus:
-                bus._runloop.complete(event_id)
-                if bus.event_history.max_history_size == 0:
-                    # max_history_size=0 means "keep only in-flight events".
-                    # As soon as an event is completed, drop it from history.
-                    bus.event_history.remove_event(event_id)
-                    bus._untrack_event_ttl_deadline(event_id)
-                elif event_id in bus.event_history:
-                    bus._track_event_ttl_deadline(event)
-
     @property
     def events_pending(self) -> list[BaseEvent[Any]]:
         """Get events that haven't started processing yet (does not include events still being enqueued in self.event_queue)."""
@@ -2083,36 +2070,14 @@ class EventBus:
 
     async def _mark_event_complete_if_ready(self, event: BaseEvent[Any]) -> None:
         if event._mark_completed(current_bus=self):  # pyright: ignore[reportPrivateUsage]
-            self._mark_event_complete_on_all_buses(event)
+            _core.mark_event_complete_on_all_buses(self, event)
             await self.on_event_change(event, EventStatus.COMPLETED)
 
     async def _propagate_parent_completion(self, event: BaseEvent[Any]) -> None:
-        current = event
-        checked_ids: set[str] = set()
-
-        while current.event_parent_id and current.event_parent_id not in checked_ids:
-            checked_ids.add(current.event_parent_id)
-
-            parent_event = None
-            parent_bus: EventBus | None = None
-            for bus in list(type(self).all_instances):
-                if bus and current.event_parent_id in bus.event_history:
-                    parent_event = bus.event_history[current.event_parent_id]
-                    parent_bus = bus
-                    break
-
-            if not parent_event:
-                break
-
-            if (
-                parent_bus
-                and parent_event.event_status != EventStatus.COMPLETED
-                and parent_event._mark_completed(current_bus=parent_bus)  # pyright: ignore[reportPrivateUsage]
-            ):
-                self._mark_event_complete_on_all_buses(parent_event)
-                await parent_bus.on_event_change(parent_event, EventStatus.COMPLETED)
-
-            current = parent_event
+        parents = _core.ParentCompletion()
+        while result := parents.advance(event, self, EventStatus.COMPLETED):
+            bus, event = result
+            await bus.on_event_change(event, EventStatus.COMPLETED)
 
     @staticmethod
     def _event_completed_epoch_seconds(event: BaseEvent[Any]) -> float | None:

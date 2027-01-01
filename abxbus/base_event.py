@@ -1032,10 +1032,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                     data = {**record, **metadata}
         return cls.model_validate(data)
 
-    def _remove_self_from_queue(self, bus: 'EventBus') -> bool:
-        """Remove this event from the bus's queue if present. Returns True if removed."""
-        return bus.remove_event_from_pending_queue(self)
-
     @staticmethod
     def _iter_eventbuses_for_registry(registry_owner: 'EventBus | None' = None) -> list['EventBus']:
         from abxbus.event_bus import EventBus, get_current_eventbus
@@ -1046,22 +1042,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         if current_bus is not None:
             return list(type(current_bus).all_instances)
         return list(EventBus.iter_all_instances())
-
-    def _is_queued_on_any_bus(self, ignore_bus: 'EventBus | None' = None) -> bool:
-        """
-        Check whether this event is currently queued on any live EventBus.
-
-        This prevents premature completion when an event has been forwarded to
-        another bus but that bus hasn't processed it yet.
-        """
-        for bus in self._iter_eventbuses_for_registry(ignore_bus):
-            if not bus:
-                continue
-            if ignore_bus is not None and bus is ignore_bus:
-                continue
-            if bus.is_event_inflight_or_queued(self.event_id):
-                return True
-        return False
 
     async def _process_self_on_all_buses(self) -> None:
         """
@@ -1085,26 +1065,12 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
 
                 # Look for this specific event in all bus queues and process it
                 for bus in self._iter_eventbuses_for_registry():
-                    if not bus:
-                        continue
-                    # Registries are process-global, but asyncio queues, locks and
-                    # handlers belong to the loop running this bus. A foreign
-                    # loop must leave processing to the bus's own runner.
-                    if not bus._is_running or bus._runloop_task is None or bus._runloop_task.get_loop() is not current_loop:  # pyright: ignore[reportPrivateUsage]
-                        continue
-                    queued = self._remove_self_from_queue(bus)
-                    if not jump.claim(
-                        bus,
-                        queued,
-                        not queued and bus.locks.get_lock_for_event(bus, self) is not None,
-                        not queued and bus.is_event_processing(self.event_id),
-                    ):
+                    queued = jump.claim(bus, self, current_loop)
+                    if queued is None:
                         continue
                     if queued:
-                        # Fast path: event is still in the queue, claim and process it now.
-                        # now() is intentionally active, so this bypasses the normal serial
-                        # event lock instead of waiting behind unrelated queued/running work.
-                        bus._runloop.begin(self.event_id)  # pyright: ignore[reportPrivateUsage]
+                        # A successful removal owns one queue task_done().
+                        # Reentrant steps below have no queue item to settle.
                         try:
                             await bus._process_event(self)  # pyright: ignore[reportPrivateUsage]
                         finally:
@@ -1922,28 +1888,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             return
         if any(child.event_id == self.event_id for child in current_result.event_children):
             self.event_blocks_parent_completion = True
-
-    def _are_all_children_complete(self, _visited: set[str] | None = None) -> bool:
-        """Recursively check if all child events and their descendants are complete"""
-        if _visited is None:
-            _visited = set()
-
-        # Prevent infinite recursion on circular references
-        if self.event_id in _visited:
-            return True
-        _visited.add(self.event_id)
-
-        for child_event in self.event_children:
-            if not child_event.event_blocks_parent_completion:
-                continue
-            if child_event.event_status != 'completed':
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug('Event %s has incomplete child %s', self, child_event)
-                return False
-            # Recursively check child's children
-            if not child_event._are_all_children_complete(_visited):
-                return False
-        return True
 
     def _cancel_pending_child_processing(self, error: BaseException) -> None:
         """Cancel any pending child events that were dispatched during handler execution"""

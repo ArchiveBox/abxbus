@@ -268,6 +268,96 @@ mod _core {
     }
 
     #[pyfunction]
+    fn mark_event_complete_on_all_buses(
+        bus: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let py = bus.py();
+        let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+        // Snapshot the weak registry before invoking a removal hook: the hook
+        // can release the last reference to a different bus in the registry.
+        for owner in bus
+            .get_type()
+            .getattr(pyo3::intern!(py, "all_instances"))?
+            .try_iter()?
+            .collect::<PyResult<Vec<_>>>()?
+        {
+            if !owner.is_truthy()? {
+                continue;
+            }
+            let state = owner.getattr(pyo3::intern!(py, "_runloop"))?;
+            let runner = state.cast::<Runloop>()?;
+            runner.borrow().complete(&id)?;
+            let history = owner.getattr(pyo3::intern!(py, "event_history"))?;
+            if history
+                .getattr(pyo3::intern!(py, "max_history_size"))?
+                .eq(0)?
+            {
+                history.call_method1("remove_event", (&id,))?;
+                runner.borrow_mut().untrack_ttl(id.extract()?);
+            } else if history.contains(&id)? {
+                owner.call_method1(pyo3::intern!(py, "_track_event_ttl_deadline"), (event,))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[pyclass]
+    #[derive(Default)]
+    struct ParentCompletion(std::collections::HashSet<String>);
+
+    #[pymethods]
+    impl ParentCompletion {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn advance<'py>(
+            &mut self,
+            child: &Bound<'py, PyAny>,
+            bus: &Bound<'py, PyAny>,
+            completed: &Bound<'py, PyAny>,
+        ) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+            let py = bus.py();
+            let mut current = child.clone();
+            // The next ancestor may change during an async completion hook.
+            // Stop at each notification and resume from the live event.
+            loop {
+                let id = current.getattr(pyo3::intern!(py, "event_parent_id"))?;
+                if !id.is_truthy()? || !self.0.insert(id.extract()?) {
+                    return Ok(None);
+                }
+                let mut found = false;
+                for owner in bus.get_type().getattr("all_instances")?.try_iter()? {
+                    let owner = owner?;
+                    if !owner.is_truthy()? {
+                        continue;
+                    }
+                    let history = owner.getattr(pyo3::intern!(py, "event_history"))?;
+                    if !history.contains(&id)? {
+                        continue;
+                    }
+                    current = history.get_item(&id)?;
+                    if !current
+                        .getattr(pyo3::intern!(py, "event_status"))?
+                        .eq(completed)?
+                        && mark_completed(&current, Some(&owner), completed)?
+                    {
+                        mark_event_complete_on_all_buses(bus, &current)?;
+                        return Ok(Some((owner, current)));
+                    }
+                    found = true;
+                    break;
+                }
+                if !found {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    #[pyfunction]
     fn complete_event_tree<'py>(
         root: &Bound<'py, PyAny>,
         bus: &Bound<'py, PyAny>,
@@ -299,7 +389,7 @@ mod _core {
                 .call_method1(pyo3::intern!(py, "_mark_completed"), (current,))?
                 .is_truthy()?
             {
-                bus.call_method1("_mark_event_complete_on_all_buses", (&event,))?;
+                mark_event_complete_on_all_buses(bus, &event)?;
                 completed.push(event);
             }
         }
@@ -366,13 +456,24 @@ mod _core {
                     latest = stamp;
                 }
             }
-            let queued = event
-                .call_method1(pyo3::intern!(py, "_is_queued_on_any_bus"), (bus,))?
-                .is_truthy()?;
-            let blocked = !queued
-                && !event
-                    .call_method0(pyo3::intern!(py, "_are_all_children_complete"))?
-                    .is_truthy()?;
+            let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+            let mut queued = false;
+            for other in event
+                .call_method1(pyo3::intern!(py, "_iter_eventbuses_for_registry"), (bus,))?
+                .try_iter()?
+            {
+                let other = other?;
+                if other.is_truthy()?
+                    && !bus.is_some_and(|owner| other.is(owner))
+                    && other
+                        .call_method1(pyo3::intern!(py, "is_event_inflight_or_queued"), (&id,))?
+                        .is_truthy()?
+                {
+                    queued = true;
+                    break;
+                }
+            }
+            let blocked = !queued && !children_complete(event, completed)?;
             if !abxbus::dispatch::abxbus_completion_ready(false, queued, blocked) {
                 return Ok(false);
             }
@@ -414,6 +515,34 @@ mod _core {
             event.setattr(pyo3::intern!(py, "_event_dispatch_context"), py.None())?;
         }
         Ok(!was_complete)
+    }
+
+    fn children_complete(event: &Bound<'_, PyAny>, completed: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = event.py();
+        let mut visited = std::collections::HashSet::<String>::new();
+        let mut pending = vec![event.clone()];
+        // Forwarded events can form cycles, and deeply nested dispatch must
+        // not consume one Python stack frame per descendant.
+        while let Some(parent) = pending.pop() {
+            let children = parent.getattr(pyo3::intern!(py, "event_children"))?;
+            if !children.is_truthy()? || !visited.insert(parent.getattr("event_id")?.extract()?) {
+                continue;
+            }
+            for child in children.try_iter()? {
+                let child = child?;
+                if !child
+                    .getattr("event_blocks_parent_completion")?
+                    .is_truthy()?
+                {
+                    continue;
+                }
+                if !child.getattr("event_status")?.eq(completed)? {
+                    return Ok(false);
+                }
+                pending.push(child);
+            }
+        }
+        Ok(true)
     }
 
     #[pyfunction]
@@ -651,10 +780,39 @@ mod _core {
         fn claim(
             &mut self,
             bus: &Bound<'_, PyAny>,
-            queued: bool,
-            serial: bool,
-            processing: bool,
-        ) -> bool {
+            event: &Bound<'_, PyAny>,
+            event_loop: &Bound<'_, PyAny>,
+        ) -> PyResult<Option<bool>> {
+            let py = event.py();
+            // The registry spans threads. Only the owning loop may touch
+            // asyncio queue bookkeeping or enter the callback.
+            if !bus.is_truthy()? || !bus.getattr(pyo3::intern!(py, "_is_running"))?.is_truthy()? {
+                return Ok(None);
+            }
+            let task = bus.getattr(pyo3::intern!(py, "_runloop_task"))?;
+            if task.is_none()
+                || !task
+                    .call_method0(pyo3::intern!(py, "get_loop"))?
+                    .is(event_loop)
+            {
+                return Ok(None);
+            }
+            let queued = bus
+                .call_method1(
+                    pyo3::intern!(py, "remove_event_from_pending_queue"),
+                    (event,),
+                )?
+                .is_truthy()?;
+            let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+            let serial = !queued
+                && !bus
+                    .getattr("locks")?
+                    .call_method1("get_lock_for_event", (bus, event))?
+                    .is_none();
+            let processing = serial
+                && bus
+                    .call_method1("is_event_processing", (&id,))?
+                    .is_truthy()?;
             let key = bus.as_ptr() as usize;
             let can_claim = abxbus::dispatch::claim_event(
                 queued,
@@ -666,7 +824,13 @@ mod _core {
             if can_claim && !queued {
                 self.0.insert(key);
             }
-            can_claim
+            if can_claim && queued {
+                bus.getattr(pyo3::intern!(py, "_runloop"))?
+                    .cast::<Runloop>()?
+                    .borrow()
+                    .begin(&id)?;
+            }
+            Ok(can_claim.then_some(queued))
         }
     }
 

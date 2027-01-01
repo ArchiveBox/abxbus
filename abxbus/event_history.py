@@ -60,11 +60,11 @@ class EventHistory(dict[UUIDStr, BaseEventT], Generic[BaseEventT]):
 
     @staticmethod
     def normalize_event_pattern(event_pattern: EventPatternType) -> str:
-        if event_pattern == '*':
-            return '*'
         if isinstance(event_pattern, str):
             return event_pattern
-        event_type_field = event_pattern.model_fields.get('event_type')
+        # Read the live model fields without going through Pydantic's
+        # deprecated-instance-access descriptor for every registration.
+        event_type_field = event_pattern.__pydantic_fields__.get('event_type')
         event_type_default = event_type_field.default if event_type_field is not None else None
         if isinstance(event_type_default, str) and event_type_default not in ('', 'UndefinedEvent'):
             return event_type_default
