@@ -499,11 +499,6 @@ mod _core {
     }
 
     #[pyfunction]
-    fn settle_buses(pending: usize, settled: usize) -> usize {
-        abxbus::dispatch::abxbus_settle_buses(pending, settled)
-    }
-
-    #[pyfunction]
     fn attach_bus(event: &Bound<'_, PyAny>, bus: &Bound<'_, PyAny>) -> PyResult<()> {
         // Only accepting a live event creates an attachment. The immutable
         // tuple can be shared by a shallow copy without mutating its source.
@@ -518,28 +513,58 @@ mod _core {
         event.setattr(key, refs.add(PyTuple::new(py, [owner])?)?)
     }
 
-    fn buses_on_path<'py>(event: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    fn attached_bus<'py>(
+        item: &Bound<'py, PyAny>,
+        event: &Bound<'py, PyAny>,
+        id: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = event.py();
+        let Some(bus) = item.cast::<PyWeakrefReference>()?.upgrade() else {
+            return Ok(None);
+        };
+        // A shallow model_copy inherits both the ID and the tuple of weak
+        // references. Only the accepted object can claim or settle this ID.
+        if bus.getattr(pyo3::intern!(py, "_destroyed"))?.is_truthy()?
+            || !bus
+                .getattr(pyo3::intern!(py, "event_history"))?
+                .cast::<pyo3::types::PyDict>()?
+                .get_item(id)?
+                .is_some_and(|entry| entry.is(event))
+        {
+            return Ok(None);
+        }
+        Ok(Some(bus))
+    }
+
+    fn buses_on_path<'py>(
+        event: &Bound<'py, PyAny>,
+        id: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let refs = event.getattr(pyo3::intern!(event.py(), "_event_buses"))?;
         let refs = refs.cast::<PyTuple>()?;
         let mut owners = Vec::with_capacity(refs.len());
         for item in refs.iter() {
-            if let Some(bus) = item.cast::<PyWeakrefReference>()?.upgrade() {
-                if !bus
-                    .getattr(pyo3::intern!(event.py(), "_destroyed"))?
-                    .is_truthy()?
-                {
-                    owners.push(bus);
-                }
+            if let Some(bus) = attached_bus(&item, event, id)? {
+                owners.push(bus);
             }
         }
         Ok(owners)
     }
 
     #[pyfunction]
+    fn track_event_ttl(event: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = event.py();
+        let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+        for owner in buses_on_path(event, &id)? {
+            owner.call_method1(pyo3::intern!(py, "_track_event_ttl_deadline"), (event,))?;
+        }
+        Ok(())
+    }
+
     fn mark_event_complete_on_all_buses(event: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = event.py();
         let id = event.getattr(pyo3::intern!(py, "event_id"))?;
-        for owner in buses_on_path(event)? {
+        for owner in buses_on_path(event, &id)? {
             let state = owner.getattr(pyo3::intern!(py, "_runloop"))?;
             let runner = state.cast::<Runloop>()?;
             runner.borrow().complete(&id)?;
@@ -550,7 +575,7 @@ mod _core {
             {
                 history.call_method1("remove_event", (&id,))?;
                 runner.borrow_mut().untrack_ttl(id.extract()?);
-            } else if history.contains(&id)? {
+            } else {
                 owner.call_method1(pyo3::intern!(py, "_track_event_ttl_deadline"), (event,))?;
             }
         }
@@ -599,7 +624,6 @@ mod _core {
                         .eq(completed)?
                         && mark_completed(&current, Some(&owner), completed)?
                     {
-                        mark_event_complete_on_all_buses(&current)?;
                         return Ok(Some((owner, current)));
                     }
                     found = true;
@@ -613,13 +637,74 @@ mod _core {
     }
 
     #[pyfunction]
+    fn finalize_local_event_processing<'py>(
+        event: &Bound<'py, PyAny>,
+        bus: &Bound<'py, PyAny>,
+        completed: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let py = event.py();
+        let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+        bus.getattr(pyo3::intern!(py, "_runloop"))?
+            .cast::<Runloop>()?
+            .borrow()
+            .finish(&id)?;
+        // A completed leaf has already notified middleware. A cancellation
+        // can still leave descendants needing a post-order completion pass.
+        if event
+            .getattr(pyo3::intern!(py, "event_status"))?
+            .eq(completed)?
+            && !event
+                .getattr(pyo3::intern!(py, "event_children"))?
+                .is_truthy()?
+        {
+            return Ok(Vec::new());
+        }
+        complete_event_tree(event, bus, completed)
+    }
+
+    #[pyfunction]
+    fn settle_skipped_handler_execution<'py>(
+        event: &Bound<'py, PyAny>,
+        bus: &Bound<'py, PyAny>,
+        completed: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let py = event.py();
+        let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+        let history = bus.getattr(pyo3::intern!(py, "event_history"))?;
+        attach_bus(event, bus)?;
+        history.set_item(&id, event)?;
+        bus.getattr(pyo3::intern!(py, "_runloop"))?
+            .cast::<Runloop>()?
+            .borrow()
+            .notify_find_waiters(
+                event,
+                event.getattr(pyo3::intern!(py, "event_type"))?.extract()?,
+            )?;
+        // Replay records acceptance but never enqueues a new delivery.
+        // Pending deliveries on other buses still own completion.
+        if event
+            .getattr(pyo3::intern!(py, "event_pending_bus_count"))?
+            .is_truthy()?
+        {
+            return Ok(Vec::new());
+        }
+        let already_completed = event
+            .getattr(pyo3::intern!(py, "event_status"))?
+            .eq(completed)?;
+        let notifications = complete_event_tree(event, bus, completed)?;
+        if already_completed && history.contains(&id)? {
+            bus.call_method1(pyo3::intern!(py, "_track_event_ttl_deadline"), (event,))?;
+        }
+        Ok(notifications)
+    }
+
     fn complete_event_tree<'py>(
         root: &Bound<'py, PyAny>,
         bus: &Bound<'py, PyAny>,
+        status: &Bound<'py, PyAny>,
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
         // Cancellation changes child results after the first completion check.
         // Visit descendants first without recursing through the Python stack.
-        let py = root.py();
         let mut completed = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending = vec![(root.clone(), false)];
@@ -640,11 +725,7 @@ mod _core {
             // Only the root may ignore this bus's in-flight marker. A queued
             // child still has to be picked up by its own runner.
             let current = event.is(root).then_some(bus);
-            if event
-                .call_method1(pyo3::intern!(py, "_mark_completed"), (current,))?
-                .is_truthy()?
-            {
-                mark_event_complete_on_all_buses(&event)?;
+            if mark_completed(&event, current, status)? {
                 completed.push(event);
             }
         }
@@ -976,7 +1057,7 @@ mod _core {
             }
             let id = event.getattr(pyo3::intern!(py, "event_id"))?;
             let mut queued = false;
-            for other in buses_on_path(event)? {
+            for other in buses_on_path(event, &id)? {
                 if !bus.is_some_and(|owner| other.is(owner))
                     && other
                         .call_method1(pyo3::intern!(py, "is_event_inflight_or_queued"), (&id,))?
@@ -1026,6 +1107,9 @@ mod _core {
         }
         if !signalled {
             event.setattr(pyo3::intern!(py, "_event_dispatch_context"), py.None())?;
+        }
+        if !was_complete {
+            mark_event_complete_on_all_buses(event)?;
         }
         Ok(!was_complete)
     }
@@ -1364,14 +1448,12 @@ mod _core {
             let refs = event.getattr(pyo3::intern!(py, "_event_buses"))?;
             let refs = refs.cast::<PyTuple>()?;
             let start = self.next.min(refs.len());
+            let id = event.getattr(pyo3::intern!(py, "event_id"))?;
             for index in (start..refs.len()).chain(0..start) {
                 let item = refs.get_item(index)?;
-                let Some(bus) = item.cast::<PyWeakrefReference>()?.upgrade() else {
+                let Some(bus) = attached_bus(&item, event, &id)? else {
                     continue;
                 };
-                if bus.getattr(pyo3::intern!(py, "_destroyed"))?.is_truthy()? {
-                    continue;
-                }
                 if let Some(queued) = self.claim(&bus, event, event_loop)? {
                     self.next = index + 1;
                     return Ok(Some((bus, queued).into_pyobject(py)?.into_any()));

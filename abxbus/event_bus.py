@@ -1230,14 +1230,9 @@ class EventBus:
             self._on_history_removed(event)
             return event
         if should_skip_handler_execution:
-            _core.attach_bus(event, self)
-            self.event_history[event.event_id] = event
-            self._runloop.notify_find_waiters(event, event.event_type)
-            pending_bus_count_decrement = 0
-            if not already_in_event_path:
-                event.event_pending_bus_count += 1
-                pending_bus_count_decrement = 1
-            self._settle_skipped_handler_execution(event, pending_bus_count_decrement)
+            for completed_event in _core.settle_skipped_handler_execution(event, self, EventStatus.COMPLETED):
+                task = asyncio.create_task(self.on_event_change(completed_event, EventStatus.COMPLETED))
+                self._schedule_middleware_task(task)
             self._trim_event_history_if_needed(changed=not already_in_history)
             return event
 
@@ -1880,33 +1875,13 @@ class EventBus:
         This is shared by both `step()` and the weak runloop path so completion
         semantics stay identical regardless of which runner consumed the event.
         """
-        self._runloop.finish(event.event_id)
-
-        # A completed leaf has already run its completion hooks. Only a
-        # descendant tree may still need a post-order pass after cancellation.
-        if event.event_status == EventStatus.COMPLETED and not event.event_children:
-            if event.event_parent_id:
-                await self._propagate_parent_completion(event)
-            return
-        newly_completed_events = _core.complete_event_tree(event, self)
-        for completed_event in newly_completed_events:
+        for completed_event in _core.finalize_local_event_processing(event, self, EventStatus.COMPLETED):
             await self.on_event_change(completed_event, EventStatus.COMPLETED)
-        await self._propagate_parent_completion(event)
-
-    def _settle_skipped_handler_execution(self, event: BaseEvent[Any], pending_bus_count_decrement: int = 0) -> None:
-        # Events that skip handler execution still use the normal completion
-        # lifecycle so event_path, waiters, parent checks, pending counts, and
-        # per-bus TTL pruning stay predictable.
-        if pending_bus_count_decrement:
-            event.event_pending_bus_count = _core.settle_buses(event.event_pending_bus_count, pending_bus_count_decrement)
-        if event.event_pending_bus_count:
-            return
-        newly_completed_events = _core.complete_event_tree(event, self)
-        if event.event_status == EventStatus.COMPLETED and event.event_id in self.event_history:
-            self._track_event_ttl_deadline(event)
-        for completed_event in newly_completed_events:
-            task = asyncio.create_task(self.on_event_change(completed_event, EventStatus.COMPLETED))
-            self._schedule_middleware_task(task)
+        if event.event_parent_id:
+            parents = _core.ParentCompletion()
+            while result := parents.advance(event, self, EventStatus.COMPLETED):
+                bus, event = result
+                await bus.on_event_change(event, EventStatus.COMPLETED)
 
     async def step(
         self, event: 'BaseEvent[Any] | None' = None, timeout: float | None = None, wait_for_timeout: float = 0.1
@@ -2003,17 +1978,6 @@ class EventBus:
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('✅ %s.step(%s) COMPLETE', self, event)
         return event
-
-    async def _mark_event_complete_if_ready(self, event: BaseEvent[Any]) -> None:
-        if event._mark_completed(current_bus=self):  # pyright: ignore[reportPrivateUsage]
-            _core.mark_event_complete_on_all_buses(event)
-            await self.on_event_change(event, EventStatus.COMPLETED)
-
-    async def _propagate_parent_completion(self, event: BaseEvent[Any]) -> None:
-        parents = _core.ParentCompletion()
-        while result := parents.advance(event, self, EventStatus.COMPLETED):
-            bus, event = result
-            await bus.on_event_change(event, EventStatus.COMPLETED)
 
     @staticmethod
     def _event_completed_epoch_seconds(event: BaseEvent[Any]) -> float | None:
@@ -2193,7 +2157,8 @@ class EventBus:
         for event_result in event.event_results.values():
             event_result._log_timeout_diagnostic_if_needed(event)  # pyright: ignore[reportPrivateUsage]
 
-        await self._mark_event_complete_if_ready(event)
+        if _core.mark_completed(event, self, EventStatus.COMPLETED):
+            await self.on_event_change(event, EventStatus.COMPLETED)
         self._trim_event_history_if_needed(include_ttl=False)
 
     def _get_handlers_for_event(self, event: BaseEvent[Any]) -> dict[PythonIdStr, EventHandler]:

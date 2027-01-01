@@ -51,7 +51,8 @@ def connect(path: Path | None = None):
         lib.abxbus_disconnect(handle)
 
 
-async def test_independent_buses_can_process_the_same_event_id():
+@pytest.mark.parametrize('copy_after_enqueue', [False, True])
+async def test_independent_buses_can_process_the_same_event_id(copy_after_enqueue: bool):
     first, second = EventBus(name='First'), EventBus(name='Second')
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -63,9 +64,15 @@ async def test_independent_buses_can_process_the_same_event_id():
     first.on(PyTsIntResultEvent, blocked)
     second.on(PyTsIntResultEvent, lambda event: event.value * 2)
     event = PyTsIntResultEvent(value=7, label='parent')
-    copy = PyTsIntResultEvent.model_validate(event.model_dump())
     try:
         first.emit(event)
+        # A shallow copy inherits private attributes too. Give the copy
+        # independent public collections while retaining its original ID.
+        copy = (
+            event.model_copy(update={'event_results': {}, 'event_path': []})
+            if copy_after_enqueue
+            else PyTsIntResultEvent.model_validate(event.model_dump())
+        )
         await asyncio.wait_for(entered.wait(), 2)
         # Public IDs survive serialization. Only forwarding the same live
         # object should make the second completion depend on the first bus.

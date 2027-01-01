@@ -917,11 +917,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                     event_result_ttl=self.event_result_ttl,
                 )
                 return
-            from abxbus.event_bus import EventBus
-
-            for bus in EventBus.iter_all_instances():
-                if bus.event_history.get(self.event_id) is self:
-                    bus._track_event_ttl_deadline(self)  # pyright: ignore[reportPrivateUsage]
+            _core.track_event_ttl(self)
 
     def model_post_init(self, __context: Any) -> None:
         for field_name in ('event_ttl', 'event_result_ttl'):
@@ -1765,9 +1761,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     def _include_event_result(self, include: EventResultFilter, event_result: 'EventResult[Any]') -> bool:
         result = self._coerce_typed_result_value(event_result.result)
         return include(result, event_result)
-
-    def _mark_completed(self, current_bus: 'EventBus | None' = None) -> bool:
-        return _core.mark_completed(self, current_bus, EventStatus.COMPLETED)
 
     def _reset_for_dispatch(
         self,
