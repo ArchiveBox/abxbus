@@ -33,6 +33,13 @@ pub fn bypass_event_lock(initiating_bus: bool, shared_lock: bool) -> bool {
     initiating_bus || shared_lock
 }
 
+// A dequeued event can still be blocked on its caller's serial lock.
+// Reenter only before a handler starts; once running, that invocation
+// owns completion even if a second now() is requested.
+pub fn claim_event(available: bool, reentrant: bool, running: bool) -> bool {
+    !running && (available || reentrant)
+}
+
 // Runloop hosts can briefly observe an empty queue between dispatch and
 // a child emit. Require a second idle observation for those waiters.
 #[derive(Default)]

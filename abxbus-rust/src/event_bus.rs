@@ -2224,10 +2224,11 @@ impl EventBus {
                 false
             }
         };
-        if !removed && !bypass_event_lock {
-            return;
-        }
-        if !removed && event.should_skip_handler_execution() {
+        if !crate::dispatch::claim_event(
+            removed,
+            bypass_event_lock,
+            !removed && event.should_skip_handler_execution(),
+        ) {
             return;
         }
         if runloop_pause.is_none() {

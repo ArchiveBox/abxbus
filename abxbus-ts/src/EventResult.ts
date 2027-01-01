@@ -237,6 +237,13 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
   }
 
   update(params: { status?: EventResultStatus; result?: EventResultType<TEvent> | BaseEvent | undefined; error?: unknown }): this {
+    return this._update(params, true)
+  }
+
+  private _update(
+    params: { status?: EventResultStatus; result?: EventResultType<TEvent> | BaseEvent | undefined; error?: unknown },
+    publish: boolean
+  ): this {
     const has_status = 'status' in params
     const has_result = 'result' in params
     const has_error = 'error' in params
@@ -281,6 +288,9 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     }
     if ((this.status === 'completed' || this.status === 'error') && this.completed_at === null) {
       this.completed_at = monotonicDatetime()
+    }
+    if (publish && this.status === 'completed') {
+      this.event._notifyResultReady(this)
     }
 
     return this
@@ -405,7 +415,9 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
 
   _markCompleted(result: EventResultType<TEvent> | BaseEvent | undefined, notify_hook: boolean = true): void {
     if (this.status === 'completed' || this.status === 'error') return
-    this.update({ result })
+    // Only a handler return in a race has to wait for the core's cancellation
+    // decision. An explicit update can publish while the callback is running.
+    this._update({ result }, notify_hook || (this.event.event_handler_completion ?? this.bus.event_handler_completion) !== 'first')
     if (notify_hook) {
       void this._notifyStatusHook('completed')
     }

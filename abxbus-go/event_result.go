@@ -132,6 +132,9 @@ func (r *EventResult) markCompleted(result any) bool {
 	now := monotonicDatetime()
 	r.CompletedAt = &now
 	r.once.Do(func() { close(r.done_ch) })
+	if r.Event != nil {
+		r.Event.notifyResultReady(result)
+	}
 	return true
 }
 
@@ -370,6 +373,9 @@ func (r *EventResult) Update(options *EventResultUpdateOptions) *EventResult {
 		now := monotonicDatetime()
 		r.CompletedAt = &now
 		r.once.Do(func() { close(r.done_ch) })
+	}
+	if r.Status == EventResultCompleted && r.Event != nil {
+		r.Event.notifyResultReady(r.Result)
 	}
 	return r
 }

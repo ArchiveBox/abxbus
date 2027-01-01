@@ -635,6 +635,8 @@ export class BaseEvent {
   _event_dispatch_context?: unknown | null // captured AsyncLocalStorage context at dispatch site, used to restore that context when running handlers
 
   _event_completed_signal: Deferred<this> | null
+  private _result_ready?: Deferred<void>
+  private _dispatch_changed?: Deferred<void>
   _completion?: Promise<void>
   _lock_for_event_handler: AsyncLock | null
   constructor(data: BaseEventInit<Record<string, unknown>> = {}) {
@@ -1205,6 +1207,7 @@ export class BaseEvent {
           if (action === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
           }
+          original._notifyResultReady(entry)
         }
         return
       }
@@ -1216,6 +1219,7 @@ export class BaseEvent {
           if (core.abxbus_dispatch_finish(dispatch, this._isFirstModeWinningResult(entry)) === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
           }
+          original._notifyResultReady(entry)
         })
         try {
           await Promise.all(calls)
@@ -1579,17 +1583,31 @@ export class BaseEvent {
       return this
     }
 
-    const waitForResult = async (): Promise<this> => {
-      for (;;) {
-        if (original.event_status === 'completed' || this._hasIncludedResult(options)) {
-          return this
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1))
-      }
-    }
-
+    const ready = (original._result_ready ??= withResolvers<void>())
     const timeout = options.timeout ?? null
-    return this._timeoutPromise(timeout, () => `Timed out waiting for ${original.event_type} result after ${timeout}s`, waitForResult)
+    await this._timeoutPromise(
+      timeout,
+      () => `Timed out waiting for ${original.event_type} result after ${timeout}s`,
+      () => ready.promise
+    )
+    return this
+  }
+
+  _notifyResultReady(entry: EventResult): void {
+    const original = this._event_original ?? this
+    if (original._result_ready && original._isFirstModeWinningResult(entry)) {
+      original._result_ready.resolve()
+      original._result_ready = undefined
+    }
+  }
+
+  _waitForDispatchChange(): Promise<void> {
+    return (this._dispatch_changed ??= withResolvers<void>()).promise
+  }
+
+  _notifyDispatchChange(): void {
+    this._dispatch_changed?.resolve()
+    this._dispatch_changed = undefined
   }
 
   // Active awaitable that triggers immediate (queue-jump) processing of the event on all buses where it is queued.
@@ -1719,6 +1737,8 @@ export class BaseEvent {
     original.event_pending_bus_count = 0
     original._setDispatchContext(undefined)
     original._event_completed_signal = null
+    original._result_ready = undefined
+    original._dispatch_changed = undefined
     original._lock_for_event_handler = null
     original.event_bus = undefined
     return this
@@ -1781,6 +1801,9 @@ export class BaseEvent {
       original._event_completed_signal.resolve(original)
       original._event_completed_signal = null
     }
+    original._result_ready?.resolve()
+    original._result_ready = undefined
+    original._notifyDispatchChange()
     if (!was_completed) {
       original.dropFromZeroHistoryBuses()
     }

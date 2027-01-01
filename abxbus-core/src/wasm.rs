@@ -48,6 +48,11 @@ pub extern "C" fn abxbus_parallel_handlers(event: u32, default: u32) -> bool {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_claim_event(available: bool, reentrant: bool, running: bool) -> bool {
+    dispatch::claim_event(available, reentrant, running)
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_bypass_event_lock(
     manager: u32,
     initiating_bus: bool,
@@ -71,6 +76,7 @@ struct LockManager {
 }
 
 struct HandlerContext {
+    entered: u64,
     previous: u32,
     next: u32,
     context: u64,
@@ -96,14 +102,21 @@ impl LockManager {
         }
         // A goroutine nests calls synchronously. JS provides its own
         // async-local context, for which there is no numeric thread ID.
-        let parent = if context == 0 {
-            0
+        let (parent, entered) = if context == 0 {
+            (0, 0)
         } else {
-            self.current.insert(context, id).unwrap_or_default()
+            // Synchronous nesting can cross managers on the same goroutine.
+            // Manager creation order says nothing about the innermost call.
+            let entered = ENTERED.with(|seq| {
+                seq.set(seq.get().wrapping_add(1));
+                seq.get()
+            });
+            (self.current.insert(context, id).unwrap_or_default(), entered)
         };
         self.active.insert(
             id,
             HandlerContext {
+                entered,
                 previous: self.last,
                 next: 0,
                 context,
@@ -142,6 +155,7 @@ impl LockManager {
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
+    static ENTERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static HANDLER_LOCKS: RefCell<(u32, BTreeMap<u32, HandlerExecutionState>)> = const { RefCell::new((0, BTreeMap::new())) };
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static MANAGERS: RefCell<(u32, BTreeMap<u32, LockManager>)> = const { RefCell::new((0, BTreeMap::new())) };
@@ -296,6 +310,21 @@ pub extern "C" fn abxbus_handler_enter(id: u32, context: u64) -> u32 {
 #[no_mangle]
 pub extern "C" fn abxbus_handler_exit(id: u32, token: u32) {
     MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().exit(token));
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_manager(context: u64) -> u32 {
+    MANAGERS.with_borrow(|(_, entries)| {
+        entries
+            .iter()
+            .filter_map(|(&id, manager)| {
+                let token = manager.current.get(&context)?;
+                Some((manager.active[token].entered, id))
+            })
+            .max()
+            .map(|(_, id)| id)
+            .unwrap_or_default()
+    })
 }
 
 #[no_mangle]

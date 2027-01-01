@@ -1644,6 +1644,16 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 
 	for {
 		instances := eventBusInstancesSnapshot()
+		// A forwarding target may already be processing the child. Only
+		// the initiating handler owns the serial lock we must reenter.
+		if active := activeHandlerResultFromContext(ctx); active != nil {
+			for _, candidate := range instances {
+				if candidate.ID == active.EventBusID {
+					b = candidate
+					break
+				}
+			}
+		}
 		ordered := []*EventBus{}
 		seen := map[*EventBus]bool{}
 		skippedActiveBuses := 0
@@ -1698,12 +1708,13 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			bus.mu.Lock()
 			bus.pendingEventQueue.remove(originalEvent, true, true)
 			alreadyInFlight := bus.inFlightEventIDs[originalEvent.EventID]
-			canQueueJumpInFlight := alreadyInFlight && bypassEventLocks && !bus.eventHasLocalActiveResults(originalEvent)
-			if !alreadyInFlight || canQueueJumpInFlight {
+			running := alreadyInFlight && bus.eventHasLocalActiveResults(originalEvent)
+			claimed := dispatchCall("abxbus_claim_event", flag(!alreadyInFlight), flag(bypassEventLocks), flag(running)) != 0
+			if claimed {
 				bus.inFlightEventIDs[originalEvent.EventID] = true
 			}
 			bus.mu.Unlock()
-			if alreadyInFlight && !canQueueJumpInFlight {
+			if !claimed {
 				sawAlreadyInFlight = true
 				continue
 			}
@@ -1783,11 +1794,7 @@ func (b *EventBus) runloop(ctx context.Context) {
 				// no-op log hook
 			}
 		}
-		nextEventConcurrency := next_event.EventConcurrency
-		if nextEventConcurrency == "" {
-			nextEventConcurrency = b.EventConcurrency
-		}
-		if nextEventConcurrency == EventConcurrencyParallel {
+		if b.locks.getLockForEvent(next_event) == nil {
 			first_handler_started := make(chan struct{})
 			go process(next_event, first_handler_started)
 			select {

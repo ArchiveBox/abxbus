@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ArchiveBox/abxbus/abxbus-go/v2/jsonschema"
@@ -66,6 +67,7 @@ type BaseEvent struct {
 	dispatchCtx       context.Context `json:"-"`
 	mu                sync.Mutex
 	done_ch           chan struct{}
+	resultReady       atomic.Pointer[chan struct{}]
 	done_once         sync.Once
 }
 
@@ -541,6 +543,7 @@ func resetBaseEventForDispatch(event *BaseEvent, options EventResetOptions) {
 	event.Bus = nil
 	event.dispatchCtx = nil
 	event.done_ch = make(chan struct{})
+	event.resultReady.Store(nil)
 	event.done_once = sync.Once{}
 }
 
@@ -689,7 +692,22 @@ func (e *BaseEvent) isUnattachedPendingEvent() bool {
 func (e *BaseEvent) activeOperationContext() context.Context {
 	e.mu.Lock()
 	bus := e.Bus
+	forwarded := len(e.EventPath) > 1
 	e.mu.Unlock()
+	// A forwarded handler temporarily binds Event.Bus to its own bus.
+	// Ask Rust which handler is actually calling Now, before a timeout
+	// or first-result wait moves dispatch onto another goroutine.
+	if forwarded {
+		caller := uint64(uint32(dispatchCall("abxbus_handler_manager", currentGoroutineID())))
+		if caller != 0 {
+			for _, candidate := range eventBusInstancesSnapshot() {
+				if candidate.locks.id == caller {
+					bus = candidate
+					break
+				}
+			}
+		}
+	}
 	if bus != nil {
 		if ctx := bus.locks.currentHandler().handler; ctx != nil {
 			return ctx
@@ -788,7 +806,7 @@ func (e *BaseEvent) nowWithContext(ctx context.Context, options ...*EventWaitOpt
 	if bus.session != nil {
 		return bus.session.wait(e, true, opts)
 	}
-	e.markBlocksParentCompletionIfAwaitedFromEmittingHandler()
+	e.markBlocksParentCompletionIfAwaitedFromEmittingHandler(activeHandlerResultFromContext(ctx))
 	if opts.FirstResult {
 		errCh := make(chan error, 1)
 		go func() {
@@ -896,7 +914,7 @@ func (e *BaseEvent) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 	return bus.EmitWithContext(ctx, event)
 }
 
-func (e *BaseEvent) markBlocksParentCompletionIfAwaitedFromEmittingHandler() {
+func (e *BaseEvent) markBlocksParentCompletionIfAwaitedFromEmittingHandler(active *EventResult) {
 	e.mu.Lock()
 	bus := e.Bus
 	blocksParentCompletion := e.EventBlocksParentCompletion
@@ -906,11 +924,10 @@ func (e *BaseEvent) markBlocksParentCompletionIfAwaitedFromEmittingHandler() {
 	if blocksParentCompletion || bus == nil || parentID == nil || emittedByHandlerID == nil {
 		return
 	}
-	active := bus.locks.currentHandler().result
 	if active == nil || active.EventID != *parentID || active.HandlerID != *emittedByHandlerID {
 		return
 	}
-	for _, child := range active.EventChildren {
+	for _, child := range active.childEvents() {
 		if child.EventID == e.EventID {
 			e.mu.Lock()
 			e.EventBlocksParentCompletion = true
@@ -1067,19 +1084,36 @@ func (e *BaseEvent) hasValidResult(include func(result any, event_result *EventR
 }
 
 func (e *BaseEvent) waitForFirstResultOrCompletion(ctx context.Context) error {
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
 	doneCh := e.doneChan()
 	for {
+		// Subscribe before reading the results. A concurrent publication
+		// either closes this channel or is visible to the initial scan.
+		ready := e.resultReady.Load()
+		if ready == nil {
+			ch := make(chan struct{})
+			if !e.resultReady.CompareAndSwap(nil, &ch) {
+				continue
+			}
+			ready = &ch
+		}
 		if e.hasValidResult(nil) || e.status() == "completed" {
 			return nil
 		}
 		select {
 		case <-doneCh:
 			return nil
-		case <-ticker.C:
+		case <-*ready:
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+	}
+}
+
+func (e *BaseEvent) notifyResultReady(value any) {
+	// No channel allocation or result conversion on the ordinary path.
+	if value != nil && e.resultReady.Load() != nil {
+		if ready := e.resultReady.Swap(nil); ready != nil {
+			close(*ready)
 		}
 	}
 }

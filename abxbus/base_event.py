@@ -1065,7 +1065,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         # Active dispatch already observes completion directly. Only passive
         # waiters need an asyncio.Event (and its deque) retained in history.
         completed_signal = self._event_completed_signal
-        claimed_processed_bus_ids: set[int] = set()
+        jump = _core.QueueJump()
         current_loop = asyncio.get_running_loop()
         try:
             while not self._event_is_complete_flag and not (completed_signal and completed_signal.is_set()):
@@ -1080,9 +1080,15 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                     # loop must leave processing to the bus's own runner.
                     if not bus._is_running or bus._runloop_task is None or bus._runloop_task.get_loop() is not current_loop:  # pyright: ignore[reportPrivateUsage]
                         continue
-                    processed_on_bus = False
-
-                    if self._remove_self_from_queue(bus):
+                    queued = self._remove_self_from_queue(bus)
+                    if not jump.claim(
+                        bus,
+                        queued,
+                        not queued and bus.locks.get_lock_for_event(bus, self) is not None,
+                        not queued and bus.is_event_processing(self.event_id),
+                    ):
+                        continue
+                    if queued:
                         # Fast path: event is still in the queue, claim and process it now.
                         # now() is intentionally active, so this bypasses the normal serial
                         # event lock instead of waiting behind unrelated queued/running work.
@@ -1092,26 +1098,14 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                         finally:
                             await bus._finalize_local_event_processing(self)  # pyright: ignore[reportPrivateUsage]
                             bus.mark_pending_queue_task_done()
-                        processed_on_bus = True
                     else:
                         # Slow path: another task already claimed queue.get() and set
                         # processing state, but may be blocked on an event-level lock held
                         # by the awaiting parent handler. Process once here to make progress.
-                        bus_key = id(bus)
-                        event_lock = bus.locks.get_lock_for_event(bus, self)
-                        if (
-                            event_lock is not None
-                            and bus.is_event_processing(self.event_id)
-                            and bus_key not in claimed_processed_bus_ids
-                        ):
-                            await bus.step(event=self)
-                            claimed_processed_bus_ids.add(bus_key)
-                            processed_on_bus = True
-
-                    if processed_on_bus:
-                        processed_any = True
-                        if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
-                            break
+                        await bus.step(event=self)
+                    processed_any = True
+                    if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
+                        break
 
                 if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
                     break

@@ -1139,6 +1139,7 @@ export class EventBus {
 
     original_event.event_pending_bus_count += 1
     this.queue.push(original_event)
+    original_event._notifyDispatchChange()
     if (this.locks.getLockForEvent(original_event) === null) {
       this._startParallelEventTaskFromQueue(original_event)
     } else {
@@ -1373,6 +1374,7 @@ export class EventBus {
         options.pre_acquired_lock.release()
       }
       this.in_flight_event_ids.delete(event.event_id)
+      event._notifyDispatchChange()
       this.locks._notifyIdleListeners()
     }
   }
@@ -1514,10 +1516,9 @@ export class EventBus {
           if (index >= 0) {
             bus.queue.remove(index)
           }
-          if (bus._hasProcessedEvent(event)) {
-            continue
-          }
-          if (bus.in_flight_event_ids.has(event.event_id)) {
+          // The JS runloop acquires its lock before dequeueing, so
+          // in-flight work has already passed the reentry point.
+          if (!core.abxbus_claim_event(!bus._hasProcessedEvent(event), false, bus.in_flight_event_ids.has(event.event_id))) {
             continue
           }
           bus.in_flight_event_ids.add(event.event_id)
@@ -1545,7 +1546,9 @@ export class EventBus {
         return
       }
       if (!processed_bus) {
-        await new Promise((resolve) => setTimeout(resolve, 1))
+        // Only forwarding, dispatch release or completion can change which
+        // bus can claim this event. Do not poll the global registry.
+        await event._waitForDispatchChange()
       }
     }
   }

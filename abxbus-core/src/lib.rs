@@ -155,6 +155,39 @@ mod _core {
 
     #[pyclass]
     #[derive(Default)]
+    struct QueueJump(std::collections::HashSet<usize>);
+
+    #[pymethods]
+    impl QueueJump {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn claim(
+            &mut self,
+            bus: &Bound<'_, PyAny>,
+            queued: bool,
+            serial: bool,
+            processing: bool,
+        ) -> bool {
+            let key = bus.as_ptr() as usize;
+            let can_claim = abxbus::dispatch::claim_event(
+                queued,
+                serial && processing,
+                !queued && self.0.contains(&key),
+            );
+            // A forwarded event can be enqueued again, but a single
+            // already-dequeued invocation must only be reentered once.
+            if can_claim && !queued {
+                self.0.insert(key);
+            }
+            can_claim
+        }
+    }
+
+    #[pyclass]
+    #[derive(Default)]
     struct PendingEventQueue(abxbus::dispatch::PendingEventQueue<Py<PyAny>>);
 
     #[pymethods]

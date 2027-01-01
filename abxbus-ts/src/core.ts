@@ -9,6 +9,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_event_lock: (event: number, defaultMode: number) => 0 | 1 | 2
   abxbus_parallel_handlers: (event: number, defaultMode: number) => number
   abxbus_bypass_event_lock: (manager: number, initiating: boolean, shared: boolean) => number
+  abxbus_claim_event: (available: boolean, reentrant: boolean, running: boolean) => number
   abxbus_queue_new: () => number
   abxbus_queue_free: (id: number) => void
   abxbus_queue_clear: (id: number) => void
