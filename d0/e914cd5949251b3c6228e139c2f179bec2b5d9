@@ -1,0 +1,57 @@
+abxbus-go/base_event.go
+  s_13875c652141e9::t_726ca7fd553cf6 679-683
+abxbus-go/event_bus.go
+  s_13875c652141e9::t_726ca7fd553cf6 593-597,599,606-608,615-631
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_360778c743c4aa 207
+abxbus/event_bus.py
+  s_13875c652141e9::t_bfc4ba4f139d4c 1195
+  s_13875c652141e9::t_726ca7fd553cf6 1186-1192,1194
+  s_13875c652141e9::t_4ad88962e5acd6 1211-1214,1220-1221
+  s_13875c652141e9::t_9a0c7ae24d08ce 1222
+abxbus-core/tests/core_semantics.rs
+  s_13875c652141e9::t_a897d285580b4f 109-112,118-121,124-132
+  s_13875c652141e9::t_44de925daa9cb3 76-108,113-117,122-123,133-137
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_360778c743c4aa 28-29
+abxbus-rust/src/base_event.rs
+  s_13875c652141e9::t_4ad88962e5acd6 873-876
+abxbus-rust/src/dispatch.rs
+  s_13875c652141e9::t_360778c743c4aa 374-386
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_57f06e2265dfee 488-490
+  s_13875c652141e9::t_4ad88962e5acd6 487
+  s_13875c652141e9::t_360778c743c4aa 481-486,491-498
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_7d03b5c0c97e84 3
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_4ad88962e5acd6 2242-2245,2269,2722-2730,2748-2753,2756,2764-2767
+abxbus/base_event.py
+  s_13875c652141e9::t_bfc4ba4f139d4c 1571-1573
+abxbus-ts/src/EventBus.ts
+  s_13875c652141e9::t_4ad88962e5acd6 1009-1010,1016-1021
+abxbus/_core.pyi
+  s_13875c652141e9::t_360778c743c4aa 40-41
+abxbus-go/tests/eventbus_admission_test.go
+  s_13875c652141e9::t_12acaa023809bd 1-48
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_360778c743c4aa 15-21
+abxbus-ts/src/BaseEvent.ts
+  s_13875c652141e9::t_4ad88962e5acd6 1821
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d0e914cd5949251b3c6228e139c2f179bec2b5d9",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
