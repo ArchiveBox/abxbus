@@ -1034,10 +1034,13 @@ export class EventBus {
     original_event.event_pending_bus_count += 1
     this.queue.push(original_event)
     original_event._notifyDispatchChange()
-    if (this.locks.getLockForEvent(original_event) === null) {
-      this._startParallelEventTaskFromQueue(original_event)
-    } else {
-      this._startRunloop()
+    switch (this.locks._scheduleEvent(original_event)) {
+      case 1:
+        this.scheduleMicrotask(() => void this._runloop())
+        break
+      case 2:
+        this._startParallelEventTaskFromQueue(original_event)
+        break
     }
 
     return this._getEventProxyScopedToThisBus(original_event) as T

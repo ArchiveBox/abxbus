@@ -257,6 +257,12 @@ export class LockManager {
     return Boolean(core.abxbus_runloop_start(this.id))
   }
 
+  _scheduleEvent(event: BaseEvent): number {
+    // JS runs serial callbacks as microtasks under the event lock. It
+    // never needs a separate handler-completion wakeup to start the loop.
+    return core.abxbus_schedule_event(this.id, 0, this.getLockForEvent(event) === null)
+  }
+
   _stopRunloop(): void {
     core.abxbus_runloop_stop(this.id)
   }

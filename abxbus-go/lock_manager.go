@@ -93,6 +93,7 @@ func (l *AsyncLock) Release() {
 var shared_global_event_lock = NewAsyncLock(1)
 
 type handlerContextRef struct {
+	token    uint64
 	result   *EventResult
 	dispatch context.Context
 	handler  context.Context
@@ -218,6 +219,7 @@ func (l *LockManager) runWithHandlerDispatchContext(result *EventResult, handler
 	// invocation. Never hold the module guard while calling a handler.
 	wasmMemory.Lock()
 	token := lockCall("abxbus_handler_enter", l.id, gid)
+	ref.token = token
 	l.refs[token] = ref
 	wasmMemory.Unlock()
 	defer func() {
@@ -234,6 +236,27 @@ func (l *LockManager) activeHandler(gid uint64) handlerContextRef {
 	wasmMemory.Lock()
 	defer wasmMemory.Unlock()
 	return l.refs[lockCall("abxbus_active_handler", l.id, gid)]
+}
+
+func (l *LockManager) scheduleEvent(current handlerContextRef, event *BaseEvent) (int, *EventResult) {
+	// Resolve the wakeup target in the same memory borrow as the Rust
+	// decision. A concurrent handler may exit as soon as we release it.
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	if current.result == nil {
+		current = l.refs[lockCall("abxbus_active_handler", l.id, 0)]
+	}
+	// An explicit result update or a timeout can close the result before
+	// the callback returns. Its previous wakeup no longer covers new work.
+	if current.result != nil {
+		select {
+		case <-current.result.done_ch:
+			current = handlerContextRef{}
+		default:
+		}
+	}
+	parallel := current.result != nil && lockCall("abxbus_event_lock", eventMode(event.EventConcurrency), eventMode(l.bus.EventConcurrency)) == 0
+	return int(lockCall("abxbus_schedule_event", l.id, current.token, flag(parallel))), current.result
 }
 
 func (l *LockManager) currentHandler() handlerContextRef {
@@ -299,7 +322,6 @@ func (l *LockManager) clear() {
 	wasmMemory.Unlock()
 	l.notifyIdleListeners()
 }
-
 
 func currentGoroutineID() uint64 {
 	var buf [64]byte

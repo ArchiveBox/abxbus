@@ -97,8 +97,11 @@ mod _core {
             self.state.destroyed()
         }
 
-        fn enqueue(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
-            self.in_flight.bind(id.py()).add(id)
+        fn enqueue(&self, id: &Bound<'_, PyAny>, queued: usize, parallel: bool) -> PyResult<bool> {
+            self.in_flight.bind(id.py()).add(id)?;
+            // An idle consumer can launch the head itself. Only a child
+            // behind other work needs a separate wakeup to avoid blocking.
+            Ok(parallel && (queued > 1 || !self.processing.bind(id.py()).is_empty()))
         }
         fn begin(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
             self.processing.bind(id.py()).add(id)

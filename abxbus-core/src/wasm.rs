@@ -77,6 +77,7 @@ struct LockManager {
 }
 
 struct HandlerContext {
+    wake_runloop: bool,
     entered: u64,
     previous: u32,
     next: u32,
@@ -120,6 +121,7 @@ impl LockManager {
         self.active.insert(
             id,
             HandlerContext {
+                wake_runloop: false,
                 entered,
                 previous: self.last,
                 next: 0,
@@ -469,6 +471,29 @@ pub extern "C" fn abxbus_active_ids(id: u32) -> usize {
             }
             buf.len()
         })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_schedule_event(id: u32, handler: u32, parallel: bool) -> i32 {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let manager = entries.get_mut(&id).unwrap();
+        if manager.runloop.destroyed() {
+            return 0;
+        }
+        if parallel {
+            return 2;
+        }
+        let Some(context) = manager.active.get_mut(&handler) else {
+            return i32::from(manager.runloop.start());
+        };
+        // All queued serial siblings depend on the same completion. One
+        // host waiter is sufficient even if the handler emits 50k children.
+        if std::mem::replace(&mut context.wake_runloop, true) {
+            0
+        } else {
+            3
+        }
     })
 }
 

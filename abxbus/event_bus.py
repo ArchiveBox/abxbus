@@ -820,13 +820,13 @@ class EventBus:
         except ValueError:
             pass
 
-    def _start_parallel_event_task_from_queue(self, event: BaseEvent[Any]) -> None:
-        """Process a queued parallel event even when the main runloop is inside a handler."""
+    def _start_parallel_event_task_from_queue(self, event: BaseEvent[Any], claimed: bool = False) -> None:
+        """Launch only the owner of the queue entry, including during a queue jump."""
+        if not claimed and not self.remove_event_from_pending_queue(event):
+            return
+        self._runloop.begin(event.event_id)
 
         async def process_parallel_event() -> None:
-            removed = self.remove_event_from_pending_queue(event)
-            if not removed:
-                return
             try:
                 await self.step(event=event)
             finally:
@@ -1298,12 +1298,19 @@ class EventBus:
                     changed.set()
                 # Only add to history after successfully queuing
                 self.event_history[event.event_id] = event
-                self._runloop.enqueue(event.event_id)
+                launch_parallel = self._runloop.enqueue(
+                    event.event_id, self.pending_event_queue.qsize(), self.locks.get_lock_for_event(self, event) is None
+                )
                 # Resolve future find waiters immediately on emit so callers
                 # don't wait for queue position or handler execution.
                 self._resolve_find_waiters(event)
-                if self.locks.get_lock_for_event(self, event) is None:
-                    self._start_parallel_event_task_from_queue(event)
+                if launch_parallel:
+                    # Leave the entry visible to synchronous now() and serialization.
+                    # If the idle consumer drains a burst first, these callbacks
+                    # do not create a second asyncio Task for each event.
+                    asyncio.get_running_loop().call_soon(
+                        self._start_parallel_event_task_from_queue, event, context=contextvars.Context()
+                    )
                 self._trim_event_history_if_needed()
                 if logger.isEnabledFor(logging.INFO):
                     logger.info(
@@ -1890,55 +1897,8 @@ class EventBus:
                     if bus._on_idle:
                         bus._on_idle.clear()
 
-                    bus._runloop.begin(event.event_id)
-
-                    event_lock = bus.locks.get_lock_for_event(bus, event)
-                    if event_lock is None:
-
-                        async def process_parallel_event(
-                            bus: 'EventBus' = bus,
-                            event: BaseEvent[Any] = event,
-                            queue: CleanShutdownQueue[BaseEvent[Any]] = queue,
-                        ) -> None:
-                            try:
-                                await bus.step(event=event)
-                            finally:
-                                try:
-                                    queue.task_done()
-                                except ValueError:
-                                    pass
-
-                        task = asyncio.create_task(
-                            process_parallel_event(),
-                            name=f'{bus}._process_event({event.event_id[-4:]})',
-                        )
-                        bus._parallel_event_tasks.add(task)
-
-                        def _on_done(
-                            done_task: asyncio.Task[None], *, bus_ref: 'weakref.ReferenceType[EventBus]' = weakref.ref(bus)
-                        ):
-                            live_bus = bus_ref()
-                            if live_bus is not None:
-                                live_bus._parallel_event_tasks.discard(done_task)
-                                if (
-                                    live_bus._on_idle
-                                    and live_bus.pending_event_queue
-                                    and not live_bus._has_inflight_events_fast()
-                                    and live_bus.pending_event_queue.qsize() == 0
-                                ):
-                                    live_bus._on_idle.set()
-                            if done_task.cancelled():
-                                return
-                            try:
-                                exc = done_task.exception()
-                            except asyncio.CancelledError:
-                                return
-                            if exc is not None:
-                                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                                    return
-                                logger.exception('❌ Weak run loop parallel event task error: %s %s', type(exc).__name__, exc)
-
-                        task.add_done_callback(_on_done)
+                    if bus.locks.get_lock_for_event(bus, event) is None:
+                        bus._start_parallel_event_task_from_queue(event, claimed=True)
                     else:
                         try:
                             await bus.step(event=event)

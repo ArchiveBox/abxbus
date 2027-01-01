@@ -42,6 +42,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_queue_remove: (id: number, index: number) => number
   abxbus_lock_manager_new: () => number
   abxbus_runloop_start: (id: number) => number
+  abxbus_schedule_event: (id: number, handler: number, parallel: boolean) => 0 | 1 | 2 | 3
   abxbus_runloop_stop: (id: number) => void
   abxbus_runloop_destroy: (id: number) => number
   abxbus_runloop_running: (id: number) => number

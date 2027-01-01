@@ -654,15 +654,13 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 	b.mu.Unlock()
 	b.trimEventHistory(true)
 	b.notifyEventChange(original_event, "pending")
-	activeHandler := current.result
-	if activeHandler == nil {
-		activeHandler = b.locks.getAnyActiveHandlerResult()
-	}
-	if activeHandler == nil {
-		b.startRunloop()
-	} else if b.locks.getLockForEvent(original_event) == nil {
+	action, activeHandler := b.locks.scheduleEvent(current, original_event)
+	switch action {
+	case 1:
+		go b.runloop(context.Background())
+	case 2:
 		b.startParallelEventTaskFromQueue(original_event)
-	} else {
+	case 3:
 		go func(result *EventResult) {
 			_ = result.waitWithContext(context.Background())
 			b.startRunloop()
@@ -1543,13 +1541,11 @@ func (b *EventBus) startRunloop() {
 	if dispatchCall("abxbus_runloop_start", b.locks.id) == 0 {
 		return
 	}
-	go func() {
-		runtime.Gosched()
-		b.runloop(context.Background())
-	}()
+	go b.runloop(context.Background())
 }
 
 func (b *EventBus) runloop(ctx context.Context) {
+	runtime.Gosched()
 	for {
 		if b.locks.isPaused() {
 			_ = b.locks.waitUntilRunloopResumed(ctx)
