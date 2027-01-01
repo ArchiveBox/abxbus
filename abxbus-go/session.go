@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,24 +35,27 @@ type eventTtl struct {
 }
 
 type coreReply struct {
-	Status            string              `json:"status"`
-	Size              int                 `json:"size"`
-	MaxHistorySize    *int                `json:"max_history_size"`
-	MaxHistoryDrop    bool                `json:"max_history_drop"`
-	DispatchContext   string              `json:"dispatch_context"`
-	EventTTL          *float64            `json:"event_ttl"`
-	EventResultTTL    *float64            `json:"event_result_ttl"`
-	Retained          map[string]eventTtl `json:"retained"`
-	Type              string              `json:"type"`
-	BusID             string              `json:"bus_id"`
-	HandlerID         string              `json:"handler_id"`
-	InvocationID      uint64              `json:"invocation_id"`
-	Event             *BaseEvent          `json:"event"`
-	Events            []*BaseEvent        `json:"events"`
-	EventIDs          []string            `json:"event_ids"`
-	Handle            string              `json:"handle"`
-	Handles           []string            `json:"handles"`
-	PrunedResults     map[string][]string `json:"pruned_results"`
+	Status          string              `json:"status"`
+	Size            int                 `json:"size"`
+	MaxHistorySize  *int                `json:"max_history_size"`
+	MaxHistoryDrop  bool                `json:"max_history_drop"`
+	DispatchContext string              `json:"dispatch_context"`
+	EventTTL        *float64            `json:"event_ttl"`
+	EventResultTTL  *float64            `json:"event_result_ttl"`
+	Retained        map[string]eventTtl `json:"retained"`
+	Type            string              `json:"type"`
+	BusID           string              `json:"bus_id"`
+	HandlerID       string              `json:"handler_id"`
+	InvocationID    uint64              `json:"invocation_id"`
+	Event           *BaseEvent          `json:"event"`
+	Events          []*BaseEvent        `json:"events"`
+	EventIDs        []string            `json:"event_ids"`
+	Handle          string              `json:"handle"`
+	Handles         []string            `json:"handles"`
+	PrunedResults   map[string]struct {
+		HandlerIDs    []string            `json:"handler_ids"`
+		EventChildren map[string][]string `json:"event_children"`
+	} `json:"pruned_results"`
 	IntegerFields     []string            `json:"integer_fields"`
 	IntegerFieldsByID map[string][]string `json:"integer_fields_by_id"`
 	Idle              bool                `json:"idle"`
@@ -146,8 +150,20 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 		if ref, ok := eventHandles.Load(handle); ok {
 			if event := ref.(weak.Pointer[BaseEvent]).Value(); event != nil {
 				event.mu.Lock()
-				for _, id := range removed {
+				for _, id := range removed.HandlerIDs {
 					delete(event.EventResults, id)
+				}
+				for id, children := range removed.EventChildren {
+					if result := event.EventResults[id]; result != nil {
+						expired := make(map[string]bool, len(children))
+						for _, child := range children {
+							expired[child] = true
+						}
+						result.mu.Lock()
+						result.EventChildren = slices.DeleteFunc(result.EventChildren, func(child *BaseEvent) bool { return expired[child.EventID] })
+						result.EventChildIDs = slices.DeleteFunc(result.EventChildIDs, func(id string) bool { return expired[id] })
+						result.mu.Unlock()
+					}
 				}
 				event.mu.Unlock()
 			}

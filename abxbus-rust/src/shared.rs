@@ -27,13 +27,21 @@ fn bind(handle: String, event: &Arc<BaseEvent>) {
     });
 }
 
-fn prune(changes: HashMap<String, Vec<String>>) {
-    for (handle, ids) in changes {
+fn prune(changes: HashMap<String, PrunedResults>) {
+    for (handle, removed) in changes {
         let event = HANDLES.lock().get(&handle).and_then(Weak::upgrade);
         if let Some(event) = event {
             let mut data = event.inner.lock();
-            for id in ids {
+            for id in removed.handler_ids {
                 data.event_results.remove(&id);
+            }
+            for (id, children) in removed.event_children {
+                if let Some(result) = data.event_results.get_mut(&id) {
+                    let expired: HashSet<_> = children.into_iter().collect();
+                    result
+                        .event_children
+                        .retain(|child| !expired.contains(child));
+                }
             }
             let data = &mut *data;
             data.event_result_order
@@ -555,6 +563,7 @@ impl TachyonTransport {
         }
         let completion = if jump {
             Request::AwaitEvent {
+                token: None,
                 event_id: event_id.clone(),
                 invocation_id: INVOCATION.get(),
                 options: Default::default(),
@@ -619,6 +628,7 @@ impl TachyonTransport {
                 }
             }
             Request::AwaitEvent {
+                token: None,
                 event_id,
                 invocation_id: INVOCATION.get(),
                 options,

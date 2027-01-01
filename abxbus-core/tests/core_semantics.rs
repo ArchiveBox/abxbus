@@ -325,6 +325,45 @@ fn first_result_only_releases_the_waiter() {
 }
 
 #[test]
+fn disconnect_preserves_peer_order_and_releases_ids() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let (caller, id) = attach(&core, "DisconnectOrder");
+    let (a, _) = attach(&core, "DisconnectOrder");
+    let (b, _) = attach(&core, "DisconnectOrder");
+    let first = register(&b, &id, "first");
+    let removed = register(&a, &id, "second");
+    let last = register(&b, &id, "third");
+    register(&a, &id, "fourth");
+    let reuse = || Request::RegisterHandler {
+        bus_id: id.clone(),
+        handler_name: "second".into(),
+        event_pattern: "PyTsIntResultEvent".into(),
+        options: abxbus_core::abxbus::event_handler::EventHandlerOptions {
+            id: Some(removed.clone()),
+            ..Default::default()
+        },
+    };
+    assert!(b.dispatch(reuse()).is_err());
+    a.close();
+    b.dispatch(reuse()).unwrap();
+    let event = emit(&caller, &id);
+    // Parallel callbacks can arrive in any order. Only the committed
+    // results must be ordered by registration.
+    for value in 1..=3 {
+        let Reply::InvokeHandler { invocation_id, .. } = b
+            .dispatch(Request::WaitInvocation { timeout: Some(5.) })
+            .unwrap()
+        else {
+            panic!("missing invocation")
+        };
+        b.dispatch(outcome(invocation_id, value)).unwrap();
+    }
+    let done = wait(&caller, &event, false);
+    let ids: Vec<_> = done["event_results"].as_object().unwrap().keys().collect();
+    assert_eq!(ids, [&first, &last, &removed]);
+}
+
+#[test]
 fn disconnect_releases_outstanding_invocation_but_preserves_other_hosts() {
     let core = Arc::new(Core::new(InMemoryStore::default()));
     let (caller, id) = attach(&core, "Disconnect");

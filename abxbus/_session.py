@@ -235,8 +235,12 @@ class Session:
         for handle, removed in reply.get('pruned_results', {}).items():
             event = self.transport.resolve_event(handle)
             if event is not None:
-                for handler_id in removed:
+                for handler_id in removed['handler_ids']:
                     event.event_results.pop(handler_id, None)
+                for handler_id, children in removed['event_children'].items():
+                    if result := event.event_results.get(handler_id):
+                        expired = set(children)
+                        result.event_children[:] = [child for child in result.event_children if child.event_id not in expired]
         return reply
 
     def submit(self, operation: str, **fields: Any) -> asyncio.Future[dict[str, Any]]:
@@ -318,8 +322,12 @@ class Session:
                 owner = self.transport.resolve_event(call['handle'])
                 context = owner._get_dispatch_context() if owner is not None else None  # pyright: ignore[reportPrivateUsage]
                 # Siblings may mutate independent ContextVars concurrently.
+                context = context.copy() if context is not None else Context()
+                if self.bus.middlewares and (handler_id := call.get('handler_id')) is not None:
+                    result_id = call['event']['event_results'][handler_id]['id']
+                    context = self.transport.handler_context(result_id, call.get('status', ''), context)
                 work = self.middleware(call, owner) if call['type'] == 'middleware' else self.invoke(call, owner)
-                task = asyncio.create_task(work, context=context.copy() if context is not None else Context())
+                task = asyncio.create_task(work, context=context)
                 # The receive loop can be idle indefinitely after this call.
                 del owner, context, work
                 self.calls[key] = task
@@ -333,7 +341,12 @@ class Session:
     async def middleware(self, call: dict[str, Any], owner: BaseEvent[Any] | None) -> None:
         try:
             record = call['event']
-            if owner is not None:
+            if owner is not None and call['handler_id'] is None and call['status'] == 'completed':
+                # Completion observers can keep weak references to the
+                # emitting instance, e.g. to parent a later child span.
+                self.apply_snapshot(owner, call)
+                event = owner
+            elif owner is not None:
                 record['event_result_type'] = owner.event_result_type
                 event = type(owner).model_validate(record)
             else:
@@ -481,7 +494,9 @@ class Session:
         if event.event_status == EventStatus.COMPLETED:
             return
         fields: dict[str, Any] = {'event_id': event.event_id, 'options': {'timeout': timeout, 'first_result': first}}
-        if immediate:
+        token = self.transport.await_event(event._completion_task, asyncio.get_running_loop()) if immediate else None  # pyright: ignore[reportPrivateUsage]
+        if token is not None:
+            fields['token'] = token
             fields['invocation_id'] = self.active_invocation()
         deliveries = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
         delivered: asyncio.Future[None] | None = None
@@ -492,7 +507,7 @@ class Session:
             delivered = asyncio.get_running_loop().create_future()
             deliveries.add(delivered)
         try:
-            reply = await self.submit('await_event' if immediate else 'wait_event_completed', **fields)
+            reply = await self.submit('await_event' if token is not None else 'wait_event_completed', **fields)
             if not first:
                 # Transport replies can arrive out of order. Deliver the
                 # earlier Rust snapshot before overwriting this same object
@@ -500,12 +515,14 @@ class Session:
                 pending = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
                 if pending:
                     await asyncio.wait(pending)
+            self.apply_snapshot(event, reply)
         finally:
+            if token is not None:
+                self.transport.delivered(token)
             if delivered is not None:
                 assert deliveries is not None
                 deliveries.remove(delivered)
                 delivered.set_result(None)
-        self.apply_snapshot(event, reply)
 
     def apply_snapshot(self, event: BaseEvent[Any], reply: dict[str, Any]) -> None:
         # Completion and first-result waits can arrive in either order.
@@ -520,7 +537,13 @@ class Session:
             if local is not None and local.id == result['id'] and local.error is not None:
                 # A deadline or first-mode cancellation can win before the
                 # response. Never replace that authoritative outcome.
-                if type(local.error) is type(error) and str(local.error) == str(error):
+                # Unknown exception types stay opaque on the wire. Match
+                # the exact message sent by invoke, never import a remote type.
+                if (type(local.error) is type(error) and str(local.error) == str(error)) or (
+                    isinstance(error, dict)
+                    and cast(dict[str, Any], error).get('type') == 'Error'
+                    and cast(dict[str, Any], error).get('message') == f'{type(local.error).__name__}: {local.error}'
+                ):
                     result['error'] = local.error
             value = result.get('result')
             if isinstance(value, dict) and 'event_type' in value and 'event_id' in value:

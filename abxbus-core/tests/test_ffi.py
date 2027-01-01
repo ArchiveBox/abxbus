@@ -173,8 +173,14 @@ def test_shared_dispatch(runtime: str):
         'eventbus_serialization',
         'history_ancestry' if runtime in ('python', 'rust') else 'eventbus_history_ancestry',
         'event_result',
+        'comprehensive_patterns',
+        'cross_loop_isolation' if runtime in ('python', 'rust') else 'eventbus_cross_loop_isolation',
+        'LockManager' if runtime == 'ts' else 'lock_manager',
     )
+    if runtime != 'rust':
+        suites += ('eventbus_history_gc' if runtime == 'ts' else 'history_gc',)
     if runtime == 'python':
+        suites += ('otel_export', 'history_filter_cost')
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
         args = [

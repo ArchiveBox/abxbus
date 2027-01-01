@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import FunctionType, MethodType
 from typing import Any, Literal, TypeVar, overload
 from uuid import UUID
 
@@ -788,7 +789,7 @@ class EventBus:
     async def on_event_change(self, event: BaseEvent[Any], status: EventStatus) -> None:
         for middleware in self.middlewares:
             await middleware.on_event_change(self, event, status)
-        if status == EventStatus.COMPLETED:
+        if status == EventStatus.COMPLETED and self._session is None:
             self._trim_event_history_if_needed(include_ttl=False, changed=True)
 
     async def on_event_result_change(self, event: BaseEvent[Any], event_result: EventResult[Any], status: EventStatus) -> None:
@@ -1022,7 +1023,7 @@ class EventBus:
         assert isinstance(event_pattern, str) or isinstance(event_pattern, type), (
             f'Invalid event pattern: {event_pattern}, must be a string event type or subclass of BaseEvent'
         )
-        assert inspect.isfunction(handler) or inspect.ismethod(handler) or inspect.iscoroutinefunction(handler), (
+        assert isinstance(handler, (FunctionType, MethodType)) or inspect.iscoroutinefunction(handler), (
             f'Invalid handler: {handler}, must be a sync or async function or method'
         )
 

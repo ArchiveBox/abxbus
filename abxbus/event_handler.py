@@ -153,10 +153,6 @@ def _defined_class_method_name(target: Callable[..., Any]) -> str | None:
 
 def _get_callable_handler_file_path(handler: Callable[..., Any]) -> str | None:
     """Best-effort source location for a handler callable."""
-    if inspect.isfunction(handler) and not hasattr(handler, '__wrapped__'):
-        code = handler.__code__
-        if code.co_filename.strip():
-            return _format_handler_source_path(code.co_filename, code.co_firstlineno)
     target: Any = handler.__func__ if inspect.ismethod(handler) else handler
     if hasattr(target, '__wrapped__'):
         target = inspect.unwrap(target)
@@ -241,7 +237,9 @@ class EventHandler(BaseModel):
         extra='forbid',
         arbitrary_types_allowed=True,
         validate_assignment=False,
-        validate_default=True,
+        # Defaults are immutable literals or a canonical timestamp. Only
+        # caller-supplied values need normalization and bounds checks.
+        validate_default=False,
         revalidate_instances='always',
     )
 
@@ -262,7 +260,7 @@ class EventHandler(BaseModel):
     handler_timeout: float | None = Field(default=None, ge=0)
     handler_slow_timeout: float | None = Field(default=None, ge=0)
     handler_result_ttl: float | None = Field(default=None, ge=-1)
-    handler_registered_at: str = Field(default_factory=monotonic_datetime)
+    handler_registered_at: str = Field(default_factory=_core.monotonic_datetime)
     event_pattern: str = '*'
     eventbus_name: str = 'EventBus'
     eventbus_id: str = '00000000-0000-0000-0000-000000000000'
@@ -416,7 +414,11 @@ class EventHandler(BaseModel):
     ) -> 'EventHandler':
         resolved_file_path = handler_file_path
         if resolved_file_path is None and detect_handler_file_path:
-            resolved_file_path = _get_callable_handler_file_path(handler)
+            if type(handler) is FunctionType and not hasattr(handler, '__wrapped__') and handler.__code__.co_filename.strip():
+                code = handler.__code__
+                resolved_file_path = _format_handler_source_path(code.co_filename, code.co_firstlineno)
+            else:
+                resolved_file_path = _get_callable_handler_file_path(handler)
 
         handler_params: dict[str, Any] = {
             'handler': handler,
@@ -439,7 +441,7 @@ class EventHandler(BaseModel):
 
         # Validate the parameter mapping directly. Expanding and repacking it
         # through BaseModel.__init__ creates an extra dict for every handler.
-        return cls.model_validate(handler_params)
+        return cls.__pydantic_validator__.validate_python(handler_params)
 
 
 __all__ = [

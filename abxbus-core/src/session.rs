@@ -1,4 +1,6 @@
-use crate::protocol::{CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request};
+use crate::protocol::{
+    CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request, PrunedResults,
+};
 use abxbus::{
     base_event::BaseEvent,
     event_bus::{
@@ -14,7 +16,7 @@ use futures::{
 };
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
@@ -36,19 +38,19 @@ pub trait EventStore: Send + Sync {
         &self,
         handle: &str,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError>;
     fn emit_event(
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError>;
     fn emit_child(
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError>;
 }
 
 struct RegisteredBus {
@@ -119,7 +121,7 @@ impl EventStore for InMemoryStore {
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError> {
         bus.emit_shared(event)
     }
 
@@ -127,7 +129,7 @@ impl EventStore for InMemoryStore {
         &self,
         handle: &str,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError> {
         // The source and destination may have separate transports. Resolve
         // only the destination here: a source must already own the event.
         let target = self
@@ -146,7 +148,7 @@ impl EventStore for InMemoryStore {
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError> {
         bus.emit_shared_child(event, parent, handler_id)
     }
 }
@@ -156,7 +158,7 @@ pub struct Core<S = InMemoryStore> {
     next_invocation: AtomicU64,
     // Protect ownership independently of the native registry: a duplicate
     // explicit handler id must never replace a different host's callback.
-    handlers: Mutex<std::collections::HashSet<(String, String)>>,
+    handlers: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl<S: EventStore + 'static> Core<S> {
@@ -215,7 +217,7 @@ struct State {
     // on this connection to silently restore the old values.
     bus_ttl: HashMap<String, (Option<f64>, Option<f64>)>,
     history_options: HashMap<String, (Option<usize>, bool)>,
-    handlers: HashMap<(String, String), String>,
+    handlers: HashMap<String, HashMap<String, String>>,
     // A caller can retain a BaseEvent after eviction (including max_history_size=0).
     // Keep its actual Arc until ReleaseEvent, never a second copy of the results.
     events: HashMap<String, Arc<BaseEvent>>,
@@ -239,7 +241,7 @@ impl State {
         &mut self,
         event_id: String,
         skipped: bool,
-        result: Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError>,
+        result: Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError>,
     ) -> Result<Reply, String> {
         let (event, pruned_results) = match result {
             Ok(pair) => pair,
@@ -301,22 +303,22 @@ impl<S: EventStore> Session<S> {
         let bus = state.buses.remove(bus_id).ok_or("unknown bus")?;
         state.bus_ttl.remove(bus_id);
         state.history_options.remove(bus_id);
-        bus.set_slow_warning_listener(std::ptr::from_ref(self) as usize, None);
-        bus.set_middleware(std::ptr::from_ref(self) as usize, None);
+        let handlers = state.handlers.remove(bus_id).unwrap_or_default();
+        bus.detach_session(std::ptr::from_ref(self) as usize, &handlers);
         state.middleware.retain(|_, (id, _)| id != bus_id);
         state
             .pauses
             .retain(|_, guard| !guard.is_for_manager(&bus.locks));
         state.waiters.retain(|_, (id, _, _)| id != bus_id);
         let mut owners = self.core.handlers.lock();
-        state.handlers.retain(|(id, handler_id), pattern| {
-            if id != bus_id {
-                return true;
+        if let Some(ids) = owners.get_mut(bus.handle()) {
+            for id in handlers.keys() {
+                ids.remove(id);
             }
-            bus.off(pattern, Some(handler_id));
-            owners.remove(&(bus.handle().to_owned(), handler_id.clone()));
-            false
-        });
+            if ids.is_empty() {
+                owners.remove(bus.handle());
+            }
+        }
         drop(owners);
         state
             .invocations
@@ -723,8 +725,8 @@ impl<S: EventStore + 'static> Session<S> {
                     })
                     .clone();
                 let mut owners = self.core.handlers.lock();
-                let key = (bus.handle().to_owned(), id.clone());
-                if owners.contains(&key) {
+                let ids = owners.entry(bus.handle().to_owned()).or_default();
+                if ids.contains(&id) {
                     return Err("handler already registered".into());
                 }
                 let session = Arc::downgrade(self);
@@ -738,8 +740,12 @@ impl<S: EventStore + 'static> Session<S> {
                         event,
                     )
                 });
-                owners.insert(key);
-                state.handlers.insert((bus_id, id.clone()), event_pattern);
+                ids.insert(id.clone());
+                state
+                    .handlers
+                    .entry(bus_id)
+                    .or_default()
+                    .insert(id.clone(), event_pattern);
                 Ok(Reply::HandlerRegistered { handler_id: id })
             }
             Request::UpdateHandler {
@@ -750,7 +756,8 @@ impl<S: EventStore + 'static> Session<S> {
                 let state = self.state.lock();
                 let pattern = state
                     .handlers
-                    .get(&(bus_id.clone(), handler_id.clone()))
+                    .get(&bus_id)
+                    .and_then(|ids| ids.get(&handler_id))
                     .ok_or("unknown handler")?;
                 state.buses[&bus_id].update_handler(pattern, &handler_id, options)?;
                 Ok(Reply::Ok)
@@ -830,14 +837,17 @@ impl<S: EventStore + 'static> Session<S> {
                 let mut state = self.state.lock();
                 let pattern = state
                     .handlers
-                    .remove(&(bus_id.clone(), handler_id.clone()))
+                    .get_mut(&bus_id)
+                    .and_then(|ids| ids.remove(&handler_id))
                     .ok_or("unknown handler")?;
                 let bus = &state.buses[&bus_id];
                 bus.off(&pattern, Some(&handler_id));
                 self.core
                     .handlers
                     .lock()
-                    .remove(&(bus.handle().to_owned(), handler_id));
+                    .get_mut(bus.handle())
+                    .expect("registered bus")
+                    .remove(&handler_id);
                 Ok(Reply::Ok)
             }
             Request::EmitEvent {
@@ -1047,7 +1057,32 @@ impl<S: EventStore + 'static> Session<S> {
                 let first = (options.first_result
                     && self.first_result_snapshot.load(Ordering::Relaxed))
                 .then(|| event.watch_first_result());
-                if let Request::AwaitEvent { invocation_id, .. } = request {
+                if let Request::AwaitEvent {
+                    invocation_id,
+                    token,
+                    ..
+                } = request
+                {
+                    // A serial runner can otherwise dispatch its next sibling
+                    // before the waiting host has received the completed event.
+                    // Scope the guard to the emitting session, never to an
+                    // unrelated bus with the same public ID.
+                    if let Some(token) = token {
+                        if let Some(bus) = event.event_bus() {
+                            let mut state = self.state.lock();
+                            if state
+                                .buses
+                                .get(&bus.id)
+                                .is_some_and(|b| Arc::ptr_eq(b, &bus))
+                                && bus.locks.get_lock_for_event(&bus, &event).is_some()
+                                && !event.should_skip_handler_execution()
+                            {
+                                state
+                                    .pauses
+                                    .insert(token, bus.locks.request_owned_runloop_pause());
+                            }
+                        }
+                    }
                     let initiating = if let Some(id) = invocation_id {
                         let state = self.state.lock();
                         let call = state.invocations.get(&id).ok_or("stale invocation")?;

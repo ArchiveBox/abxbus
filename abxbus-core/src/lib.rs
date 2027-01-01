@@ -254,6 +254,7 @@ mod _core {
     struct TachyonTransport {
         transport: crate::tachyon::TachyonTransport,
         handles: Py<PyAny>,
+        contexts: Py<pyo3::types::PyDict>,
     }
 
     #[cfg(all(unix, feature = "tachyon"))]
@@ -278,7 +279,38 @@ mod _core {
                 refs
             }
             .unbind();
-            Ok(Self { transport, handles })
+            Ok(Self {
+                transport,
+                handles,
+                contexts: pyo3::types::PyDict::new(py).unbind(),
+            })
+        }
+
+        // ContextVar tokens (including OpenTelemetry's) can only be reset
+        // in the identical Context that attached them. The daemon orders
+        // start, invocation and completion; siblings have distinct result IDs.
+        fn handler_context(
+            &self,
+            py: Python<'_>,
+            result_id: &str,
+            status: &str,
+            context: Py<PyAny>,
+        ) -> PyResult<Py<PyAny>> {
+            let contexts = self.contexts.bind(py);
+            if status == "started" {
+                contexts.set_item(result_id, &context)?;
+            } else if let Some(active) = contexts.get_item(result_id)? {
+                if status == "completed" {
+                    contexts.del_item(result_id)?;
+                }
+                return Ok(active.unbind());
+            }
+            Ok(context)
+        }
+
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            visit.call(&self.handles)?;
+            visit.call(&self.contexts)
         }
 
         // Only a handle returned by the daemon can identify a live object.
@@ -305,6 +337,31 @@ mod _core {
                     .and_then(|reply| serde_json::to_vec(&reply).map_err(|e| e.to_string()))
             })
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        }
+
+        // The loop that owns the event is the only one that may request
+        // active dispatch. A foreign waiter can still observe completion.
+        fn await_event(
+            &self,
+            py: Python<'_>,
+            task: &Bound<'_, PyAny>,
+            event_loop: &Bound<'_, PyAny>,
+        ) -> PyResult<Option<String>> {
+            Ok((task.is_none()
+                || task
+                    .call_method0(pyo3::intern!(py, "get_loop"))?
+                    .is(event_loop))
+            .then(abxbus::id::uuid_v7_string))
+        }
+
+        fn delivered(&self, py: Python<'_>, token: String) {
+            // Submit in order without yielding the calling task or waiting
+            // for a round trip. Closing a session also releases all tokens.
+            py.detach(|| {
+                drop(self.transport.request_async(
+                    abxbus::protocol::HostToCoreMessage::ReleaseRunloopPause { token },
+                ))
+            });
         }
 
         fn request_async(

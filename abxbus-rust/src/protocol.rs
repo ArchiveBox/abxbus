@@ -9,6 +9,14 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+// Dropping a child from history must also release references from live
+// parents. Result IDs alone cannot identify an expired child.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PrunedResults {
+    pub handler_ids: Vec<String>,
+    pub event_children: HashMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EventCompletion {
     pub event_status: crate::types::EventStatus,
@@ -137,6 +145,8 @@ pub enum HostToCoreMessage {
     AwaitEvent {
         event_id: String,
         invocation_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
         #[serde(default)]
         options: EventWaitOptions,
     },
@@ -292,7 +302,7 @@ pub enum CoreToHostMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         event: Option<EventCompletion>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-        pruned_results: HashMap<String, Vec<String>>,
+        pruned_results: HashMap<String, PrunedResults>,
         event_id: String,
         handle: String,
         event_parent_id: Option<String>,
@@ -326,7 +336,7 @@ pub enum CoreToHostMessage {
     },
     EventSnapshot {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-        pruned_results: HashMap<String, Vec<String>>,
+        pruned_results: HashMap<String, PrunedResults>,
         event: Value,
     },
     Ttl {

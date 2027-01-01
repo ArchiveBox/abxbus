@@ -19,7 +19,7 @@ type Reply = {
   message: string
   handle: string
   handles: string[]
-  pruned_results?: Record<string, string[]>
+  pruned_results?: Record<string, { handler_ids: string[]; event_children: Record<string, string[]> }>
   type: string
   bus_id: string
   handler_id: string
@@ -96,7 +96,15 @@ export class Session {
     if (!reply.pruned_results) return
     for (const [key, removed] of Object.entries(reply.pruned_results)) {
       const event = Session.handles.get(key)?.deref()
-      if (event) for (const id of removed) event.event_results.delete(id)
+      if (!event) continue
+      for (const id of removed.handler_ids) event.event_results.delete(id)
+      for (const [id, children] of Object.entries(removed.event_children)) {
+        const result = event.event_results.get(id)
+        if (result) {
+          const expired = new Set(children)
+          result.event_children = result.event_children.filter((child) => !expired.has(child.event_id))
+        }
+      }
     }
   }
 
@@ -396,7 +404,7 @@ export class Session {
       // Context values belong to the emitter's runtime. Never inherit the
       // listener's registration context for calls from another process.
       const value = await _runWithAsyncContext(owner?._getDispatchContext() ?? null, () =>
-        Promise.race([handler._handler_async(scoped), abort])
+        this.bus.locks._runWithHandlerDispatchContext(result, () => Promise.race([handler._handler_async(scoped), abort]))
       )
       // Only Rust can commit the result after checking deadlines. A
       // forwarding callback may also return the event containing this result.
@@ -473,9 +481,8 @@ export class Session {
       this.transport.request({ type: 'release_event', event_id: event.event_id })
       return
     }
-    // The daemon already put ready calls on the transport. Deliver them
-    // after emit returns, before timers, as with embedded callbacks.
-    if (this.listening) queueMicrotask(() => this.receive())
+    // The native readiness notification drives delivery. Draining here
+    // would let a later emit overtake an already-resolved promise.
     event.event_path.push(this.bus.label)
     event.event_pending_bus_count++
     // Release only after receiving the terminal snapshot. A first_result
@@ -491,11 +498,15 @@ export class Session {
   }
 
   async wait<T extends BaseEvent>(event: T, immediate: boolean, options: EventWaitOptions): Promise<T> {
-    const operation = immediate ? { type: 'await_event', invocation_id: this.activeInvocation() } : { type: 'wait_event_completed' }
-    const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
-    if (event.event_status === 'completed') return event
-    this.applySnapshot(event, reply.event)
-    return event
+    const token = immediate ? uuidv7() : undefined
+    const operation = immediate ? { type: 'await_event', invocation_id: this.activeInvocation(), token } : { type: 'wait_event_completed' }
+    try {
+      const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
+      if (event.event_status !== 'completed') this.applySnapshot(event, reply.event)
+      return event
+    } finally {
+      if (token && !this.closed) this.transport.request({ type: 'release_runloop_pause', token })
+    }
   }
 
   refresh(event: BaseEvent): void {

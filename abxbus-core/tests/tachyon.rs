@@ -305,6 +305,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     assert_eq!(event["event_id"], first);
     let second = emit(8);
     let wait = host.request_async(Request::AwaitEvent {
+        token: None,
         event_id: second.clone(),
         invocation_id: None,
         options: EventWaitOptions {
@@ -395,6 +396,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
         panic!("no child")
     };
     let wait = host.request_async(Request::AwaitEvent {
+        token: None,
         event_id: child_id.clone(),
         invocation_id: Some(invocation_id),
         options: EventWaitOptions {

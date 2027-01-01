@@ -34,6 +34,7 @@ use crate::{
     event_result::{EventResult, EventResultStatus},
     id::uuid_v7_string,
     lock_manager::{LockManager, ReentrantLock},
+    protocol::PrunedResults,
     types::{
         EventConcurrencyMode, EventHandlerCompletionMode, EventHandlerConcurrencyMode, EventStatus,
     },
@@ -1056,6 +1057,28 @@ impl EventBus {
     }
 
     #[doc(hidden)]
+    pub fn detach_session(&self, session: usize, handlers: &HashMap<String, String>) {
+        self.set_slow_warning_listener(session, None);
+        self.set_middleware(session, None);
+        if handlers.is_empty() {
+            return;
+        }
+        // Removing individual IDs shifts the ordered tail on every off().
+        // Compact each affected pattern once, preserving peer registration
+        // order and leaving already-dispatched handler snapshots intact.
+        let patterns: HashSet<_> = handlers.values().collect();
+        let mut registry = self.handlers.lock();
+        for pattern in patterns {
+            if let Some(entries) = registry.get_mut(pattern) {
+                entries.retain(|id, _| !handlers.contains_key(id));
+                if entries.is_empty() {
+                    registry.remove(pattern);
+                }
+            }
+        }
+    }
+
+    #[doc(hidden)]
     pub fn set_slow_warning_listener(&self, session: usize, listener: Option<SlowWarningListener>) {
         let mut listeners = self.runtime.slow_warning_listeners.lock();
         if let Some(listener) = listener {
@@ -2012,7 +2035,42 @@ impl EventBus {
     pub fn emit_shared(
         &self,
         event: Arc<BaseEvent>,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError> {
+        // A forwarded, still-queued serial child must not start on its
+        // target before now() can claim its source. The parent's existing
+        // pause guards release on return if nobody awaits the child.
+        if let Some(source) = event.event_bus() {
+            if !Arc::ptr_eq(&source.runtime, &self.runtime)
+                && self.locks.get_lock_for_event(self, &event).is_some()
+                && source
+                    .runtime
+                    .queue
+                    .lock()
+                    .iter()
+                    .any(|queued| Arc::ptr_eq(queued, &event))
+            {
+                let (parent, handler) = {
+                    let data = event.inner.lock();
+                    (
+                        data.event_parent_id.clone(),
+                        data.event_emitted_by_handler_id.clone(),
+                    )
+                };
+                if let (Some(parent), Some(handler)) = (parent, handler) {
+                    if let Some(parent) = source.event_by_id(&parent) {
+                        if let Some(result) = parent
+                            .inner
+                            .lock()
+                            .event_results
+                            .get(&handler)
+                            .filter(|r| r.invocation_active())
+                        {
+                            result.ensure_queue_jump_pause(self.locks.clone());
+                        }
+                    }
+                }
+            }
+        }
         self.emit_shared_with_relation(event, false)
     }
 
@@ -2022,7 +2080,7 @@ impl EventBus {
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError> {
         let (parent_id, mode) = {
             let inner = parent.inner.lock();
             if !inner.event_results.get(handler_id).is_some_and(|result| {
@@ -2056,7 +2114,7 @@ impl EventBus {
         &self,
         event: Arc<BaseEvent>,
         child: bool,
-    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), EmitError> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError> {
         let _guard = self.runtime.shared_emit.lock();
         let id = event.inner.lock().event_id.clone();
         let mut pruned = HashMap::new();
@@ -2075,7 +2133,10 @@ impl EventBus {
             self.runtime.history_order.lock().retain(|key| *key != id);
             pruned.insert(
                 stored.handle(),
-                stored.inner.lock().event_results.keys().cloned().collect(),
+                PrunedResults {
+                    handler_ids: stored.inner.lock().event_results.keys().cloned().collect(),
+                    ..Default::default()
+                },
             );
             return Ok((event, pruned));
         }
@@ -2140,7 +2201,7 @@ impl EventBus {
         event: Arc<BaseEvent>,
         queue_jump: bool,
         track_child: bool,
-        pruned: Option<&mut HashMap<String, Vec<String>>>,
+        pruned: Option<&mut HashMap<String, PrunedResults>>,
     ) -> Result<Arc<BaseEvent>, EmitError> {
         self.raise_if_terminal_destroyed();
         if Self::current_handler_context_is_stale() {
@@ -2640,7 +2701,7 @@ impl EventBus {
     fn register_in_history(
         &self,
         event: Arc<BaseEvent>,
-        pruned: Option<&mut HashMap<String, Vec<String>>>,
+        pruned: Option<&mut HashMap<String, PrunedResults>>,
     ) -> Result<(), EmitError> {
         let event_id = event.inner.lock().event_id.clone();
         self.trim_event_history(false, None);
@@ -2954,7 +3015,7 @@ impl EventBus {
     fn trim_event_history(
         &self,
         include_ttl: bool,
-        mut pruned: Option<&mut HashMap<String, Vec<String>>>,
+        mut pruned: Option<&mut HashMap<String, PrunedResults>>,
     ) {
         if let Some(max_size) = self.max_history_size().filter(|n| *n != 0) {
             self.trim_history_to_capacity(max_size);
@@ -3005,32 +3066,47 @@ impl EventBus {
                 data.event_result_order
                     .retain(|id| data.event_results.contains_key(id));
                 if let Some(changes) = pruned.as_deref_mut() {
-                    changes.insert(event.handle(), result_ids);
+                    changes.entry(event.handle()).or_default().handler_ids = result_ids;
                 }
             }
             let event_ttl = self.resolve_event_ttl(&inner);
+            let parent = inner
+                .event_parent_id
+                .clone()
+                .zip(inner.event_emitted_by_handler_id.clone());
             drop(inner);
             if abxbus_ttl_deadline(stamp, event_ttl) > now {
                 self.track_event_ttl_deadline(&event);
                 continue;
             }
-            self.runtime.events.lock().remove(&event_id);
-            self.untrack_event_ttl_deadline(&event_id);
+            // Never hold the child lock while following a parent link.
+            // Forwarded children may still be retained by the owning bus.
+            if let Some((parent_id, handler_id)) = parent {
+                if let Some(parent) = self.event_by_id(&parent_id) {
+                    let mut data = parent.inner.lock();
+                    if let Some(result) = data
+                        .event_results
+                        .get_mut(&handler_id)
+                        .filter(|result| result.handler.eventbus_id == self.id)
+                    {
+                        result.event_children.retain(|id| *id != event_id);
+                        if let Some(changes) = pruned.as_deref_mut() {
+                            changes
+                                .entry(parent.handle())
+                                .or_default()
+                                .event_children
+                                .entry(handler_id)
+                                .or_default()
+                                .push(event_id.clone());
+                        }
+                    }
+                }
+            }
+            self.remove_history_entry(&event_id);
             self.runtime
                 .history_order
                 .lock()
                 .retain(|id| id != &event_id);
-            if self
-                .runtime
-                .event_contexts
-                .lock()
-                .remove(&event_id)
-                .is_some()
-            {
-                self.runtime
-                    .event_context_count
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
         }
     }
 
@@ -4099,12 +4175,6 @@ impl EventBus {
         if parent_expired() {
             return true;
         }
-        let remaining =
-            deadline.map(|(end, _)| end.saturating_duration_since(Instant::now()).as_secs_f64());
-        let handler_deadline = crate::dispatch::handler_deadline(result_timeout, remaining);
-        let handler_timeout_won_on_timeout = handler_deadline.is_some();
-        let call_timeout = handler_deadline.or(remaining);
-
         let recursion_depth = self.handler_dispatched_ancestor(&event, &handler.id);
         if recursion_depth > self.max_handler_recursion_depth {
             let mut inner = event.inner.lock();
@@ -4152,7 +4222,17 @@ impl EventBus {
         if self.runtime.middleware.get().is_some() {
             self.notify_middleware(&event, Some(&handler.id), EventStatus::Started)
                 .await;
+            if parent_expired() {
+                return true;
+            }
         }
+        // A start hook may await durable I/O. Only the callback gets a
+        // fresh handler budget; neither event nor ancestor deadlines move.
+        let remaining =
+            deadline.map(|(end, _)| end.saturating_duration_since(Instant::now()).as_secs_f64());
+        let handler_deadline = crate::dispatch::handler_deadline(result_timeout, remaining);
+        let handler_timeout_won_on_timeout = handler_deadline.is_some();
+        let call_timeout = handler_deadline.or(remaining);
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
             let inner = event.inner.lock();
             (inner.event_type.clone(), inner.event_handler_slow_timeout)
