@@ -896,6 +896,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     _event_completed_signal: asyncio.Event | None = PrivateAttr(default=None)
     _event_results_changed_signal: asyncio.Event | None = PrivateAttr(default=None)
     _event_is_complete_flag: bool = PrivateAttr(default=False)
+    _event_buses: tuple[object, ...] = PrivateAttr(default=())
     _lock_for_event_handler: 'ReentrantLock | None' = PrivateAttr(default=None)
 
     # Dispatch-time context for ContextVar propagation to handlers
@@ -1052,7 +1053,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                 processed_any = False
 
                 # Look for this specific event in all bus queues and process it
-                for bus in self._iter_eventbuses_for_registry():
+                for bus in _core.buses_on_path(self):
                     queued = jump.claim(bus, self, current_loop)
                     if queued is None:
                         continue
@@ -1827,6 +1828,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         self._event_results_changed_signal = None
         self._lock_for_event_handler = None
         self._event_dispatch_context = None
+        self._event_buses = ()
         self._session = None
         self._completion_task = None
         try:

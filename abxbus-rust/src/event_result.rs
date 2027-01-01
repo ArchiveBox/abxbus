@@ -312,26 +312,7 @@ impl EventResult {
     }
 
     pub fn to_flat_json_value(&self) -> Value {
-        let mut value = json!({
-            "id": self.id,
-            "status": self.status,
-            "event_id": self.event_id,
-            "handler_id": self.handler.id,
-            "handler_name": self.handler.handler_name,
-            "handler_file_path": self.handler.handler_file_path,
-            "handler_timeout": self.handler.handler_timeout,
-            "handler_slow_timeout": self.handler.handler_slow_timeout,
-            "handler_result_ttl": self.handler.handler_result_ttl,
-            "handler_registered_at": self.handler.handler_registered_at,
-            "handler_event_pattern": self.handler.event_pattern,
-            "eventbus_name": self.handler.eventbus_name,
-            "eventbus_id": self.handler.eventbus_id,
-            "started_at": self.started_at,
-            "completed_at": self.completed_at,
-            "result": self.result,
-            "error": self.error_json_value(),
-            "event_children": self.event_children,
-        });
+        let mut value = serde_json::to_value(self).expect("EventResult contains only JSON values");
         // JSON has no undefined value. Omission preserves the distinction
         // between a JS callback returning nothing and returning explicit null.
         if self.result_type.as_ref().and_then(Value::as_str) == Some("undefined")

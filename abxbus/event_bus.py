@@ -755,6 +755,7 @@ class EventBus:
                 pending_child_links.append((event_result, child_ids))
 
             event.event_results = EventResultsDict(hydrated_results)
+            _core.attach_bus(event, bus)
             bus.event_history[event.event_id] = event
             bus._track_event_ttl_deadline(event)
 
@@ -1229,6 +1230,7 @@ class EventBus:
             self._on_history_removed(event)
             return event
         if should_skip_handler_execution:
+            _core.attach_bus(event, self)
             self.event_history[event.event_id] = event
             self._runloop.notify_find_waiters(event, event.event_type)
             pending_bus_count_decrement = 0
@@ -1243,7 +1245,7 @@ class EventBus:
         if self.pending_event_queue:
             try:
                 launch_parallel = self._runloop.enqueue(
-                    event, self.pending_event_queue, self.event_history, self.locks.get_lock_for_event(self, event) is None
+                    self, event, self.pending_event_queue, self.event_history, self.locks.get_lock_for_event(self, event) is None
                 )
                 if launch_parallel:
                     # Leave the entry visible to synchronous now() and serialization.
@@ -2004,7 +2006,7 @@ class EventBus:
 
     async def _mark_event_complete_if_ready(self, event: BaseEvent[Any]) -> None:
         if event._mark_completed(current_bus=self):  # pyright: ignore[reportPrivateUsage]
-            _core.mark_event_complete_on_all_buses(self, event)
+            _core.mark_event_complete_on_all_buses(event)
             await self.on_event_change(event, EventStatus.COMPLETED)
 
     async def _propagate_parent_completion(self, event: BaseEvent[Any]) -> None:

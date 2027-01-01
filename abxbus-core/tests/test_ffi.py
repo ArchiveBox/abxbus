@@ -51,6 +51,39 @@ def connect(path: Path | None = None):
         lib.abxbus_disconnect(handle)
 
 
+async def test_independent_buses_can_process_the_same_event_id():
+    first, second = EventBus(name='First'), EventBus(name='Second')
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(event: PyTsIntResultEvent) -> int:
+        entered.set()
+        await release.wait()
+        return event.value
+
+    first.on(PyTsIntResultEvent, blocked)
+    second.on(PyTsIntResultEvent, lambda event: event.value * 2)
+    event = PyTsIntResultEvent(value=7, label='parent')
+    copy = PyTsIntResultEvent.model_validate(event.model_dump())
+    try:
+        first.emit(event)
+        await asyncio.wait_for(entered.wait(), 2)
+        # Public IDs survive serialization. Only forwarding the same live
+        # object should make the second completion depend on the first bus.
+        await second.emit(copy).now(timeout=1)
+        assert copy.event_id == event.event_id
+        assert copy.event_status == 'completed'
+        assert await copy.event_results_list() == [14]
+        assert event.event_status == 'started'
+        assert event.event_id in first.in_flight_event_ids
+        release.set()
+        await event.wait(timeout=2)
+        assert await event.event_results_list() == [7]
+    finally:
+        release.set()
+        await first.destroy()
+        await second.destroy()
+
+
 async def test_reentrant_lock_keeps_each_active_loop():
     lock = ReentrantLock()
 

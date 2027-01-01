@@ -927,28 +927,43 @@ impl BaseEvent {
     // An invocation needs the event payload and execution options, not a
     // clone of the entire result map for every sibling handler.
     pub fn to_invocation_json(&self) -> Value {
-        let data = self.inner.lock();
-        let mut value = Value::Object(data.event_extra_payload.clone());
-        let metadata = serde_json::json!({
-            "event_id": data.event_id, "event_type": data.event_type,
-            "event_version": data.event_version, "event_path": data.event_path,
-            "event_created_at": data.event_created_at, "event_status": data.event_status,
-            "event_started_at": data.event_started_at, "event_completed_at": data.event_completed_at,
-            "event_timeout": data.event_timeout, "event_slow_timeout": data.event_slow_timeout,
+        Self::snapshot_fields(&self.inner.lock(), None)
+    }
+
+    // Serializing BaseEventData first would allocate every handler result
+    // twice: once in HashMap order, then again in registration order. Build
+    // the shared fields once and leave results out of invocation payloads.
+    fn snapshot_fields(data: &BaseEventData, results: Option<Value>) -> Value {
+        let mut value = serde_json::json!({
+            "event_type": data.event_type,
+            "event_version": data.event_version,
+            "event_timeout": data.event_timeout,
+            "event_slow_timeout": data.event_slow_timeout,
+            "event_concurrency": data.event_concurrency,
             "event_handler_timeout": data.event_handler_timeout,
             "event_handler_slow_timeout": data.event_handler_slow_timeout,
-            "event_concurrency": data.event_concurrency,
+            "event_ttl": data.event_ttl,
+            "event_result_ttl": data.event_result_ttl,
             "event_handler_concurrency": data.event_handler_concurrency,
             "event_handler_completion": data.event_handler_completion,
+            "event_blocks_parent_completion": data.event_blocks_parent_completion,
+            "event_result_type": data.event_result_type,
+            "event_id": data.event_id,
+            "event_path": data.event_path,
             "event_parent_id": data.event_parent_id,
             "event_emitted_by_handler_id": data.event_emitted_by_handler_id,
-            "event_blocks_parent_completion": data.event_blocks_parent_completion,
-            "event_ttl": data.event_ttl, "event_result_ttl": data.event_result_ttl,
-            "event_result_type": data.event_result_type,
             "event_pending_bus_count": data.event_pending_bus_count,
+            "event_created_at": data.event_created_at,
+            "event_status": data.event_status,
+            "event_started_at": data.event_started_at,
+            "event_completed_at": data.event_completed_at,
         });
-        if let Value::Object(fields) = metadata {
-            value.as_object_mut().unwrap().extend(fields);
+        let fields = value.as_object_mut().unwrap();
+        if let Some(results) = results {
+            fields.insert("event_results".to_owned(), results);
+        }
+        for (key, item) in &data.event_extra_payload {
+            fields.insert(key.clone(), item.clone());
         }
         value
     }
@@ -993,34 +1008,30 @@ impl BaseEvent {
     }
 
     fn snapshot_locked(event: &BaseEventData, include_result_metadata: bool) -> Value {
-        let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
-        if let Value::Object(ref mut object) = value {
-            if let Some(schema) = object.get_mut("event_result_type") {
-                *schema = normalize_json_schema(schema.take());
-            }
-            if event.event_results.is_empty() {
-                object.remove("event_results");
-            } else {
-                let results = Self::ordered_event_results_from_data(event)
-                    .into_iter()
-                    .map(|result| {
-                        let mut value = result.to_flat_json_value();
-                        if include_result_metadata {
-                            value["timeout"] = serde_json::json!(result.timeout);
-                            if result.handler_timeout_expired {
-                                value["handler_timeout_expired"] = Value::Bool(true);
-                            }
+        let results = (!event.event_results.is_empty()).then(|| {
+            let results = Self::ordered_event_results_from_data(event)
+                .into_iter()
+                .map(|result| {
+                    let mut value = result.to_flat_json_value();
+                    if include_result_metadata {
+                        value["timeout"] = serde_json::json!(result.timeout);
+                        if result.handler_timeout_expired {
+                            value["handler_timeout_expired"] = Value::Bool(true);
                         }
-                        if include_result_metadata && !value["result"].is_null() {
-                            if let Some(kind) = &result.result_type {
-                                value["result_type"] = kind.clone();
-                            }
+                    }
+                    if include_result_metadata && !value["result"].is_null() {
+                        if let Some(kind) = &result.result_type {
+                            value["result_type"] = kind.clone();
                         }
-                        (result.handler.id.clone(), value)
-                    })
-                    .collect();
-                object.insert("event_results".to_string(), Value::Object(results));
-            }
+                    }
+                    (result.handler.id.clone(), value)
+                })
+                .collect();
+            Value::Object(results)
+        });
+        let mut value = Self::snapshot_fields(event, results);
+        if let Some(schema) = value.get_mut("event_result_type") {
+            *schema = normalize_json_schema(schema.take());
         }
         value
     }
