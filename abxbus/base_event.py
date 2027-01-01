@@ -492,6 +492,20 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
 
         return wait_for_handler_to_complete_and_return_result().__await__()
 
+    def _validate_result(self, result: Any) -> Any:
+        if isinstance(result, BaseEvent):
+            return cast('BaseEvent[Any]', result)
+        if self.result_type is None or result is None:
+            return result
+        try:
+            return validate_result_against_type(self.result_type, result)
+        except Exception as cast_error:
+            schema_id = result_type_identifier_from_schema(self.result_type) or 'unknown'
+            raise EventHandlerResultSchemaError(
+                f'Event handler returned a value that did not match expected event_result_type '
+                f'({schema_id}): {result} -> {type(cast_error).__name__}: {cast_error}'
+            ) from cast_error
+
     def update(self, **kwargs: Any) -> Self:
         """Update the EventResult with provided kwargs, called by EventBus during handler execution."""
 
@@ -507,18 +521,11 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         # Validate values at the public boundary. Only Rust transitions the
         # live result, publishes its timestamps and signals waiting tasks.
         result = kwargs.get('result')
-        if self.result_type is not None and result is not None and not isinstance(result, BaseEvent):
+        if self.result_type is not None and result is not None:
             try:
-                kwargs['result'] = validate_result_against_type(self.result_type, result)
-            except Exception as cast_error:
-                schema_id = result_type_identifier_from_schema(self.result_type) or 'unknown'
-                kwargs.setdefault(
-                    'error',
-                    EventHandlerResultSchemaError(
-                        f'Event handler returned a value that did not match expected event_result_type '
-                        f'({schema_id}): {result} -> {type(cast_error).__name__}: {cast_error}'
-                    ),
-                )
+                kwargs['result'] = self._validate_result(result)
+            except EventHandlerResultSchemaError as exc:
+                kwargs.setdefault('error', exc)
                 kwargs['result'] = None
 
         if 'error' in kwargs:

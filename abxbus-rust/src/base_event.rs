@@ -977,9 +977,9 @@ impl BaseEvent {
                                 value["handler_timeout_expired"] = Value::Bool(true);
                             }
                         }
-                        if include_result_metadata && value["result"].is_i64() {
+                        if include_result_metadata && !value["result"].is_null() {
                             if let Some(kind) = &result.result_type {
-                                value["result_type"] = Value::String(kind.clone());
+                                value["result_type"] = kind.clone();
                             }
                         }
                         (result.handler.id.clone(), value)

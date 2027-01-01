@@ -155,6 +155,7 @@ def test_shared_dispatch(runtime: str):
         'eventbus_cross_runtime_features',
         'eventbus_dispatch_contextvars',
         'eventbus_locking',
+        'event_result',
     )
     if runtime == 'python':
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
@@ -165,7 +166,7 @@ def test_shared_dispatch(runtime: str):
             'tsx',
             '--test',
             *(
-                f'tests/{suite.replace("eventbus_", "EventBus_").replace("event_handler_", "EventHandler_")}.test.ts'
+                f'tests/{suite.replace("eventbus_", "EventBus_").replace("event_handler_", "EventHandler_").replace("event_result", "EventResult")}.test.ts'
                 for suite in suites
             ),
         ]

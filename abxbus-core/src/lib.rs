@@ -484,10 +484,12 @@ mod _core {
         }
         if next.complete {
             result.setattr(end, monotonic_datetime()?)?;
-            let signal = result.getattr(pyo3::intern!(py, "_handler_completed_signal"))?;
-            if !signal.is_none() {
-                signal.call_method0(pyo3::intern!(py, "set"))?;
-            }
+        }
+        // A committed remote result already carries its completion time.
+        // Its local waiters still need the same notification as embedded ones.
+        let signal = result.getattr(pyo3::intern!(py, "_handler_completed_signal"))?;
+        if !signal.is_none() {
+            signal.call_method0(pyo3::intern!(py, "set"))?;
         }
         if success && supplied.is_some() {
             let publish = result.getattr(pyo3::intern!(py, "_publish_result"))?;

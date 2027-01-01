@@ -266,12 +266,94 @@ func (r *EventResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(payload)
 }
 
+// Untyped JSON numbers normally decode to float64. Keep integer metadata
+// sparse so a mixed object retains both kinds without changing its payload.
+func resultType(value any) any {
+	switch v := value.(type) {
+	case int:
+		return "integer"
+	case map[string]any:
+		var fields map[string]any
+		for key, item := range v {
+			if kind := resultType(item); kind != nil {
+				if fields == nil {
+					fields = make(map[string]any)
+				}
+				fields[key] = kind
+			}
+		}
+		if fields != nil {
+			return fields
+		}
+	case []any:
+		var items []any
+		for i, item := range v {
+			if kind := resultType(item); kind != nil {
+				if items == nil {
+					items = make([]any, len(v))
+				}
+				items[i] = kind
+			}
+		}
+		if items != nil {
+			return items
+		}
+	}
+	return nil
+}
+
+func decodeResult(data json.RawMessage, kind any) (any, error) {
+	switch k := kind.(type) {
+	case string:
+		if k == "integer" {
+			var value int
+			err := json.Unmarshal(data, &value)
+			return value, err
+		}
+	case map[string]any:
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return nil, err
+		}
+		out := make(map[string]any, len(fields))
+		for name, raw := range fields {
+			item, err := decodeResult(raw, k[name])
+			if err != nil {
+				return nil, err
+			}
+			out[name] = item
+		}
+		return out, nil
+	case []any:
+		var items []json.RawMessage
+		if err := json.Unmarshal(data, &items); err != nil {
+			return nil, err
+		}
+		out := make([]any, len(items))
+		for i, raw := range items {
+			var tag any
+			if i < len(k) {
+				tag = k[i]
+			}
+			item, err := decodeResult(raw, tag)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = item
+		}
+		return out, nil
+	}
+	var value any
+	err := json.Unmarshal(data, &value)
+	return value, err
+}
+
 func (r *EventResult) UnmarshalJSON(data []byte) error {
 	// Decode tagged integers directly, without rounding through float64.
 	// Untyped cross-language JSON numbers retain Go's normal float64 type.
 	var parsed struct {
 		eventResultJSON
-		ResultType string          `json:"result_type"`
+		ResultType any             `json:"result_type"`
 		Timeout    *float64        `json:"timeout"`
 		Result     json.RawMessage `json:"result"`
 	}
@@ -306,16 +388,12 @@ func (r *EventResult) UnmarshalJSON(data []byte) error {
 	r.StartedAt = parsed.StartedAt
 	r.CompletedAt = parsed.CompletedAt
 	r.Result = nil
-	if parsed.ResultType == "integer" {
-		var value int
-		if err := json.Unmarshal(parsed.Result, &value); err != nil {
+	if len(parsed.Result) != 0 {
+		value, err := decodeResult(parsed.Result, parsed.ResultType)
+		if err != nil {
 			return err
 		}
 		r.Result = value
-	} else if len(parsed.Result) != 0 {
-		if err := json.Unmarshal(parsed.Result, &r.Result); err != nil {
-			return err
-		}
 	}
 	r.Error = parsed.Error
 	r.EventChildIDs = append([]string{}, parsed.EventChildren...)

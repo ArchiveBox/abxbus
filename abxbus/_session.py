@@ -21,6 +21,7 @@ from abxbus.event_handler import (
 )
 from abxbus.event_history import EventHistory
 from abxbus.helpers import CleanShutdownQueue
+from abxbus.jsonschema import validate_result_against_type
 
 if TYPE_CHECKING:
     from abxbus.event_bus import EventBus
@@ -49,6 +50,7 @@ def _decode(data: bytes) -> dict[str, Any]:
     records = [reply['event']] if 'event' in reply else reply.get('events', ())
     for record in records:
         for result in record.get('event_results', {}).values():
+            result.pop('result_type', None)
             if result.pop('handler_timeout_expired', False):
                 reply.setdefault('expired', set()).add(result['id'])
             error: dict[str, str] | None = result.get('error')
@@ -81,6 +83,11 @@ class _EventHistory(EventHistory[BaseEvent[Any]]):
         if not entries:
             raise KeyError(key)
         return self.session.hydrate(entries[0])
+
+    def __setitem__(self, key: str, event: BaseEvent[Any]) -> None:
+        if key != event.event_id:
+            raise ValueError('History key must match event_id')
+        self.session.request('add_event', bus_id=self.session.bus.id, event=event)
 
     def get(self, key: object, default: Any = None, /) -> Any:
         if not isinstance(key, str):
@@ -276,6 +283,10 @@ class Session:
         handler_id = call['handler_id']
         self.invocation.set(call['invocation_id'])
         try:
+            # A JSON schema cannot recreate Python validators or class
+            # identity. Keep the emitting model's type when it is local.
+            if owner is not None:
+                call['event']['event_result_type'] = owner.event_result_type
             event = self.event_types[handler_id].model_validate(call['event'])
             event._session = self  # pyright: ignore[reportPrivateUsage]
             handler = self.bus.handlers[handler_id]
@@ -285,7 +296,9 @@ class Session:
             if owner is not None and owner.event_status != EventStatus.COMPLETED:
                 owner.event_started_at = event.event_started_at
                 owner.event_status = event.event_status
-                owner.event_results[handler_id] = current
+                for key, entry in event.event_results.items():
+                    if key == handler_id or key not in owner.event_results:
+                        owner.event_results[key] = entry
 
             def publish(value: Any) -> None:
                 self.request('event_result_update', invocation_id=call['invocation_id'], result=value)
@@ -299,21 +312,22 @@ class Session:
                     if isinstance(result, BaseException):
                         raise result
                 except Exception as exc:
+                    if current.completed_at is not None:
+                        raise
                     # Retain the original exception on its actual result,
                     # including a parent re-raising a child's exception.
                     current.error = current._normalize_handler_error(event, exc)  # pyright: ignore[reportPrivateUsage]
                     raise current.error
                 finally:
                     current._publish_result = None  # pyright: ignore[reportPrivateUsage]
-                # Use the same schema conversion and exception as local
-                # invocation, without publishing tentative completion.
-                current.update(result=result)
-                if current.error is not None:
-                    raise current.error
+                # A callback can catch cancellation and return successfully.
+                # Validate its value but never publish it before Rust decides
+                # whether this invocation was still active at the deadline.
+                value = current._validate_result(result)  # pyright: ignore[reportPrivateUsage]
                 reply = self.submit(
                     'handler_outcome',
                     invocation_id=call['invocation_id'],
-                    outcome={'status': 'completed', 'result': current.result},
+                    outcome={'status': 'completed', 'result': value},
                 )
         except Exception as exc:
             reply = self.submit(
@@ -402,6 +416,7 @@ class Session:
         if event.event_completed_at is not None:
             return
         record = reply['event']
+        record['event_result_type'] = event.event_result_type
         for key, result in record.get('event_results', {}).items():
             local = event.event_results.get(key)
             error = result.get('error')
@@ -420,12 +435,26 @@ class Session:
                     result['result'] = cast(type[BaseEvent[Any]], model).model_validate(value)
                 else:
                     result['result'] = BaseEvent[Any].model_validate(value)
+            elif value is not None and event.event_result_type is not None:
+                result['result'] = validate_result_against_type(event.event_result_type, value)
         snapshot = type(event).model_validate(record)
         if any(result.get('event_children') for result in record.get('event_results', {}).values()):
             for child in self.children(event):
                 key = child.event_emitted_by_handler_id
                 if key is not None and key in snapshot.event_results:
                     snapshot.event_results[key].event_children.append(child)
+        # Existing awaiters are attached to the original EventResult. Apply
+        # only the daemon's committed outcome and wake any pending waiters.
+        for key, entry in snapshot.event_results.items():
+            live = event.event_results.get(key)
+            if live is not None and live.id == entry.id:
+                live.result = entry.result
+                live.error = entry.error
+                live.started_at = entry.started_at
+                live.completed_at = entry.completed_at
+                live.event_children = entry.event_children
+                _core.update_result(live, {'status': entry.status})
+                snapshot.event_results[key] = live
         for field in BaseEvent.model_fields:
             if field != 'event_result_type':
                 setattr(event, field, getattr(snapshot, field))

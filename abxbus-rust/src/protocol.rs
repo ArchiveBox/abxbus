@@ -149,6 +149,10 @@ pub enum HostToCoreMessage {
         #[serde(default)]
         ids_only: bool,
     },
+    AddEvent {
+        bus_id: String,
+        event: Value,
+    },
     EventResult {
         event_id: String,
         #[serde(default)]
@@ -224,7 +228,7 @@ pub enum HandlerOutcome {
     Completed {
         result: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        result_type: Option<String>,
+        result_type: Option<Value>,
     },
     Error {
         error: String,

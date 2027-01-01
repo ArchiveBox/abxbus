@@ -1,8 +1,14 @@
 import { v7 as uuidv7 } from 'uuid'
 import { BaseEvent, type EventWaitOptions } from './BaseEvent.js'
 import type { EventBus } from './EventBus.js'
-import { EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerTimeoutError, type EventHandler } from './EventHandler.js'
-import { EventResult } from './EventResult.js'
+import {
+  EventHandlerAbortedError,
+  EventHandlerCancelledError,
+  EventHandlerError,
+  EventHandlerTimeoutError,
+  type EventHandler,
+} from './EventHandler.js'
+import type { EventResult } from './EventResult.js'
 import { RetryTimeoutError } from './retry.js'
 import { _runWithAsyncContext, createAsyncLocalStorage } from './async_context.js'
 import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
@@ -272,17 +278,26 @@ export class Session {
   private async invoke(call: Reply): Promise<void> {
     let outcome: object
     try {
-      const event = BaseEvent.fromJSON(call.event)
+      const event = hydrate(BaseEvent.fromJSON(call.event))
       event.event_bus = this.bus
       const handler = this.bus.handlers.get(call.handler_id)
       if (!handler) throw new Error('unknown handler')
-      const result = new EventResult({ event, handler })
-      this.calls.set(call.invocation_id, result)
+      const started = event.event_results.get(handler.id)!
       const owner = Session.handles.get(call.handle)?.deref()
+      const pending = owner?.event_results.get(handler.id)
+      const result = pending?.id === started.id ? pending : started
+      result.handler = handler
+      result.event = event
+      result.status = started.status
+      result.started_at = started.started_at
+      event.event_results.set(handler.id, result)
+      this.calls.set(call.invocation_id, result)
       if (owner && owner.event_status !== 'completed') {
         owner.event_started_at = event.event_started_at
         owner.event_status = event.event_status
-        owner.event_results.set(handler.id, result)
+        for (const [id, entry] of event.event_results) {
+          if (id === handler.id || !owner.event_results.has(id)) owner.event_results.set(id, entry)
+        }
       }
       const abort = result._markStarted(false)
       const scoped = this.bus._getEventProxyScopedToThisBus(event, result)
@@ -291,15 +306,20 @@ export class Session {
       const value = await _runWithAsyncContext(owner?._getDispatchContext() ?? null, () =>
         Promise.race([handler._handler_async(scoped), abort])
       )
-      result.update({ result: value as typeof result.result })
-      if (result.error) throw result.error
-      // Forwarding handlers may return the event itself. N-API enumerates
-      // live properties (including the bus) instead of invoking toJSON.
-      const returned = result.result
-      outcome = { status: 'completed', result: returned instanceof BaseEvent ? returned.toJSON() : (returned ?? null) }
+      // Only Rust can commit the result after checking deadlines. A
+      // forwarding callback may also return the event containing this result.
+      const returned = result._validateResult(value)
+      outcome = {
+        status: 'completed',
+        result: returned instanceof BaseEvent ? returned.toJSON() : (returned ?? null),
+        ...(returned === undefined ? { result_type: 'undefined' } : {}),
+      }
     } catch (error) {
-      if (error instanceof EventHandlerAbortedError && this.calls.get(call.invocation_id)?.error === error) return
       const result = this.calls.get(call.invocation_id)
+      // A cancel delivery can follow the authoritative timeout snapshot.
+      // _signalAbort clears the deferred before rejecting the callback race;
+      // its transport error must not replace the committed cause.
+      if (result && !result._abort) return
       if (error instanceof RetryTimeoutError && result) {
         result.error = new EventHandlerTimeoutError(error.message, {
           event_result: result,
@@ -426,6 +446,26 @@ export class Session {
           else void child._completion?.then(link, () => undefined)
         }
       }
+    }
+    // Code can hold a reference from before a serial handler acquired its
+    // lock. Apply the core snapshot without replacing that live object.
+    for (const [id, result] of snapshot.event_results) {
+      const live = event.event_results.get(id)
+      if (live?.id !== result.id) continue
+      live.event = result.event
+      live.status = result.status
+      live.started_at = result.started_at
+      live.completed_at = result.completed_at
+      live.result = result.result
+      live.error = result.error
+      if (live.error instanceof EventHandlerError) {
+        live.error.event_result = live
+        if (live.error.cause instanceof EventHandlerError && live.error.cause.event_result === result) {
+          live.error.cause.event_result = live
+        }
+      }
+      live.event_children = result.event_children
+      snapshot.event_results.set(id, live)
     }
     event.event_results.clear()
     for (const [id, result] of snapshot.event_results) event.event_results.set(id, result)

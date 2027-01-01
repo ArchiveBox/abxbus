@@ -271,19 +271,22 @@ impl EventBus {
         let (event_id, pattern, mode) = {
             let inner = event.inner.lock();
             // The caller may already be inspecting the original Arc when
-            // its handler starts. Publish only this invocation's fields.
+            // its handler starts. Never regress a sibling that already began.
             if let Some(owner) = owner.upgrade() {
                 let mut data = owner.inner.lock();
                 if data.event_status != EventStatus::Completed {
                     data.event_status = inner.event_status;
                     data.event_started_at.clone_from(&inner.event_started_at);
-                    if let Some(result) = inner.event_results.get(&handler_id) {
+                    for key in &inner.event_result_order {
+                        if key != &handler_id && data.event_results.contains_key(key) {
+                            continue;
+                        }
                         if data
                             .event_results
-                            .insert(handler_id.clone(), result.clone())
+                            .insert(key.clone(), inner.event_results[key].clone())
                             .is_none()
                         {
-                            data.event_result_order.push(handler_id.clone());
+                            data.event_result_order.push(key.clone());
                         }
                     }
                 }

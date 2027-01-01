@@ -2446,6 +2446,16 @@ impl EventBus {
         self.runtime.queue_notify.notify(usize::MAX);
     }
 
+    #[doc(hidden)]
+    pub fn add_event(&self, record: Value) -> Result<(), String> {
+        let event = BaseEvent::try_from_json_value(record)?;
+        if !self.register_in_history(event.clone(), None) {
+            return Err("EventBus history limit reached".into());
+        }
+        self.track_event_ttl_deadline(&event);
+        Ok(())
+    }
+
     fn register_in_history(
         &self,
         event: Arc<BaseEvent>,
@@ -3901,7 +3911,11 @@ impl EventBus {
             // A diagnostic timer must not retain an evicted event and its results.
             let event_for_warning = Arc::downgrade(&event);
             let handler_id_for_warning = handler.id.clone();
-            let handler_name_for_warning = handler.handler_name.clone();
+            let handler_name_for_warning = format!(
+                "{}#{}",
+                handler.handler_name,
+                Self::short_suffix(&handler.id)
+            );
             let bus_name_for_warning = self.name.clone();
             let runtime = Arc::downgrade(&self.runtime);
             Self::slow_warning_scheduler().schedule(

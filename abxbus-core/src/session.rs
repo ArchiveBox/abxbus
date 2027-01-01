@@ -516,22 +516,36 @@ impl<S: EventStore + 'static> Session<S> {
             if !is_running(&invocation.event, &invocation.handler_id) {
                 continue;
             }
-            // Never attach every sibling's results to each invocation: fanout
-            // must not turn into N complete event serializations of N results.
             invocation.delivered = true;
             let event = invocation.event.clone();
             let handler_id = invocation.handler_id.clone();
             let bus_id = invocation.bus_id.clone();
             drop(state);
-            // Send only this invocation's live result. Serializing every
-            // sibling per call would make a 50k handler event quadratic.
             let mut payload = event.to_invocation_json();
-            if let Some(result) = event.inner.lock().event_results.get(&handler_id) {
-                let mut value = result.to_flat_json_value();
-                if self.include_result_metadata.load(Ordering::Relaxed) {
-                    value["timeout"] = serde_json::json!(result.timeout);
+            {
+                let data = event.inner.lock();
+                let mut results = serde_json::Map::new();
+                let metadata = self.include_result_metadata.load(Ordering::Relaxed);
+                let mut add = |id: &String| {
+                    if let Some(result) = data.event_results.get(id) {
+                        if *id == handler_id || result.status == EventResultStatus::Pending {
+                            let mut value = result.to_flat_json_value();
+                            if metadata {
+                                value["timeout"] = serde_json::json!(result.timeout);
+                            }
+                            results.insert(id.clone(), value);
+                        }
+                    }
+                };
+                // Waiting siblings are observable as soon as the first handler
+                // runs. Send them once: doing this on every invocation makes
+                // serial fanout quadratic even when each result is tiny.
+                if data.event_result_order.first() == Some(&handler_id) {
+                    data.event_result_order.iter().for_each(add);
+                } else {
+                    add(&handler_id);
                 }
-                payload["event_results"] = serde_json::json!({(handler_id.clone()): value});
+                payload["event_results"] = serde_json::Value::Object(results);
             }
             return Ok(Reply::InvokeHandler {
                 dispatch_context: event.dispatch_context.get().cloned(),
@@ -822,6 +836,12 @@ impl<S: EventStore + 'static> Session<S> {
                     handles,
                     events,
                 })
+            }
+            Request::AddEvent { bus_id, event } => {
+                // Direct history writes restore records without scheduling
+                // handlers or changing the event's path.
+                self.bus(&bus_id)?.add_event(event)?;
+                Ok(Reply::Ok)
             }
             Request::EventHistory {
                 bus_id,

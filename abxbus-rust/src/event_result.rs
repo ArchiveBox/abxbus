@@ -40,7 +40,7 @@ pub struct EventResult {
     // JSON alone cannot distinguish an untyped native integer from a
     // JavaScript number. Keep that distinction out of public event JSON.
     #[doc(hidden)]
-    pub result_type: Option<String>,
+    pub result_type: Option<Value>,
 }
 
 impl Serialize for EventResult {
@@ -308,7 +308,7 @@ impl EventResult {
     }
 
     pub fn to_flat_json_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "status": self.status,
             "event_id": self.event_id,
@@ -327,7 +327,15 @@ impl EventResult {
             "result": self.result,
             "error": self.error_json_value(),
             "event_children": self.event_children,
-        })
+        });
+        // JSON has no undefined value. Omission preserves the distinction
+        // between a JS callback returning nothing and returning explicit null.
+        if self.result_type.as_ref().and_then(Value::as_str) == Some("undefined")
+            && value["result"].is_null()
+        {
+            value.as_object_mut().unwrap().remove("result");
+        }
+        value
     }
 
     pub fn result_type_json(&self, event: &BaseEvent) -> Option<Value> {

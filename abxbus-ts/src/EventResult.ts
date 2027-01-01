@@ -241,6 +241,21 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     return this._update(params, true)
   }
 
+  _validateResult(raw: unknown): EventResultType<TEvent> | undefined {
+    const schema = this.event.event_result_type
+    if (!schema || raw === undefined || raw instanceof BaseEvent || !isZodSchema(schema)) {
+      return raw as EventResultType<TEvent> | undefined
+    }
+    const parsed = schema.safeParse(raw)
+    if (!parsed.success) {
+      throw new EventHandlerResultSchemaError(
+        `Event handler return value ${JSON.stringify(raw).slice(0, 20)}... did not match event_result_type: ${parsed.error.message}`,
+        { event_result: this, cause: parsed.error, raw_value: raw }
+      )
+    }
+    return parsed.data as EventResultType<TEvent>
+  }
+
   private _update(
     params: { status?: EventResultStatus; result?: EventResultType<TEvent> | BaseEvent | undefined; error?: unknown },
     publish: boolean
@@ -249,27 +264,13 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     let has_error = 'error' in params
 
     if (has_result) {
-      const raw_result = params.result
-      if (
-        this.event.event_result_type &&
-        raw_result !== undefined &&
-        !(raw_result instanceof BaseEvent) &&
-        isZodSchema(this.event.event_result_type)
-      ) {
-        const parsed = this.event.event_result_type.safeParse(raw_result)
-        if (parsed.success) {
-          this.result = parsed.data as EventResultType<TEvent>
-        } else {
-          const error = new EventHandlerResultSchemaError(
-            `Event handler return value ${JSON.stringify(raw_result).slice(0, 20)}... did not match event_result_type: ${parsed.error.message}`,
-            { event_result: this, cause: parsed.error, raw_value: raw_result }
-          )
-          this.error = error
-          this.result = undefined
-          has_error = true
-        }
-      } else {
-        this.result = raw_result as EventResultType<TEvent> | undefined
+      try {
+        this.result = this._validateResult(params.result)
+      } catch (error) {
+        if (!(error instanceof EventHandlerResultSchemaError)) throw error
+        this.error = error
+        this.result = undefined
+        has_error = true
       }
     }
 

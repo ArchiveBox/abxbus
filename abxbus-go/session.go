@@ -164,6 +164,9 @@ func (event *BaseEvent) decodeErrors() {
 				if detail["type"] == "EventHandlerAbortedError" && message == "timeout" {
 					message = "Aborted running handler due to event timeout"
 				}
+				if detail["type"] == "EventHandlerResultSchemaError" {
+					message = "EventHandlerResultSchemaError: " + message
+				}
 				if detail["type"] == "EventHandlerTimeoutError" && message == "timeout" && result.HandlerTimeout != nil {
 					message = fmt.Sprintf("%s.on(%s, %s) timed out after %.3fs", result.EventBusName, event.EventType, result.HandlerName, *result.HandlerTimeout)
 				}
@@ -259,6 +262,11 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 				if owner := ref.(weak.Pointer[BaseEvent]).Value(); owner != nil {
 					owner.mu.Lock()
 					event.dispatchCtx = owner.dispatchCtx
+					// Flat event JSON cannot distinguish nil from an empty
+					// map. Preserve the emitter's representation when known.
+					if owner.EventExtraPayload == nil && len(event.EventExtraPayload) == 0 {
+						event.EventExtraPayload = nil
+					}
 					// A late delivery must never undo a terminal snapshot.
 					if owner.EventStatus != "completed" {
 						owner.EventStatus = event.EventStatus
@@ -266,7 +274,11 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 						if owner.EventResults == nil {
 							owner.EventResults = make(map[string]*EventResult)
 						}
-						owner.storeEventResultLocked(call.HandlerID, result)
+						for _, id := range event.eventResultOrder {
+							if id == call.HandlerID || owner.EventResults[id] == nil {
+								owner.storeEventResultLocked(id, event.EventResults[id])
+							}
+						}
 					}
 					owner.mu.Unlock()
 					ctx = mergeHandlerContext(ctx, event.dispatchCtx)
@@ -287,8 +299,8 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 		return
 	}
 	outcome := map[string]any{"status": "completed", "result": value}
-	if _, ok := value.(int); ok {
-		outcome["result_type"] = "integer"
+	if kind := resultType(value); kind != nil {
+		outcome["result_type"] = kind
 	}
 	if err != nil {
 		outcome = map[string]any{"status": "error", "error": err.Error()}
