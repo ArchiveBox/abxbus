@@ -91,6 +91,23 @@ func (q *pendingEventQueue) pop() *BaseEvent {
 	return event
 }
 
+func (l *LockManager) matchWaiters(kind string, waiters map[uint64]*findWaiter, event *BaseEvent) {
+	var token uint64
+	for {
+		token = l.eventCall("abxbus_next_match", kind, token)
+		if token == 0 {
+			return
+		}
+		waiter := waiters[token]
+		waiter.events.push(event)
+		// One wake covers all outstanding candidates in the Rust queue.
+		select {
+		case waiter.ready <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (q *pendingEventQueue) remove(event *BaseEvent, byID, all bool) bool {
 	// A restored queue may contain the same event more than once. Only in
 	// that case must we ask Rust which matching handle is first.

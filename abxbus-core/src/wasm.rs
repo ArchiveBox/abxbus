@@ -63,6 +63,7 @@ pub extern "C" fn abxbus_bypass_event_lock(
 struct LockManager {
     runloop: dispatch::Runloop,
     deadlines: dispatch::TTLDeadlines,
+    find_waiters: (u32, BTreeMap<u32, Vec<u8>>),
     in_flight: BTreeMap<Vec<u8>, u64>,
     sequence: u64,
     ttl: dispatch::TTLBackfillPolicy,
@@ -287,6 +288,46 @@ pub extern "C" fn abxbus_event_id(len: u32) -> *mut u8 {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_register_find_waiter(id: u32) -> u32 {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let manager = entries.get_mut(&id).unwrap();
+        if manager.runloop.destroyed() {
+            return 0;
+        }
+        EVENT_ID.with_borrow(|pattern| insert(&mut manager.find_waiters, pattern.clone()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_release_waiter(id: u32, token: u32) -> bool {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        entries
+            .get_mut(&id)
+            .unwrap()
+            .find_waiters
+            .1
+            .remove(&token)
+            .is_some()
+    })
+}
+
+// Match the exact UTF-8 event type. A predicate runs in the host and may
+// reject a candidate, so keep subscriptions until explicit release.
+#[no_mangle]
+pub extern "C" fn abxbus_next_match(id: u32, after: u32) -> u32 {
+    MANAGERS.with_borrow(|(_, entries)| {
+        EVENT_ID.with_borrow(|kind| {
+            entries[&id]
+                .find_waiters
+                .1
+                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                .find_map(|(&id, pattern)| dispatch::matches_pattern(pattern, kind).then_some(id))
+                .unwrap_or_default()
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_claim_event(id: u32, reentrant: bool, running: bool) -> u32 {
     MANAGERS.with_borrow_mut(|(_, entries)| {
         let bus = entries.get_mut(&id).unwrap();
@@ -415,6 +456,7 @@ pub extern "C" fn abxbus_runloop_destroy(id: u32) -> bool {
     MANAGERS.with_borrow_mut(|(_, entries)| {
         let manager = entries.get_mut(&id).unwrap();
         manager.in_flight.clear();
+        manager.find_waiters.1.clear();
         manager.runloop.destroy()
     })
 }

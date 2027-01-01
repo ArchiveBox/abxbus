@@ -127,6 +127,10 @@ func (h *EventHistory) Find(event_pattern string, where func(event *BaseEvent) b
 }
 
 func (h *EventHistory) Filter(event_pattern string, where func(event *BaseEvent) bool, options *EventHistoryFindOptions) []*BaseEvent {
+	return h.filterValues(event_pattern, where, options, h.Values)
+}
+
+func (h *EventHistory) filterValues(event_pattern string, where func(event *BaseEvent) bool, options *EventHistoryFindOptions, snapshot func() []*BaseEvent) []*BaseEvent {
 	if event_pattern == "" {
 		event_pattern = "*"
 	}
@@ -167,7 +171,7 @@ func (h *EventHistory) Filter(event_pattern string, where func(event *BaseEvent)
 		}
 		return true
 	}
-	values := h.Values()
+	values := snapshot()
 	out := []*BaseEvent{}
 	for i := len(values) - 1; i >= 0; i-- {
 		event := values[i]

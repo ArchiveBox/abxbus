@@ -94,7 +94,6 @@ struct FindWaiter {
     pattern: String,
     child_of_event_id: Option<String>,
     where_filter: Option<HashMap<String, Value>>,
-    where_predicate: Option<FindPredicate>,
     sender: futures::channel::mpsc::UnboundedSender<Arc<BaseEvent>>,
     continuous: bool,
 }
@@ -106,6 +105,7 @@ pub struct FindRegistration {
     runtime: Weak<BusRuntime>,
     id: u64,
     receiver: futures::channel::mpsc::UnboundedReceiver<Arc<BaseEvent>>,
+    where_predicate: Option<FindPredicate>,
 }
 
 impl Drop for FindRegistration {
@@ -118,7 +118,14 @@ impl Drop for FindRegistration {
 
 impl FindRegistration {
     pub async fn next_event(&mut self) -> Option<Arc<BaseEvent>> {
-        self.receiver.next().await
+        // A predicate can emit another event on this bus. Run it on the
+        // consumer, never inside notify_find_waiters' critical section.
+        while let Some(event) = self.receiver.next().await {
+            if EventBus::matches_where_predicate(&event, self.where_predicate.as_ref()) {
+                return Some(event);
+            }
+        }
+        None
     }
 
     async fn wait(mut self, timeout: f64) -> Option<Arc<BaseEvent>> {
@@ -126,7 +133,9 @@ impl FindRegistration {
             return self.next_event().await;
         }
         let timer = Delay::new(Duration::from_secs_f64(timeout));
-        match futures::future::select(self.receiver.next(), timer).await {
+        let pending = self.next_event();
+        futures::pin_mut!(pending);
+        match futures::future::select(pending, timer).await {
             futures::future::Either::Left((result, _)) => result,
             futures::future::Either::Right(_) => None,
         }
@@ -2862,14 +2871,14 @@ impl EventBus {
             pattern: pattern.to_string(),
             child_of_event_id,
             where_filter,
-            where_predicate,
             sender,
-            continuous,
+            continuous: continuous || where_predicate.is_some(),
         });
         FindRegistration {
             runtime: Arc::downgrade(&self.runtime),
             id,
             receiver,
+            where_predicate,
         }
     }
 
@@ -2878,58 +2887,21 @@ impl EventBus {
         pattern: &str,
         options: FindOptions,
     ) -> Option<Arc<BaseEvent>> {
-        self.raise_if_terminal_destroyed();
-        #[cfg(all(unix, feature = "tachyon"))]
-        if self.transport.is_some() {
-            return self
-                .shared_filter(
-                    pattern,
-                    FilterOptions {
-                        past: options.past,
-                        past_window: options.past_window,
-                        future: options.future,
-                        child_of: options.child_of,
-                        where_filter: options.where_filter,
-                        where_predicate: options.where_predicate,
-                        limit: Some(1),
-                    },
-                )
-                .await
-                .into_iter()
-                .next();
-        }
-        let child_of_event_id = options
-            .child_of
-            .as_ref()
-            .map(|event| event.inner.lock().event_id.clone());
-
-        // Subscribe before scanning history so a concurrent emit cannot fall
-        // between the last history entry and installation of the waiter.
-        let waiter = options.future.map(|timeout| {
-            (
-                self.register_find_waiter(
-                    pattern,
-                    child_of_event_id.clone(),
-                    options.where_filter.clone(),
-                    options.where_predicate.clone(),
-                    false,
-                ),
-                timeout,
-            )
-        });
-        if options.past {
-            if let Some(matched) = self.find_in_history(
-                pattern,
-                child_of_event_id.as_deref(),
-                options.where_filter.as_ref(),
-                options.where_predicate.as_ref(),
-                options.past_window,
-            ) {
-                return Some(matched);
-            }
-        }
-        let (registration, timeout) = waiter?;
-        registration.wait(timeout).await
+        self.filter_with_options(
+            pattern,
+            FilterOptions {
+                past: options.past,
+                past_window: options.past_window,
+                future: options.future,
+                child_of: options.child_of,
+                where_filter: options.where_filter,
+                where_predicate: options.where_predicate,
+                limit: Some(1),
+            },
+        )
+        .await
+        .into_iter()
+        .next()
     }
 
     pub async fn filter(
@@ -3013,42 +2985,6 @@ impl EventBus {
         results
     }
 
-    fn find_in_history(
-        &self,
-        pattern: &str,
-        child_of_event_id: Option<&str>,
-        where_filter: Option<&HashMap<String, Value>>,
-        where_predicate: Option<&FindPredicate>,
-        past_window: Option<f64>,
-    ) -> Option<Arc<BaseEvent>> {
-        let history = self.runtime.history_order.lock().clone();
-        for event_id in history.iter().rev() {
-            let Some(event) = self.runtime.events.lock().get(event_id).cloned() else {
-                continue;
-            };
-            if !Self::is_within_past_window(&event, past_window) {
-                continue;
-            }
-            if !self.matches_pattern(&event, pattern) {
-                continue;
-            }
-            if let Some(parent_id) = child_of_event_id {
-                let event_id = event.inner.lock().event_id.clone();
-                if !self.event_is_child_of_ids(&event_id, parent_id) {
-                    continue;
-                }
-            }
-            if !Self::matches_where_filter(&event, where_filter) {
-                continue;
-            }
-            if !Self::matches_where_predicate(&event, where_predicate) {
-                continue;
-            }
-            return Some(event);
-        }
-        None
-    }
-
     fn filter_in_history(
         &self,
         pattern: &str,
@@ -3105,26 +3041,28 @@ impl EventBus {
     }
 
     fn matches_pattern(&self, event: &Arc<BaseEvent>, pattern: &str) -> bool {
-        if pattern == "*" {
-            return true;
-        }
-        event.inner.lock().event_type == pattern
+        crate::dispatch::matches_pattern(
+            pattern.as_bytes(),
+            event.inner.lock().event_type.as_bytes(),
+        )
     }
 
     fn notify_find_waiters(&self, event: Arc<BaseEvent>) {
-        let event_id = event.inner.lock().event_id.clone();
         let mut waiters = self.runtime.find_waiters.lock();
         if waiters.is_empty() {
             return;
         }
+        // Only descendant filters need the ID. Drop the event guard before
+        // walking ancestors since a forwarded event can already be in history.
+        let mut event_id = None;
         waiters.retain(|waiter| {
             let matched = self.matches_pattern(&event, &waiter.pattern)
-                && waiter
-                    .child_of_event_id
-                    .as_deref()
-                    .is_none_or(|id| self.event_is_child_of_ids(&event_id, id))
-                && Self::matches_where_filter(&event, waiter.where_filter.as_ref())
-                && Self::matches_where_predicate(&event, waiter.where_predicate.as_ref());
+                && waiter.child_of_event_id.as_deref().is_none_or(|id| {
+                    let actual =
+                        event_id.get_or_insert_with(|| event.inner.lock().event_id.clone());
+                    self.event_is_child_of_ids(actual, id)
+                })
+                && Self::matches_where_filter(&event, waiter.where_filter.as_ref());
             // The predicate can live in another runtime. Keep collecting
             // ordered candidates while the caller evaluates the last one.
             !matched || (waiter.sender.unbounded_send(event.clone()).is_ok() && waiter.continuous)

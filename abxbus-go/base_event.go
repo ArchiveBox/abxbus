@@ -167,6 +167,10 @@ func NewBaseEvent(event_type string, payload map[string]any) *BaseEvent {
 }
 
 func (e *BaseEvent) MarshalJSON() ([]byte, error) {
+	// A live filter can read this event while the runner starts it. Capture
+	// the envelope together, then release the lock before calling user codecs.
+	resultType := e.eventResultTypeJSONValue()
+	e.mu.Lock()
 	eventPath := e.EventPath
 	if eventPath == nil {
 		eventPath = []string{}
@@ -200,7 +204,7 @@ func (e *BaseEvent) MarshalJSON() ([]byte, error) {
 	}
 	entries = append(entries,
 		jsonObjectEntry{key: "event_blocks_parent_completion", value: e.EventBlocksParentCompletion},
-		jsonObjectEntry{key: "event_result_type", value: e.eventResultTypeJSONValue()},
+		jsonObjectEntry{key: "event_result_type", value: resultType},
 		jsonObjectEntry{key: "event_id", value: e.EventID},
 		jsonObjectEntry{key: "event_path", value: eventPath},
 		jsonObjectEntry{key: "event_parent_id", value: e.EventParentID},
@@ -211,9 +215,11 @@ func (e *BaseEvent) MarshalJSON() ([]byte, error) {
 		jsonObjectEntry{key: "event_started_at", value: e.EventStartedAt},
 		jsonObjectEntry{key: "event_completed_at", value: e.EventCompletedAt},
 	)
-	if len(e.EventResults) > 0 {
-		resultEntries := make([]jsonObjectEntry, 0, len(e.EventResults))
-		for _, result := range e.sortedEventResults() {
+	results := e.sortedEventResultsLocked()
+	e.mu.Unlock()
+	if len(results) > 0 {
+		resultEntries := make([]jsonObjectEntry, 0, len(results))
+		for _, result := range results {
 			resultEntries = append(resultEntries, jsonObjectEntry{key: result.HandlerID, value: result})
 		}
 		resultsJSON, err := marshalOrderedObject(resultEntries)
@@ -1171,16 +1177,16 @@ func normalizeJSONValue(value any) any {
 
 func (e *BaseEvent) sortedEventResults() []*EventResult {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sortedEventResultsLocked()
+}
+
+func (e *BaseEvent) sortedEventResultsLocked() []*EventResult {
 	if len(e.EventResults) == 0 {
-		e.mu.Unlock()
 		return nil
 	}
-	eventResults := make(map[string]*EventResult, len(e.EventResults))
-	for handlerID, result := range e.EventResults {
-		eventResults[handlerID] = result
-	}
-	eventResultOrder := append([]string{}, e.eventResultOrder...)
-	e.mu.Unlock()
+	eventResults := e.EventResults
+	eventResultOrder := e.eventResultOrder
 
 	results := make([]*EventResult, 0, len(eventResults))
 	seen := map[string]bool{}

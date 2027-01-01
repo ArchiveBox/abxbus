@@ -1,4 +1,5 @@
 import type { BaseEvent } from './BaseEvent.js'
+import type { EphemeralFindEventHandler } from './EventHandler.js'
 import { core, InFlightEventIDs, transferEventID, readEventID } from './core.js'
 import type { EventResult } from './EventResult.js'
 import { createAsyncLocalStorage, type AsyncLocalStorageLike } from './async_context.js'
@@ -199,6 +200,28 @@ export class LockManager {
     return this.owner.id
   }
   readonly _inFlight = new InFlightEventIDs(this.owner)
+
+  _registerFindWaiter(pattern: string): number {
+    transferEventID(pattern)
+    return core.abxbus_register_find_waiter(this.id)
+  }
+
+  _releaseWaiter(token: number): void {
+    core.abxbus_release_waiter(this.id, token)
+  }
+
+  _notifyFindWaiters(event: BaseEvent, waiters: Set<EphemeralFindEventHandler>): void {
+    // Set insertion order follows the live registration tokens. No second
+    // table of host callbacks is needed. resolve only wakes the consumer.
+    transferEventID(event.event_type)
+    let token = core.abxbus_next_match(this.id, 0)
+    for (const waiter of waiters) {
+      if (!token) break
+      if (!('token' in waiter) || waiter.token !== token) continue
+      waiter.resolve(event)
+      token = core.abxbus_next_match(this.id, token)
+    }
+  }
 
   _trackTTL(event_id: string, deadline: number | null): void {
     if (deadline === null && !core.abxbus_has_deadlines(this.id)) return

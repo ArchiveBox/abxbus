@@ -12,6 +12,9 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_bypass_event_lock: (manager: number, initiating: boolean, shared: boolean) => number
   memory: WebAssembly.Memory
   abxbus_event_id: (size: number) => number
+  abxbus_register_find_waiter: (id: number) => number
+  abxbus_release_waiter: (id: number, token: number) => number
+  abxbus_next_match: (id: number, after: number) => number
   abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
   abxbus_settle_buses: (pending: number, settled: number) => number
   abxbus_completion_ready: (force: boolean, pending: boolean, blocked: boolean) => number

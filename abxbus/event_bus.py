@@ -71,9 +71,7 @@ def _as_any(value: Any) -> Any:
 @dataclass(slots=True, eq=False)
 class _FindWaiter:
     event_key: str
-    matches: Callable[[BaseEvent[Any]], bool]
-    future: asyncio.Future[BaseEvent[Any] | None]
-    timeout_handle: asyncio.TimerHandle | None = None
+    events: CleanShutdownQueue[BaseEvent[Any]]
 
 
 class GlobalEventBusRegistry:
@@ -376,7 +374,7 @@ class EventBus:
         self.in_flight_event_ids = self._runloop.in_flight
         self.processing_event_ids = self._runloop.processing
         self._pending_handler_changes = []
-        self.find_waiters = set()
+        self.find_waiters = self._runloop.find_waiters
         path = os.environ.get('ABXBUS_CORE_SOCKET') if name else None
         self._session = Session(path, self, id) if path else None
 
@@ -876,47 +874,8 @@ class EventBus:
         return event_id in self.processing_event_ids
 
     def _resolve_find_waiters(self, event: BaseEvent[Any]) -> None:
-        if not self.find_waiters:
-            return
-        for waiter in tuple(self.find_waiters):
-            if (waiter.event_key != '*' and event.event_type != waiter.event_key) or not waiter.matches(event):
-                continue
-            if waiter.timeout_handle is not None:
-                waiter.timeout_handle.cancel()
-            self.find_waiters.discard(waiter)
-            if not waiter.future.done():
-                waiter.future.set_result(event)
-
-    async def _wait_for_future_match(
-        self,
-        event_key: str,
-        matches: Callable[[BaseEvent[Any]], bool],
-        future: bool | float,
-    ) -> BaseEvent[Any] | None:
-        if future is False:
-            return None
-        event_match_future: asyncio.Future[BaseEvent[Any] | None] = asyncio.get_running_loop().create_future()
-        waiter = _FindWaiter(event_key=event_key, matches=matches, future=event_match_future)
-        if future is not True:
-            timeout_seconds = float(future)
-
-            def _on_wait_timeout() -> None:
-                self.find_waiters.discard(waiter)
-                if waiter.timeout_handle is not None:
-                    waiter.timeout_handle.cancel()
-                    waiter.timeout_handle = None
-                if not event_match_future.done():
-                    event_match_future.set_result(None)
-
-            waiter.timeout_handle = asyncio.get_running_loop().call_later(timeout_seconds, _on_wait_timeout)
-        self.find_waiters.add(waiter)
-        try:
-            return await event_match_future
-        finally:
-            self.find_waiters.discard(waiter)
-            if waiter.timeout_handle is not None:
-                waiter.timeout_handle.cancel()
-                waiter.timeout_handle = None
+        if self.find_waiters:
+            self._runloop.notify_find_waiters(event, event.event_type)
 
     async def on_bus_handlers_change(self, handler: EventHandler, registered: bool) -> None:
         if not self.middlewares:
@@ -1576,17 +1535,45 @@ class EventBus:
             finally:
                 if waiter_id and not self._destroyed:
                     self._session.request('release_waiter', waiter_id=waiter_id)
-        return await self.event_history.filter(
-            event_type,
-            where=where,
-            child_of=child_of,
-            past=past,
-            future=future,
-            event_is_child_of=self.event_is_child_of,
-            wait_for_future_match=self._wait_for_future_match,
-            limit=limit,
-            **event_fields,
-        )
+        # A history predicate can synchronously emit another matching event.
+        # Subscribe first even if that event will not be retained in history.
+        waiter = None
+        if future is not None and future is not False and (limit is None or limit > 0):
+            waiter = _FindWaiter(EventHistory.normalize_event_pattern(event_type), CleanShutdownQueue())
+            self.find_waiters.add(waiter)
+
+        async def next_match(_key: str, matches: Callable[[BaseEvent[Any]], bool], window: bool | float) -> BaseEvent[Any] | None:
+            assert waiter is not None
+            deadline = asyncio.timeout(None if window is True else float(window))
+            try:
+                async with deadline:
+                    while not self._destroyed:
+                        event = await waiter.events.get()
+                        if matches(event):
+                            return event
+                    return None
+            except QueueShutDown:
+                return None
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                return None
+
+        try:
+            return await self.event_history.filter(
+                event_type,
+                where=where,
+                child_of=child_of,
+                past=past,
+                future=future,
+                event_is_child_of=self.event_is_child_of,
+                wait_for_future_match=next_match,
+                limit=limit,
+                **event_fields,
+            )
+        finally:
+            if waiter is not None:
+                self.find_waiters.discard(waiter)
 
     def event_is_child_of(self, event: BaseEvent[Any], ancestor: BaseEvent[Any]) -> bool:
         """
@@ -1755,10 +1742,7 @@ class EventBus:
         self._pending_handler_changes.clear()
         for waiter in tuple(self.find_waiters):
             self.find_waiters.discard(waiter)
-            if waiter.timeout_handle is not None:
-                waiter.timeout_handle.cancel()
-            if not waiter.future.done():
-                waiter.future.set_result(None)
+            waiter.events.shutdown()
         if self._on_idle:
             self._on_idle.set()
 

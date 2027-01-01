@@ -7,6 +7,7 @@ import { captureAsyncContext } from './async_context.js'
 import { _runWithSlowMonitor, _runWithTimeout } from './timing.js'
 import {
   AsyncLock,
+  withResolvers,
   type EventConcurrencyMode,
   type EventHandlerConcurrencyMode,
   type EventHandlerCompletionMode,
@@ -1097,38 +1098,56 @@ export class EventBus {
     if (this._session) {
       return this._session.filter<T>(event_pattern, options, typeof where_or_options === 'function' ? where : undefined)
     }
-    const matches = await this.event_history.filter(event_pattern as EventPattern<T> | '*', where, {
+    const historyOptions = {
       ...options,
-      event_is_child_of: (event, ancestor) => this.eventIsChildOf(event, ancestor),
-      wait_for_future_match: (normalized_event_pattern, matches_fn, future) =>
-        this._waitForFutureMatch(normalized_event_pattern, matches_fn, future),
-    })
-    return matches.map((match) => this._getEventProxyScopedToThisBus(match) as T)
-  }
-
-  private async _waitForFutureMatch(
-    event_pattern: string | '*',
-    matches: (event: BaseEvent) => boolean,
-    future: boolean | number
-  ): Promise<BaseEvent | null> {
-    if (future === false) {
-      return null
+      event_is_child_of: (event: BaseEvent, ancestor: BaseEvent) => this.eventIsChildOf(event, ancestor),
     }
-    return await new Promise<BaseEvent | null>((resolve) => {
-      const waiter: EphemeralFindEventHandler = {
-        event_pattern,
-        matches,
-        resolve: (event) => resolve(event),
-      }
-      if (future !== true) {
-        const timeout_ms = Math.max(0, Number(future)) * 1000
-        waiter.timeout_id = setTimeout(() => {
-          this.find_waiters.delete(waiter)
-          resolve(null)
-        }, timeout_ms)
-      }
-      this.find_waiters.add(waiter)
-    })
+    const pattern = event_pattern as EventPattern<T> | '*'
+    const scoped = (match: BaseEvent) => this._getEventProxyScopedToThisBus(match) as T
+    if (options.future == null || options.future === false || (options.limit != null && options.limit <= 0)) {
+      return (await this.event_history.filter(pattern, where, historyOptions)).map(scoped)
+    }
+
+    // Subscribe before scanning history. A predicate may emit synchronously,
+    // so only enqueue here and run user code from the waiting consumer.
+    const key = EventHistory.normalizeEventPattern(pattern)
+    const events = new PendingEventQueue<BaseEvent>()
+    let ready = withResolvers<boolean>()
+    const waiter: EphemeralFindEventHandler & { token: number } = {
+      event_pattern: key,
+      token: this.locks._registerFindWaiter(key),
+      matches: where as (event: BaseEvent) => boolean,
+      resolve: (event) => {
+        if (event !== null) events.push(event)
+        ready.resolve(event !== null)
+      },
+    }
+    this.find_waiters.add(waiter)
+    try {
+      const matches = await this.event_history.filter(pattern, where, {
+        ...historyOptions,
+        wait_for_future_match: async (_, matches, future) => {
+          waiter.matches = matches
+          if (future !== true) {
+            waiter.timeout_id = setTimeout(() => waiter.resolve(null), Math.max(0, Number(future)) * 1000)
+          }
+          while ((await ready.promise) && !this.destroyed) {
+            ready = withResolvers<boolean>()
+            while (events.length && !this.destroyed) {
+              const event = events.get(0)!
+              events.remove(0)
+              if (matches(event)) return event
+            }
+          }
+          return null
+        },
+      })
+      return matches.map(scoped)
+    } finally {
+      if (waiter.timeout_id !== undefined) clearTimeout(waiter.timeout_id)
+      this.locks._releaseWaiter(waiter.token)
+      this.find_waiters.delete(waiter)
+    }
   }
 
   async waitUntilIdle(timeout: number | null = null): Promise<boolean> {
@@ -1577,16 +1596,7 @@ export class EventBus {
   }
 
   private _resolveFindWaiters(event: BaseEvent): void {
-    for (const waiter of Array.from(this.find_waiters)) {
-      if ((waiter.event_pattern !== '*' && event.event_type !== waiter.event_pattern) || !waiter.matches(event)) {
-        continue
-      }
-      if (waiter.timeout_id) {
-        clearTimeout(waiter.timeout_id)
-      }
-      this.find_waiters.delete(waiter)
-      waiter.resolve(event)
-    }
+    if (this.find_waiters.size) this.locks._notifyFindWaiters(event, this.find_waiters)
   }
 
   _getHandlersForEvent(event: BaseEvent): EventHandler[] {

@@ -35,6 +35,8 @@ mod _core {
         in_flight: Py<PySet>,
         #[pyo3(get)]
         processing: Py<PySet>,
+        #[pyo3(get)]
+        find_waiters: Py<PySet>,
     }
 
     #[pymethods]
@@ -46,7 +48,21 @@ mod _core {
                 deadlines: Default::default(),
                 in_flight: PySet::empty(py)?.unbind(),
                 processing: PySet::empty(py)?.unbind(),
+                find_waiters: PySet::empty(py)?.unbind(),
             })
+        }
+
+        fn notify_find_waiters(&self, event: &Bound<'_, PyAny>, kind: &str) -> PyResult<()> {
+            let py = event.py();
+            for waiter in self.find_waiters.bind(py).iter() {
+                let pattern: String = waiter.getattr(pyo3::intern!(py, "event_key"))?.extract()?;
+                if abxbus::dispatch::matches_pattern(pattern.as_bytes(), kind.as_bytes()) {
+                    waiter
+                        .getattr(pyo3::intern!(py, "events"))?
+                        .call_method1(pyo3::intern!(py, "put_nowait"), (event,))?;
+                }
+            }
+            Ok(())
         }
 
         fn track_ttl(&mut self, id: &str, deadline: f64) {
@@ -104,6 +120,7 @@ mod _core {
         }
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
             visit.call(&self.in_flight)?;
+            visit.call(&self.find_waiters)?;
             visit.call(&self.processing)
         }
     }

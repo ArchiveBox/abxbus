@@ -43,6 +43,10 @@ impl Runloop {
     }
 }
 
+pub fn matches_pattern(pattern: &[u8], kind: &[u8]) -> bool {
+    pattern == b"*" || pattern == kind
+}
+
 // The three levels are nullable, but a negative override explicitly
 // disables expiry. Resolve inheritance before interpreting that value.
 // Infinity is the identity for min() when selecting the next deadline.

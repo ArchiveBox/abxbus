@@ -63,11 +63,9 @@ type FilterOptions struct {
 }
 
 type findWaiter struct {
-	EventPattern string
-	Matches      func(event *BaseEvent) bool
-	Resolve      func(event *BaseEvent)
+	events *pendingEventQueue
+	ready  chan struct{}
 }
-
 type EventBusJSON struct {
 	ID                          string                      `json:"id"`
 	Name                        string                      `json:"name"`
@@ -137,7 +135,7 @@ type EventBus struct {
 	EventHistory      *EventHistory
 	pendingEventQueue *pendingEventQueue
 	locks             *LockManager
-	findWaiters       []*findWaiter
+	findWaiters       map[uint64]*findWaiter
 	middlewares       []EventBusMiddleware
 
 	mu sync.Mutex
@@ -231,7 +229,7 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		handlersByKey:               map[string][]string{},
 		EventHistory:                NewEventHistory(max_history_size, options.MaxHistoryDrop),
 		pendingEventQueue:           newPendingEventQueue(),
-		findWaiters:                 []*findWaiter{},
+		findWaiters:                 make(map[uint64]*findWaiter),
 		middlewares:                 append([]EventBusMiddleware{}, options.Middlewares...),
 	}
 	if bus.EventConcurrency == "" {
@@ -837,12 +835,12 @@ func (b *EventBus) startParallelEventTaskFromQueue(event *BaseEvent) {
 func (b *EventBus) getHandlersForEvent(event *BaseEvent) []*EventHandler {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ids := append([]string{}, b.handlersByKey[event.EventType]...)
-	ids = append(ids, b.handlersByKey["*"]...)
-	handlers := make([]*EventHandler, 0, len(ids))
-	for _, id := range ids {
-		if h := b.handlers[id]; h != nil {
-			handlers = append(handlers, h)
+	handlers := make([]*EventHandler, 0, len(b.handlersByKey[event.EventType])+len(b.handlersByKey["*"]))
+	for _, key := range [...]string{event.EventType, "*"} {
+		for _, id := range b.handlersByKey[key] {
+			if h := b.handlers[id]; h != nil {
+				handlers = append(handlers, h)
+			}
 		}
 	}
 	return handlers
@@ -1889,27 +1887,10 @@ func EventBusFromJSON(data []byte) (*EventBus, error) {
 }
 
 func (b *EventBus) resolveFindWaitersLocked(event *BaseEvent) {
-	remaining := make([]*findWaiter, 0, len(b.findWaiters))
-	for _, waiter := range b.findWaiters {
-		if waiter.EventPattern != "*" && waiter.EventPattern != event.EventType {
-			remaining = append(remaining, waiter)
-			continue
-		}
-		if waiter.Matches != nil && !waiter.Matches(event) {
-			remaining = append(remaining, waiter)
-			continue
-		}
-		waiter.Resolve(event)
+	if len(b.findWaiters) != 0 {
+		b.locks.matchWaiters(event.EventType, b.findWaiters, event)
 	}
-	b.findWaiters = remaining
 }
-
-func (b *EventBus) resolveFindWaiters(event *BaseEvent) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.resolveFindWaitersLocked(event)
-}
-
 func (b *EventBus) eventIsChildOf(event *BaseEvent, ancestor *BaseEvent) bool {
 	current := event.EventParentID
 	visited := map[string]bool{}
@@ -2005,10 +1986,6 @@ func eventMatchesEquals(event *BaseEvent, equals map[string]any) bool {
 	return true
 }
 
-func (b *EventBus) eventMatchesEquals(event *BaseEvent, equals map[string]any) bool {
-	return eventMatchesEquals(event, equals)
-}
-
 func (b *EventBus) Find(input any, where any, options *FindOptions) (*BaseEvent, error) {
 	event, err := baseEventFromAny(input)
 	if err != nil {
@@ -2032,80 +2009,11 @@ func (b *EventBus) findEventName(event_pattern string, where func(event *BaseEve
 	if options == nil {
 		options = &FindOptions{}
 	}
-	if b.session != nil {
-		matches, err := b.filterEventName(event_pattern, where, &FilterOptions{Past: options.Past, Future: options.Future, ChildOf: options.ChildOf, Equals: options.Equals, Limit: ptr(1)})
-		if err != nil || len(matches) == 0 {
-			return nil, err
-		}
-		return matches[0], nil
+	matches, err := b.filterEventName(event_pattern, where, &FilterOptions{Past: options.Past, Future: options.Future, ChildOf: options.ChildOf, Equals: options.Equals, Limit: ptr(1)})
+	if err != nil || len(matches) == 0 {
+		return nil, err
 	}
-	future_enabled, future_timeout := normalizeFuture(options.Future)
-	if event_pattern == "" {
-		event_pattern = "*"
-	}
-	if where == nil {
-		where = func(event *BaseEvent) bool { return true }
-	}
-	matches := func(event *BaseEvent) bool {
-		if event_pattern != "*" && event.EventType != event_pattern {
-			return false
-		}
-		if options.ChildOf != nil && !b.eventIsChildOf(event, options.ChildOf) {
-			return false
-		}
-		if !b.eventMatchesEquals(event, options.Equals) {
-			return false
-		}
-		return where(event)
-	}
-	b.mu.Lock()
-	historyMatch := b.EventHistory.Find(event_pattern, where, &EventHistoryFindOptions{Past: options.Past, ChildOf: options.ChildOf, Equals: options.Equals})
-	if historyMatch != nil {
-		b.mu.Unlock()
-		return historyMatch, nil
-	}
-	if !future_enabled {
-		b.mu.Unlock()
-		return nil, nil
-	}
-	resolved := make(chan *BaseEvent, 1)
-	waiter := &findWaiter{EventPattern: event_pattern, Matches: matches, Resolve: func(event *BaseEvent) {
-		select {
-		case resolved <- event:
-		default:
-		}
-	}}
-	b.findWaiters = append(b.findWaiters, waiter)
-	b.mu.Unlock()
-	cleanup := func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for i := len(b.findWaiters) - 1; i >= 0; i-- {
-			if b.findWaiters[i] == waiter {
-				b.findWaiters = append(b.findWaiters[:i], b.findWaiters[i+1:]...)
-				break
-			}
-		}
-	}
-	if future_timeout == nil {
-		event := <-resolved
-		cleanup()
-		if event == nil {
-			return nil, nil
-		}
-		return event, nil
-	}
-	select {
-	case event := <-resolved:
-		cleanup()
-		if event == nil {
-			return nil, nil
-		}
-		return event, nil
-	case <-time.After(time.Duration(*future_timeout * float64(time.Second))):
-		cleanup()
-		return nil, nil
-	}
+	return matches[0], nil
 }
 
 func (b *EventBus) Filter(input any, where any, options *FilterOptions) ([]*BaseEvent, error) {
@@ -2140,75 +2048,72 @@ func (b *EventBus) filterEventName(event_pattern string, where func(event *BaseE
 	if b.session != nil {
 		return b.session.filter(b, event_pattern, where, options)
 	}
-	if where == nil {
-		where = func(event *BaseEvent) bool { return true }
-	}
-	matches := func(event *BaseEvent) bool {
-		if event_pattern != "*" && event.EventType != event_pattern {
-			return false
-		}
-		if options.ChildOf != nil && !b.eventIsChildOf(event, options.ChildOf) {
-			return false
-		}
-		if !b.eventMatchesEquals(event, options.Equals) {
-			return false
-		}
-		return where(event)
+	history := &EventHistoryFindOptions{Past: options.Past, ChildOf: options.ChildOf, Equals: options.Equals, Limit: options.Limit}
+	enabled, timeout := normalizeFuture(options.Future)
+	if !enabled {
+		return b.EventHistory.Filter(event_pattern, where, history), nil
 	}
 
-	results := b.EventHistory.Filter(event_pattern, where, &EventHistoryFindOptions{
-		Past:    options.Past,
-		ChildOf: options.ChildOf,
-		Equals:  options.Equals,
-		Limit:   options.Limit,
-	})
+	// Capture exactly the past side of the subscription boundary. No user
+	// predicate runs while holding b.mu: it can itself emit or destroy.
+	waiter := &findWaiter{events: newPendingEventQueue(), ready: make(chan struct{}, 1)}
+	b.mu.Lock()
+	token := b.locks.eventCall("abxbus_register_find_waiter", event_pattern)
+	if token == 0 {
+		b.mu.Unlock()
+		return nil, b.destroyedOperationError("Filter")
+	}
+	b.findWaiters[token] = waiter
+	var past []*BaseEvent
+	if read, _ := normalizePast(options.Past); read {
+		past = b.EventHistory.Values()
+	}
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.findWaiters, token)
+		dispatchCall("abxbus_release_waiter", b.locks.id, token)
+		b.mu.Unlock()
+	}()
+	results := b.EventHistory.filterValues(event_pattern, where, history, func() []*BaseEvent { return past })
 	if options.Limit != nil && len(results) >= *options.Limit {
-		return results[:*options.Limit], nil
-	}
-
-	future_enabled, future_timeout := normalizeFuture(options.Future)
-	if !future_enabled {
 		return results, nil
 	}
 
-	resolved := make(chan *BaseEvent, 1)
-	waiter := &findWaiter{EventPattern: event_pattern, Matches: matches, Resolve: func(event *BaseEvent) {
+	var deadline <-chan time.Time
+	if timeout != nil {
+		timer := time.NewTimer(time.Duration(*timeout * float64(time.Second)))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	for {
 		select {
-		case resolved <- event:
-		default:
+		case <-deadline:
+			return results, nil
+		case _, ok := <-waiter.ready:
+			if !ok {
+				return results, nil
+			}
 		}
-	}}
-	b.mu.Lock()
-	b.findWaiters = append(b.findWaiters, waiter)
-	b.mu.Unlock()
-	cleanup := func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for i := len(b.findWaiters) - 1; i >= 0; i-- {
-			if b.findWaiters[i] == waiter {
-				b.findWaiters = append(b.findWaiters[:i], b.findWaiters[i+1:]...)
+		for {
+			b.mu.Lock()
+			event := waiter.events.pop()
+			b.mu.Unlock()
+			if event == nil {
 				break
+			}
+			if (options.ChildOf == nil || b.eventIsChildOf(event, options.ChildOf)) && eventMatchesEquals(event, options.Equals) && (where == nil || where(event)) {
+				return append(results, event), nil
+			}
+			// A continuous stream of rejected candidates must not extend
+			// the original deadline or prevent teardown from waking us.
+			select {
+			case <-deadline:
+				return results, nil
+			default:
 			}
 		}
 	}
-
-	var event *BaseEvent
-	if future_timeout == nil {
-		event = <-resolved
-	} else {
-		select {
-		case event = <-resolved:
-		case <-time.After(time.Duration(*future_timeout * float64(time.Second))):
-		}
-	}
-	cleanup()
-	if event != nil {
-		results = append(results, event)
-	}
-	if options.Limit != nil && len(results) > *options.Limit {
-		return results[:*options.Limit], nil
-	}
-	return results, nil
 }
 
 func (b *EventBus) LogTree() string {
@@ -2285,29 +2190,23 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 	eventBusRegistry.Unlock()
 
 	b.mu.Lock()
-	if dispatchCall("abxbus_runloop_destroy", b.locks.id) == 0 {
-		waiters := append([]*findWaiter{}, b.findWaiters...)
-		b.findWaiters = []*findWaiter{}
-		if clear {
-			b.handlers = map[string]*EventHandler{}
-			b.handlersByKey = map[string][]string{}
-			b.EventHistory.Clear()
-			dispatchCall("abxbus_clear_ttl", b.locks.id)
-		}
-		b.mu.Unlock()
-		for _, waiter := range waiters {
-			waiter.Resolve(nil)
-		}
-		return
+	first := dispatchCall("abxbus_runloop_destroy", b.locks.id) != 0
+	for _, waiter := range b.findWaiters {
+		waiter.events.clear()
+		close(waiter.ready)
 	}
-
-	waiters := append([]*findWaiter{}, b.findWaiters...)
-	b.findWaiters = []*findWaiter{}
+	for id := range b.findWaiters {
+		delete(b.findWaiters, id)
+	}
 	if clear {
 		b.handlers = map[string]*EventHandler{}
 		b.handlersByKey = map[string][]string{}
 		b.EventHistory.Clear()
 		dispatchCall("abxbus_clear_ttl", b.locks.id)
+	}
+	if !first {
+		b.mu.Unlock()
+		return
 	}
 	b.pendingEventQueue.clear()
 	b.mu.Unlock()
@@ -2316,7 +2215,4 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 		_, _ = b.session.call(map[string]any{"type": "close_session"})
 	}
 	b.locks.clear()
-	for _, waiter := range waiters {
-		waiter.Resolve(nil)
-	}
 }
