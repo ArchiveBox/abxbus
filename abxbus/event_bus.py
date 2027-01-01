@@ -576,8 +576,18 @@ class EventBus:
         handlers_by_key_payload: dict[str, list[str]] = {
             str(key): [str(handler_id) for handler_id in handler_ids] for key, handler_ids in self.handlers_by_key.items()
         }
+        # Keep the public lists intact (including order and duplicates). Only
+        # repair missing entries in this export, without scanning a 50k-entry
+        # list for each registered handler or maintaining another live index.
+        indexed = {key: set(ids) for key, ids in handlers_by_key_payload.items()}
         for handler_entry in self.handlers.values():
-            self._upsert_handler_index(handlers_by_key_payload, handler_entry.event_pattern, handler_entry.id)
+            pattern = handler_entry.event_pattern
+            if pattern not in indexed:
+                indexed[pattern] = set()
+                handlers_by_key_payload[pattern] = []
+            if handler_entry.id not in indexed[pattern]:
+                handlers_by_key_payload[pattern].append(handler_entry.id)
+                indexed[pattern].add(handler_entry.id)
 
         event_history_payload: dict[str, dict[str, Any]] = {}
         for event in self.event_history.values():
