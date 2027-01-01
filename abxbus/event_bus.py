@@ -2171,13 +2171,6 @@ class EventBus:
             current = parent_event
 
     @staticmethod
-    def _completed_event_age_seconds(event: BaseEvent[Any]) -> float | None:
-        completed_at = EventBus._event_completed_epoch_seconds(event)
-        if completed_at is None:
-            return None
-        return max(0.0, datetime.now(UTC).timestamp() - completed_at)
-
-    @staticmethod
     def _event_completed_epoch_seconds(event: BaseEvent[Any]) -> float | None:
         if event.event_status != EventStatus.COMPLETED or not event.event_completed_at:
             return None
@@ -2189,49 +2182,24 @@ class EventBus:
             completed_at = completed_at.replace(tzinfo=UTC)
         return completed_at.astimezone(UTC).timestamp()
 
-    def _resolve_event_ttl(self, event: BaseEvent[Any]) -> float | None:
-        return event.event_ttl if event.event_ttl is not None else self.event_ttl
-
     def _completed_event_expired_for_history(self, event: BaseEvent[Any]) -> bool:
-        event_ttl = self._resolve_event_ttl(event)
-        completed_at = self._event_completed_epoch_seconds(event)
-        return (
-            event_ttl is not None
-            and event_ttl >= 0
-            and completed_at is not None
-            and (event_ttl == 0 or completed_at + event_ttl <= datetime.now(UTC).timestamp())
-        )
+        completed = self._event_completed_epoch_seconds(event)
+        ttl = _core.ttl(None, event.event_ttl, self.event_ttl)
+        return completed is not None and _core.ttl_deadline(completed, ttl) <= datetime.now(UTC).timestamp()
 
     def _untrack_event_ttl_deadline(self, event_id: str) -> None:
         self._runloop.untrack_ttl(event_id)
 
-    def _resolve_event_result_ttl(self, event: BaseEvent[Any], result: EventResult[Any]) -> float | None:
-        handler_ttl = result.handler.handler_result_ttl
-        if handler_ttl is not None:
-            return handler_ttl
-        return event.event_result_ttl if event.event_result_ttl is not None else self.event_result_ttl
-
     def _earliest_ttl_deadline(self, event: BaseEvent[Any]) -> float | None:
-        best_ttl = self._resolve_event_ttl(event)
-        if best_ttl is not None and best_ttl < 0:
-            best_ttl = None
+        best = _core.ttl(None, event.event_ttl, self.event_ttl)
         for result in event.event_results.values():
-            if result.eventbus_id != self.id:
-                continue
-            result_ttl = self._resolve_event_result_ttl(event, result)
-            if result_ttl is None or result_ttl < 0:
-                continue
-            best_ttl = result_ttl if best_ttl is None else min(best_ttl, result_ttl)
-        if best_ttl is None:
+            if result.eventbus_id == self.id:
+                best = min(best, _core.ttl(result.handler.handler_result_ttl, event.event_result_ttl, self.event_result_ttl))
+        # Most buses have no expiry policy. Avoid parsing their timestamps.
+        if best == float('inf'):
             return None
-        # Most buses have no expiry policy. Only parse a timestamp when
-        # something in this event actually needs a deadline.
-        completed_at = self._event_completed_epoch_seconds(event)
-        if completed_at is None:
-            return None
-        if best_ttl == 0:
-            return 0.0
-        return completed_at + best_ttl
+        completed = self._event_completed_epoch_seconds(event)
+        return None if completed is None else _core.ttl_deadline(completed, best)
 
     def _track_event_ttl_deadline(self, event: BaseEvent[Any]) -> None:
         deadline = self._earliest_ttl_deadline(event)
@@ -2296,20 +2264,19 @@ class EventBus:
             event = self.event_history.get(event_id)
             if event is None:
                 continue
-            age_seconds = self._completed_event_age_seconds(event)
-            if age_seconds is None:
+            completed = self._event_completed_epoch_seconds(event)
+            if completed is None:
                 continue
 
             for result_id, result in list(event.event_results.items()):
                 if result.eventbus_id != self.id:
                     continue
-                result_ttl = self._resolve_event_result_ttl(event, result)
-                if result_ttl is None or result_ttl < 0 or age_seconds < result_ttl:
+                ttl = _core.ttl(result.handler.handler_result_ttl, event.event_result_ttl, self.event_result_ttl)
+                if _core.ttl_deadline(completed, ttl) > now:
                     continue
                 event.event_results.pop(result_id, None)
 
-            event_ttl = self._resolve_event_ttl(event)
-            if event_ttl is None or event_ttl < 0 or age_seconds < event_ttl:
+            if _core.ttl_deadline(completed, _core.ttl(None, event.event_ttl, self.event_ttl)) > now:
                 self._track_event_ttl_deadline(event)
                 continue
             self.event_history.pop(event_id, None)
@@ -2402,27 +2369,15 @@ class EventBus:
 
     def _get_handlers_for_event(self, event: BaseEvent[Any]) -> dict[PythonIdStr, EventHandler]:
         """Get all handlers that should process the given event, filtering out those that would create loops"""
-        applicable_handlers: list[EventHandler] = []
-
-        for key in (event.event_type, '*'):
-            indexed_ids = self.handlers_by_key.get(key, [])
-            if not indexed_ids:
-                continue
-            for handler_id in indexed_ids:
-                handler_entry = self.handlers.get(handler_id)
-                if handler_entry:
-                    applicable_handlers.append(handler_entry)
-
-        # Filter out handlers that would create loops and build id->handler mapping
-        # Use handler id as key to preserve all handlers even with duplicate names
+        # Preserve type-before-wildcard order and distinct IDs, without
+        # copying the whole fanout into a second temporary collection.
         filtered_handlers: dict[PythonIdStr, EventHandler] = {}
-        for handler_entry in applicable_handlers:
-            if self._would_create_loop(event, handler_entry):
-                continue
-            else:
-                assert handler_entry.id is not None
-                filtered_handlers[handler_entry.id] = handler_entry
-                # logger.debug(f'  Found handler {handler_entry.handler_name}#{handler_entry.id[-4:]}()')
+        for key in (event.event_type, '*'):
+            for handler_id in self.handlers_by_key.get(key, ()):
+                handler_entry = self.handlers.get(handler_id)
+                if handler_entry is not None and not self._would_create_loop(event, handler_entry):
+                    assert handler_entry.id is not None
+                    filtered_handlers[handler_entry.id] = handler_entry
 
         return filtered_handlers
 
@@ -2545,16 +2500,12 @@ class EventBus:
             return False
 
         # First check: If handler is another EventBus emit/dispatch method, check if we're forwarding to another bus that it's already been processed by
-        if inspect.ismethod(handler):
-            bound_self = handler.__self__
-            bound_name = handler.__name__
-            if isinstance(bound_self, EventBus) and bound_name in ('emit', 'dispatch'):
-                target_bus = bound_self
-                if target_bus.label in event.event_path:
-                    logger.debug(
-                        f'⚠️ {self} handler {handler_entry.label}({event}) skipped to prevent infinite forwarding loop with {target_bus.label}'
-                    )
-                    return True
+        target_bus = handler.__self__ if inspect.ismethod(handler) and handler.__name__ in ('emit', 'dispatch') else None
+        if isinstance(target_bus, EventBus) and target_bus.label in event.event_path:
+            logger.debug(
+                f'⚠️ {self} handler {handler_entry.label}({event}) skipped to prevent infinite forwarding loop with {target_bus.label}'
+            )
+            return True
 
         # Second check: if this handler already has an in-flight/completed result for this
         # event on this bus, avoid re-entrancy. Rehydrated events can legitimately contain
@@ -2580,11 +2531,7 @@ class EventBus:
 
         # Third check: For non-forwarding handlers, check recursion depth
         # Forwarding handlers (EventBus.emit / EventBus.dispatch) are allowed to forward at any depth
-        is_forwarding_handler = (
-            inspect.ismethod(handler) and isinstance(handler.__self__, EventBus) and handler.__name__ in ('emit', 'dispatch')
-        )
-
-        if not is_forwarding_handler:
+        if not isinstance(target_bus, EventBus):
             # Only check recursion for regular handlers, not forwarding
             recursion_depth = self._handler_dispatched_ancestor(event, handler_id)
             if recursion_depth > self.max_handler_recursion_depth:
@@ -2605,16 +2552,14 @@ class EventBus:
         self, event: BaseEvent[Any], handler_id: str, visited: set[str] | None = None, depth: int = 0
     ) -> int:
         """Check how many times this handler appears in the ancestry chain. Returns the depth count."""
+        if not event.event_parent_id:
+            return depth
         # Prevent infinite recursion in case of circular parent references
         if visited is None:
             visited = set()
         if event.event_id in visited:
             return depth
         visited.add(event.event_id)
-
-        # If this event has no parent, it's a root event - no ancestry to check
-        if not event.event_parent_id:
-            return depth
 
         # Find parent event in any bus's history
         parent_event = None

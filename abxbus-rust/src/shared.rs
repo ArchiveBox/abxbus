@@ -72,20 +72,21 @@ impl EventBus {
             Some(host.clone()),
         );
         let weak = Arc::downgrade(&bus);
+        // Register the receive before exposing the bus. Otherwise even a
+        // synchronous first registration can race the receiver's startup.
+        let mut next = host.request_async(Request::WaitInvocation { timeout: None });
         Self::handler_call_executor().spawn_ok(async move {
             // A pending receive must not keep its own transport alive. Once
             // the last bus is dropped, Writer shuts down and wakes the reader.
             drop(host);
             let calls = Arc::new(Mutex::new(HashMap::<u64, AbortHandle>::new()));
             loop {
+                let delivery = next.await;
                 let Some(bus) = weak.upgrade() else { break };
-                let next = bus
-                    .transport
-                    .as_ref()
-                    .unwrap()
-                    .request_async(Request::WaitInvocation { timeout: None });
+                let host = bus.transport.as_ref().unwrap().clone();
+                next = host.request_async(Request::WaitInvocation { timeout: None });
                 drop(bus);
-                let (invocation_id, handler_id, event) = match next.await {
+                let (invocation_id, handler_id, event) = match delivery {
                     Ok(Reply::SlowWarning { message }) => {
                         eprintln!("{message}");
                         continue;
@@ -105,7 +106,6 @@ impl EventBus {
                     _ => break,
                 };
                 let Some(bus) = weak.upgrade() else { break };
-                let host = bus.transport.as_ref().unwrap().clone();
                 let (handle, registration) = AbortHandle::new_pair();
                 calls.lock().insert(invocation_id, handle);
                 let calls = calls.clone();

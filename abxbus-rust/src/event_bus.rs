@@ -24,7 +24,9 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     base_event::{now_iso, BaseEvent, BaseEventData},
-    dispatch::{should_warn, Dispatch, HandlerDispatch, PendingEventQueue},
+    dispatch::{
+        abxbus_ttl, abxbus_ttl_deadline, should_warn, Dispatch, HandlerDispatch, PendingEventQueue,
+    },
     event_handler::{
         validate_optional_seconds_nonnegative, EventHandler, EventHandlerCallable,
         EventHandlerOptions,
@@ -127,6 +129,18 @@ impl FindRegistration {
         match futures::future::select(self.receiver.next(), timer).await {
             futures::future::Either::Left((result, _)) => result,
             futures::future::Either::Right(_) => None,
+        }
+    }
+}
+
+// The runner borrows the lifetime of the public bus and its clones. Wake
+// it on the last drop so an empty queue can't retain a thread and history.
+struct RunloopOwner(Weak<BusRuntime>);
+
+impl Drop for RunloopOwner {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.upgrade() {
+            runtime.queue_notify.notify(usize::MAX);
         }
     }
 }
@@ -313,6 +327,7 @@ pub struct EventBus {
     // registration here made registering N distinct handlers quadratic.
     handlers: Arc<Mutex<HashMap<String, IndexMap<String, EventHandler>>>>,
     runtime: Arc<BusRuntime>,
+    owner: Option<Arc<RunloopOwner>>,
     bus_serial_lock: Arc<ReentrantLock>,
 }
 
@@ -478,10 +493,7 @@ impl EventBus {
             return true;
         }
 
-        let Some(current_event) = Self::live_instances()
-            .into_iter()
-            .find_map(|bus| bus.runtime.events.lock().get(&current_event_id).cloned())
-        else {
+        let Some(current_event) = Self::event_for_event_id(&current_event_id) else {
             return false;
         };
         let Some(current_inner) = current_event.inner.try_lock() else {
@@ -562,18 +574,34 @@ impl EventBus {
         );
     }
 
-    fn live_instances() -> Vec<Arc<EventBus>> {
+    fn live_instances() -> impl Iterator<Item = Arc<EventBus>> {
+        // Snapshot weak references, never a process-wide set of owners. A
+        // callback or lock wait on one bus must not extend another's life.
         let mut instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
-        instances.retain(|entry| entry.upgrade().is_some());
-        instances.iter().filter_map(Weak::upgrade).collect()
+        instances.retain(|entry| entry.strong_count() != 0);
+        instances
+            .clone()
+            .into_iter()
+            .filter_map(|entry| entry.upgrade())
+    }
+
+    fn buses_on_path(path: &[String]) -> Vec<Self> {
+        let mut buses = Vec::new();
+        for bus in Self::live_instances() {
+            let label = bus.label();
+            if let Some(position) = path.iter().position(|value| *value == label) {
+                // As with the runner, share runtime state but never hold the
+                // caller's Arc past the idle notification that releases it.
+                buses.push((position, (*bus).clone()));
+            }
+        }
+        buses.sort_by_key(|(position, _)| *position);
+        buses.into_iter().map(|(_, bus)| bus).collect()
     }
 
     pub fn live_instance_by_id(eventbus_id: &str) -> Option<Arc<EventBus>> {
-        Self::live_instances()
-            .into_iter()
-            .find(|bus| bus.id == eventbus_id)
+        Self::live_instances().find(|bus| bus.id == eventbus_id)
     }
-
     pub fn event_bus_for_event(event: &Arc<BaseEvent>) -> Option<Arc<EventBus>> {
         let event_id = event.inner.lock().event_id.clone();
         if let Some(current_bus_id) = CURRENT_EVENT_ID.with(|current_event_id| {
@@ -609,18 +637,14 @@ impl EventBus {
             }
         }
 
-        Self::live_instances()
-            .into_iter()
-            .find(|bus| bus.runtime.events.lock().contains_key(event_id))
+        Self::live_instances().find(|bus| bus.runtime.events.lock().contains_key(event_id))
     }
 
     pub fn event_for_event_id(event_id: &str) -> Option<Arc<BaseEvent>> {
         if event_id.is_empty() {
             return None;
         }
-        Self::live_instances()
-            .into_iter()
-            .find_map(|bus| bus.runtime.events.lock().get(event_id).cloned())
+        Self::live_instances().find_map(|bus| bus.runtime.events.lock().get(event_id).cloned())
     }
 
     pub fn new(name: Option<String>) -> Arc<Self> {
@@ -663,6 +687,11 @@ impl EventBus {
         options: EventBusOptions,
         enforce_unique_name: bool,
     ) -> Arc<Self> {
+        // A host may emit immediately after attaching. Worker creation is
+        // connection setup, not time spent executing the first callback.
+        if !enforce_unique_name {
+            Self::handler_call_executor();
+        }
         Self::new_with_options_and_loop(
             name,
             options,
@@ -707,13 +736,13 @@ impl EventBus {
         );
 
         let mut instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
-        instances.retain(|entry| entry.upgrade().is_some());
+        instances.retain(|entry| entry.strong_count() != 0);
         let resolved_name = if enforce_unique_name {
             Self::resolve_unique_name(&requested_name, &id, &instances)
         } else {
             requested_name
         };
-        let bus = Arc::new(Self {
+        let mut bus = Arc::new(Self {
             #[cfg(all(unix, feature = "tachyon"))]
             transport,
             name: resolved_name,
@@ -731,6 +760,7 @@ impl EventBus {
             max_handler_recursion_depth: options.max_handler_recursion_depth,
             locks: Arc::new(LockManager::default()),
             handlers: Arc::new(Mutex::new(HashMap::new())),
+            owner: None,
             runtime: Arc::new(BusRuntime {
                 host_callbacks: !native,
                 queue: Mutex::default(),
@@ -756,6 +786,8 @@ impl EventBus {
             }),
             bus_serial_lock: Arc::new(ReentrantLock::default()),
         });
+        let owner = Arc::new(RunloopOwner(Arc::downgrade(&bus.runtime)));
+        Arc::get_mut(&mut bus).unwrap().owner = Some(owner);
         instances.push(Arc::downgrade(&bus));
         drop(instances);
         bus
@@ -784,26 +816,18 @@ impl EventBus {
 
     fn unregister_instance(&self) {
         let mut instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
-        let self_ptr = self as *const Self;
-        instances.retain(|entry| {
-            entry
-                .upgrade()
-                .is_some_and(|bus| !std::ptr::eq(Arc::as_ptr(&bus), self_ptr))
-        });
+        instances.retain(|entry| entry.strong_count() != 0 && !std::ptr::eq(entry.as_ptr(), self));
     }
 
     pub fn all_instances_contains(bus: &Arc<Self>) -> bool {
-        let mut instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
-        instances.retain(|entry| entry.upgrade().is_some());
+        let instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
         instances
             .iter()
-            .filter_map(Weak::upgrade)
-            .any(|entry| Arc::ptr_eq(&entry, bus))
+            .any(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(bus)))
     }
-
     pub fn all_instances_len() -> usize {
         let mut instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
-        instances.retain(|entry| entry.upgrade().is_some());
+        instances.retain(|entry| entry.strong_count() != 0);
         instances.len()
     }
 
@@ -813,7 +837,8 @@ impl EventBus {
         }
     }
 
-    fn start_loop(bus: Self) {
+    fn start_loop(mut bus: Self) {
+        let owner = Arc::downgrade(&bus.owner.take().expect("bus owner"));
         thread::spawn(move || {
             block_on(async move {
                 loop {
@@ -864,7 +889,7 @@ impl EventBus {
                         continue;
                     }
 
-                    if bus.runtime.runloop.lock().destroyed() {
+                    if bus.runtime.runloop.lock().destroyed() || owner.strong_count() == 0 {
                         break;
                     }
                     listener.await;
@@ -2128,29 +2153,11 @@ impl EventBus {
             return;
         }
 
-        let live_buses: Vec<Arc<EventBus>> = {
-            let mut instances = ALL_INSTANCES.get_or_init(|| Mutex::new(Vec::new())).lock();
-            instances.retain(|entry| entry.upgrade().is_some());
-            instances.iter().filter_map(Weak::upgrade).collect()
-        };
-
-        let mut ordered = Vec::new();
-        for label in event_path {
-            for bus in &live_buses {
-                if bus.label() == label
-                    && !ordered
-                        .iter()
-                        .any(|entry: &Arc<EventBus>| Arc::ptr_eq(entry, bus))
-                {
-                    ordered.push(bus.clone());
-                }
-            }
-        }
-
-        for bus in ordered {
-            let initiating = initiating_bus
+        let initiating_runtime = initiating_bus.map(|bus| bus.runtime.clone());
+        for bus in Self::buses_on_path(&event_path) {
+            let initiating = initiating_runtime
                 .as_ref()
-                .is_some_and(|initiating| Arc::ptr_eq(&bus, initiating));
+                .is_some_and(|runtime| Arc::ptr_eq(&bus.runtime, runtime));
             let shared = !initiating
                 && initiating_event_lock
                     .as_ref()
@@ -2380,12 +2387,6 @@ impl EventBus {
         )
     }
 
-    fn completed_event_age_seconds(event: &Arc<BaseEvent>) -> Option<f64> {
-        let inner = event.inner.lock();
-        let completed_at = Self::completed_at_epoch_seconds(&inner)?;
-        Some((Self::now_epoch_seconds() - completed_at).max(0.0))
-    }
-
     #[doc(hidden)]
     pub fn update_handler(
         &self,
@@ -2494,39 +2495,37 @@ impl EventBus {
         Ok(())
     }
 
-    fn resolve_event_ttl(&self, event: &BaseEventData) -> Option<f64> {
-        event.event_ttl.or_else(|| {
+    fn resolve_event_ttl(&self, event: &BaseEventData) -> f64 {
+        abxbus_ttl(
+            f64::NAN,
+            event.event_ttl.unwrap_or(f64::NAN),
             self.runtime
                 .shared_ttl
                 .lock()
                 .map_or(self.event_ttl, |v| v.0)
-        })
+                .unwrap_or(f64::NAN),
+        )
     }
 
     fn completed_event_expired_for_history(&self, event: &Arc<BaseEvent>) -> bool {
         let inner = event.inner.lock();
-        let Some(event_ttl) = self.resolve_event_ttl(&inner).filter(|ttl| *ttl >= 0.0) else {
-            return false;
-        };
-        let Some(completed_at) = Self::completed_at_epoch_seconds(&inner) else {
-            return false;
-        };
-        event_ttl == 0.0 || Self::now_epoch_seconds() >= completed_at + event_ttl
+        let ttl = self.resolve_event_ttl(&inner);
+        ttl.is_finite()
+            && Self::completed_at_epoch_seconds(&inner)
+                .is_some_and(|stamp| abxbus_ttl_deadline(stamp, ttl) <= Self::now_epoch_seconds())
     }
 
-    fn resolve_event_result_ttl(&self, event: &BaseEventData, result: &EventResult) -> Option<f64> {
-        result
-            .handler
-            .handler_result_ttl
-            .or(event.event_result_ttl)
-            .or_else(|| {
-                self.runtime
-                    .shared_ttl
-                    .lock()
-                    .map_or(self.event_result_ttl, |v| v.1)
-            })
+    fn resolve_event_result_ttl(&self, event: &BaseEventData, result: &EventResult) -> f64 {
+        abxbus_ttl(
+            result.handler.handler_result_ttl.unwrap_or(f64::NAN),
+            event.event_result_ttl.unwrap_or(f64::NAN),
+            self.runtime
+                .shared_ttl
+                .lock()
+                .map_or(self.event_result_ttl, |v| v.1)
+                .unwrap_or(f64::NAN),
+        )
     }
-
     fn untrack_event_ttl_deadline(&self, event_id: &str) {
         self.runtime
             .ttl_deadlines
@@ -2536,27 +2535,20 @@ impl EventBus {
 
     fn earliest_ttl_deadline(&self, event: &Arc<BaseEvent>) -> Option<f64> {
         let inner = event.inner.lock();
-        let mut best_ttl = self.resolve_event_ttl(&inner).filter(|ttl| *ttl >= 0.0);
-        for result in inner.event_results.values() {
-            if result.handler.eventbus_id != self.id {
-                continue;
-            }
-            let Some(result_ttl) = self
-                .resolve_event_result_ttl(&inner, result)
-                .filter(|ttl| *ttl >= 0.0)
-            else {
-                continue;
-            };
-            best_ttl = Some(best_ttl.map_or(result_ttl, |best| best.min(result_ttl)));
+        let best = inner
+            .event_results
+            .values()
+            .filter(|result| result.handler.eventbus_id == self.id)
+            .map(|result| self.resolve_event_result_ttl(&inner, result))
+            .fold(self.resolve_event_ttl(&inner), f64::min);
+        if !best.is_finite() {
+            return None;
         }
-        let best_ttl = best_ttl?;
-        let completed_at = Self::completed_at_epoch_seconds(&inner)?;
-        if best_ttl == 0.0 {
-            return Some(0.0);
-        }
-        Some(completed_at + best_ttl)
+        Some(abxbus_ttl_deadline(
+            Self::completed_at_epoch_seconds(&inner)?,
+            best,
+        ))
     }
-
     fn track_event_ttl_deadline(&self, event: &Arc<BaseEvent>) {
         let event_id = event.inner.lock().event_id.clone();
         let Some(deadline) = self.earliest_ttl_deadline(event) else {
@@ -2616,12 +2608,10 @@ impl EventBus {
             if data.event_status != EventStatus::Completed {
                 continue;
             }
-            if self.resolve_event_ttl(&data).is_some_and(|ttl| ttl >= 0.0)
+            if self.resolve_event_ttl(&data).is_finite()
                 || data.event_results.values().any(|result| {
                     result.handler.eventbus_id == self.id
-                        && self
-                            .resolve_event_result_ttl(&data, result)
-                            .is_some_and(|ttl| ttl >= 0.0)
+                        && self.resolve_event_result_ttl(&data, result).is_finite()
                 })
             {
                 drop(data);
@@ -2656,10 +2646,10 @@ impl EventBus {
             let Some(event) = self.runtime.events.lock().get(&id).cloned() else {
                 continue;
             };
-            let Some(age_seconds) = Self::completed_event_age_seconds(&event) else {
+            let mut inner = event.inner.lock();
+            let Some(stamp) = Self::completed_at_epoch_seconds(&inner) else {
                 continue;
             };
-            let mut inner = event.inner.lock();
             let event_id = inner.event_id.clone();
             let result_ids: Vec<String> = inner
                 .event_results
@@ -2668,8 +2658,8 @@ impl EventBus {
                     if result.handler.eventbus_id != self.id {
                         return None;
                     }
-                    let result_ttl = self.resolve_event_result_ttl(&inner, result)?;
-                    (result_ttl >= 0.0 && age_seconds >= result_ttl).then(|| result_id.clone())
+                    let ttl = self.resolve_event_result_ttl(&inner, result);
+                    (abxbus_ttl_deadline(stamp, ttl) <= now).then(|| result_id.clone())
                 })
                 .collect();
             if !result_ids.is_empty() {
@@ -2686,7 +2676,7 @@ impl EventBus {
             }
             let event_ttl = self.resolve_event_ttl(&inner);
             drop(inner);
-            if event_ttl.is_none_or(|ttl| ttl < 0.0 || age_seconds < ttl) {
+            if abxbus_ttl_deadline(stamp, event_ttl) > now {
                 self.track_event_ttl_deadline(&event);
                 continue;
             }
@@ -3267,20 +3257,7 @@ impl EventBus {
         let start = Instant::now();
         loop {
             let event_path = event.inner.lock().event_path.clone();
-            let live_buses = Self::live_instances();
-            let mut attached_buses = Vec::new();
-            for label in &event_path {
-                for bus in &live_buses {
-                    if bus.label() == *label
-                        && !attached_buses
-                            .iter()
-                            .any(|entry: &Arc<EventBus>| Arc::ptr_eq(entry, bus))
-                    {
-                        attached_buses.push(bus.clone());
-                    }
-                }
-            }
-
+            let attached_buses = Self::buses_on_path(&event_path);
             // Subscribe before checking state so a runner clearing its final
             // active/processing marker cannot leave us asleep after its notify.
             let listeners: Vec<_> = attached_buses
@@ -3804,9 +3781,7 @@ impl EventBus {
             return depth;
         };
 
-        let parent_event = Self::live_instances()
-            .into_iter()
-            .find_map(|bus| bus.runtime.events.lock().get(&parent_id).cloned());
+        let parent_event = Self::event_for_event_id(&parent_id);
         let Some(parent_event) = parent_event else {
             return depth;
         };

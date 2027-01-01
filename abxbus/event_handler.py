@@ -120,7 +120,9 @@ HANDLER_ID_NAMESPACE: UUID = uuid5(NAMESPACE_DNS, 'abxbus-handler')
 
 
 def _format_handler_source_path(path: str, line_no: int | None = None) -> str:
-    normalized = _core.handler_source_path(path) or str(Path(path).expanduser().resolve())
+    if display := _core.handler_source_path(path, line_no):
+        return display
+    normalized = str(Path(path).expanduser().resolve())
     home = os.environ.get('HOME') if os.name == 'posix' else None
     home = (home.rstrip('/') if home else None) or os.path.expanduser('~')
     if normalized == home:
@@ -149,6 +151,10 @@ def _defined_class_method_name(target: Callable[..., Any]) -> str | None:
 
 def _get_callable_handler_file_path(handler: Callable[..., Any]) -> str | None:
     """Best-effort source location for a handler callable."""
+    if inspect.isfunction(handler) and not hasattr(handler, '__wrapped__'):
+        code = handler.__code__
+        if code.co_filename.strip():
+            return _format_handler_source_path(code.co_filename, code.co_firstlineno)
     target: Any = handler.__func__ if inspect.ismethod(handler) else handler
     if hasattr(target, '__wrapped__'):
         target = inspect.unwrap(target)
@@ -295,7 +301,7 @@ class EventHandler(BaseModel):
             normalized_input = normalized_value.isoformat().replace('+00:00', 'Z')
             return monotonic_datetime(normalized_input)
         if value is None:
-            return monotonic_datetime()
+            return _core.monotonic_datetime()
         return monotonic_datetime(str(value))
 
     @property
@@ -338,7 +344,10 @@ class EventHandler(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         if not self.id:
-            self.id = self.compute_handler_id()
+            # This is a derived field, not a user edit. Populate the already
+            # validated model without invoking assignment hooks for TTL edits.
+            object.__setattr__(self, 'id', self.compute_handler_id())
+            self.__pydantic_fields_set__.add('id')
 
     @property
     def _handler_async(self) -> NormalizedEventHandlerCallable[Any] | None:

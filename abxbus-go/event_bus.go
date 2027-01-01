@@ -675,154 +675,66 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 
 func (b *EventBus) Dispatch(event *BaseEvent) *BaseEvent { return b.Emit(event) }
 
-func (b *EventBus) completedEventAgeSeconds(event *BaseEvent) (float64, bool) {
-	event.mu.Lock()
-	status := event.EventStatus
-	completedAtValue := event.EventCompletedAt
-	event.mu.Unlock()
-	if status != "completed" || completedAtValue == nil {
-		return 0, false
+// Read under event.mu so the status and timestamp refer to one completion.
+func completedEventEpochSeconds(event *BaseEvent) float64 {
+	if event.EventStatus != "completed" || event.EventCompletedAt == nil {
+		return math.NaN()
 	}
-	completedAt, err := time.Parse(time.RFC3339Nano, *completedAtValue)
+	stamp, err := time.Parse(time.RFC3339Nano, *event.EventCompletedAt)
 	if err != nil {
-		return 0, false
+		return math.NaN()
 	}
-	age := time.Since(completedAt).Seconds()
-	if age < 0 {
-		age = 0
-	}
-	return age, true
-}
-
-func (b *EventBus) resolveEventTTL(event *BaseEvent) *float64 {
-	if event.EventTTL != nil {
-		return event.EventTTL
-	}
-	return b.EventTTL
+	return float64(stamp.UnixNano()) / float64(time.Second)
 }
 
 func (b *EventBus) completedEventExpiredForHistory(event *BaseEvent) bool {
 	event.mu.Lock()
 	defer event.mu.Unlock()
-	eventTTL := b.resolveEventTTL(event)
-	if eventTTL == nil || *eventTTL < 0 || event.EventStatus != "completed" || event.EventCompletedAt == nil {
-		return false
-	}
-	if *eventTTL == 0 {
-		return true
-	}
-	completedAt, err := time.Parse(time.RFC3339Nano, *event.EventCompletedAt)
-	return err == nil && !completedAt.Add(time.Duration(*eventTTL*float64(time.Second))).After(time.Now())
+	ttl := resolveTTL(nil, event.EventTTL, b.EventTTL)
+	return !math.IsInf(ttl, 1) && ttlDeadline(completedEventEpochSeconds(event), ttl) <= float64(time.Now().UnixNano())/float64(time.Second)
 }
 
-func (b *EventBus) resolveEventResultTTL(event *BaseEvent, result *EventResult) *float64 {
+func (b *EventBus) resolveEventResultTTL(event *BaseEvent, result *EventResult) float64 {
+	handler := result.HandlerResultTTL
 	if result.Handler != nil && result.Handler.HandlerResultTTL != nil {
-		return result.Handler.HandlerResultTTL
+		handler = result.Handler.HandlerResultTTL
 	}
-	if result.HandlerResultTTL != nil {
-		return result.HandlerResultTTL
-	}
-	if event.EventResultTTL != nil {
-		return event.EventResultTTL
-	}
-	return b.EventResultTTL
+	return resolveTTL(handler, event.EventResultTTL, b.EventResultTTL)
 }
-
 func (b *EventBus) untrackEventTTLDeadline(eventID string) {
 	b.locks.eventCall("abxbus_untrack_ttl", eventID)
 }
 
-func (b *EventBus) earliestTTLDeadline(event *BaseEvent) *float64 {
-	event.mu.Lock()
-	if event.EventStatus != "completed" || event.EventCompletedAt == nil {
-		event.mu.Unlock()
-		return nil
-	}
-	completedAtValue := *event.EventCompletedAt
-	bestTTL := event.EventTTL
-	if bestTTL == nil {
-		bestTTL = b.EventTTL
-	}
-	eventResultTTL := event.EventResultTTL
-	results := make([]*EventResult, 0, len(event.EventResults))
-	for _, result := range event.EventResults {
-		results = append(results, result)
-	}
-	event.mu.Unlock()
-	best := (*float64)(nil)
-	if bestTTL != nil && *bestTTL >= 0 {
-		value := *bestTTL
-		best = &value
-	}
-	for _, result := range results {
-		if result == nil || result.EventBusID != b.ID {
-			continue
-		}
-		resultTTL := result.HandlerResultTTL
-		if result.Handler != nil && result.Handler.HandlerResultTTL != nil {
-			resultTTL = result.Handler.HandlerResultTTL
-		}
-		if resultTTL == nil {
-			resultTTL = eventResultTTL
-		}
-		if resultTTL == nil {
-			resultTTL = b.EventResultTTL
-		}
-		if resultTTL == nil || *resultTTL < 0 {
-			continue
-		}
-		if best == nil || *resultTTL < *best {
-			value := *resultTTL
-			best = &value
-		}
-	}
-	if best == nil {
-		return nil
-	}
-	completedAt, err := time.Parse(time.RFC3339Nano, completedAtValue)
-	if err != nil {
-		return nil
-	}
-	if *best == 0 {
-		zero := 0.0
-		return &zero
-	}
-	deadlineFloat := float64(completedAt.UnixNano())/float64(time.Second) + *best
-	return &deadlineFloat
-}
-
 func (b *EventBus) trackEventTTLDeadline(event *BaseEvent) {
 	event.mu.Lock()
-	eventID := event.EventID
-	event.mu.Unlock()
-	deadline := b.earliestTTLDeadline(event)
-	if deadline == nil {
-		b.untrackEventTTLDeadline(eventID)
-		return
+	defer event.mu.Unlock()
+	best := resolveTTL(nil, event.EventTTL, b.EventTTL)
+	for _, result := range event.EventResults {
+		if result != nil && result.EventBusID == b.ID {
+			best = min(best, b.resolveEventResultTTL(event, result))
+		}
 	}
-	b.locks.eventCall("abxbus_track_ttl", eventID, math.Float64bits(*deadline))
+	if !math.IsInf(best, 1) {
+		deadline := ttlDeadline(completedEventEpochSeconds(event), best)
+		if !math.IsInf(deadline, 1) {
+			b.locks.eventCall("abxbus_track_ttl", event.EventID, math.Float64bits(deadline))
+			return
+		}
+	}
+	b.untrackEventTTLDeadline(event.EventID)
 }
 
 func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
-	// TTL fields are writable directly. Only retained results can be
-	// affected by a handler edit, including one made after Off().
-	// Looking through registered handlers misses those and makes Emit
-	// proportional to fanout even before any handler has run.
+	// Public fields can change after completion. Don't walk registrations
+	// or allocate a second list of results just to inspect retained objects.
 	for _, event := range b.EventHistory.Values() {
 		event.mu.Lock()
-		completed := event.EventStatus == "completed"
-		active := false
-		if completed {
-			ttl := b.resolveEventTTL(event)
-			active = ttl != nil && *ttl >= 0
-			if !active {
-				for _, result := range event.EventResults {
-					if result != nil && result.EventBusID == b.ID {
-						if ttl := b.resolveEventResultTTL(event, result); ttl != nil && *ttl >= 0 {
-							active = true
-							break
-						}
-					}
+		active := event.EventStatus == "completed" && (event.EventTTL != nil || b.EventTTL != nil || event.EventResultTTL != nil || b.EventResultTTL != nil)
+		if !active && event.EventStatus == "completed" {
+			for _, result := range event.EventResults {
+				if result != nil && result.EventBusID == b.ID && (result.HandlerResultTTL != nil || (result.Handler != nil && result.Handler.HandlerResultTTL != nil)) {
+					active = true
+					break
 				}
 			}
 		}
@@ -832,7 +744,6 @@ func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
 		}
 	}
 }
-
 func (b *EventBus) trimEventHistory(includeTTL bool) {
 	if b.EventHistory.MaxHistorySize != nil && (*b.EventHistory.MaxHistorySize == 0 || b.EventHistory.MaxHistoryDrop) {
 		b.EventHistory.TrimEventHistory(nil)
@@ -855,30 +766,20 @@ func (b *EventBus) trimEventHistory(includeTTL bool) {
 		if event == nil {
 			continue
 		}
-		ageSeconds, ok := b.completedEventAgeSeconds(event)
-		if !ok {
+		event.mu.Lock()
+		completed := completedEventEpochSeconds(event)
+		if math.IsNaN(completed) {
+			event.mu.Unlock()
 			continue
 		}
-		event.mu.Lock()
 		for resultID, result := range event.EventResults {
-			if result == nil || result.EventBusID != b.ID {
-				continue
+			if result != nil && result.EventBusID == b.ID && ttlDeadline(completed, b.resolveEventResultTTL(event, result)) <= now {
+				delete(event.EventResults, resultID)
 			}
-			resultTTL := b.resolveEventResultTTL(event, result)
-			if resultTTL == nil || *resultTTL < 0 || ageSeconds < *resultTTL {
-				continue
-			}
-			delete(event.EventResults, resultID)
 		}
+		deadline := ttlDeadline(completed, resolveTTL(nil, event.EventTTL, b.EventTTL))
 		event.mu.Unlock()
-		event.mu.Lock()
-		var eventTTLValue *float64
-		if eventTTL := b.resolveEventTTL(event); eventTTL != nil {
-			value := *eventTTL
-			eventTTLValue = &value
-		}
-		event.mu.Unlock()
-		if eventTTLValue == nil || *eventTTLValue < 0 || ageSeconds < *eventTTLValue {
+		if deadline > now {
 			b.trackEventTTLDeadline(event)
 			continue
 		}

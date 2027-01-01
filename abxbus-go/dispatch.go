@@ -157,6 +157,30 @@ func flag(value bool) uint64 {
 	return 0
 }
 
+func resolveTTL(handler, event, bus *float64) float64 {
+	// No metadata to pass across the WASM boundary in the common case.
+	if handler == nil && event == nil && bus == nil {
+		return math.Inf(1)
+	}
+	seconds := func(value *float64) uint64 {
+		if value == nil {
+			return math.Float64bits(math.NaN())
+		}
+		return math.Float64bits(*value)
+	}
+	wasmMemory.Lock()
+	result := lockCall("abxbus_ttl", seconds(handler), seconds(event), seconds(bus))
+	wasmMemory.Unlock()
+	return math.Float64frombits(result)
+}
+
+func ttlDeadline(completed, ttl float64) float64 {
+	wasmMemory.Lock()
+	result := lockCall("abxbus_ttl_deadline", math.Float64bits(completed), math.Float64bits(ttl))
+	wasmMemory.Unlock()
+	return math.Float64frombits(result)
+}
+
 func handlerTimeout(handler, defaultTimeout, event *float64) *float64 {
 	seconds := func(value *float64) uint64 {
 		if value == nil {

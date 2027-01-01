@@ -455,68 +455,35 @@ export class EventBus {
     }
   }
 
-  private _completedEventAgeSeconds(event: BaseEvent): number | null {
-    const completed_at = this._completedEventDeadlineBaseMs(event)
-    if (completed_at === null) {
-      return null
-    }
-    return Math.max(0, (Date.now() - completed_at) / 1000)
+  private _completedEventEpochSeconds(event: BaseEvent): number {
+    if (event.event_status !== 'completed' || !event.event_completed_at) return NaN
+    return Date.parse(event.event_completed_at) / 1000
   }
 
-  private _completedEventDeadlineBaseMs(event: BaseEvent): number | null {
-    if (event.event_status !== 'completed' || !event.event_completed_at) {
-      return null
-    }
-    const completed_at = Date.parse(event.event_completed_at)
-    return Number.isNaN(completed_at) ? null : completed_at
-  }
-
-  private _resolveEventTTL(event: BaseEvent): number | null {
-    return event.event_ttl ?? this.event_ttl
+  private _resolveEventTTL(event: BaseEvent): number {
+    return core.abxbus_ttl(NaN, event.event_ttl ?? NaN, this.event_ttl ?? NaN)
   }
 
   private _isCompletedEventExpiredForHistory(event: BaseEvent): boolean {
-    const completed_at = this._completedEventDeadlineBaseMs(event)
-    const event_ttl = this._resolveEventTTL(event)
-    return (
-      completed_at !== null && event_ttl !== null && event_ttl >= 0 && (event_ttl === 0 || completed_at + event_ttl * 1000 <= Date.now())
-    )
+    return core.abxbus_ttl_deadline(this._completedEventEpochSeconds(event), this._resolveEventTTL(event)) <= Date.now() / 1000
   }
 
-  private _resolveEventResultTTL(event: BaseEvent, result: EventResult): number | null {
-    return result.handler.handler_result_ttl ?? event.event_result_ttl ?? this.event_result_ttl
+  private _resolveEventResultTTL(event: BaseEvent, result: EventResult): number {
+    return core.abxbus_ttl(result.handler.handler_result_ttl ?? NaN, event.event_result_ttl ?? NaN, this.event_result_ttl ?? NaN)
   }
-
   private _untrackEventTTLDeadline(event_id: string): void {
     this.locks._trackTTL(event_id, null)
   }
 
   private _earliestTTLDeadline(event: BaseEvent): number | null {
-    let best_ttl = this._resolveEventTTL(event)
-    if (best_ttl !== null && best_ttl < 0) {
-      best_ttl = null
-    }
+    let best = this._resolveEventTTL(event)
     for (const result of event.event_results.values()) {
-      if (result.eventbus_id !== this.id) {
-        continue
-      }
-      const result_ttl = this._resolveEventResultTTL(event, result)
-      if (result_ttl === null || result_ttl < 0) {
-        continue
-      }
-      best_ttl = best_ttl === null ? result_ttl : Math.min(best_ttl, result_ttl)
+      if (result.eventbus_id === this.id) best = Math.min(best, this._resolveEventResultTTL(event, result))
     }
-    if (best_ttl === null) {
-      return null
-    }
-    const completed_at = this._completedEventDeadlineBaseMs(event)
-    if (completed_at === null) return null
-    if (best_ttl === 0) {
-      return 0
-    }
-    return completed_at + best_ttl * 1000
+    if (!Number.isFinite(best)) return null
+    const deadline = core.abxbus_ttl_deadline(this._completedEventEpochSeconds(event), best)
+    return Number.isFinite(deadline) ? deadline : null
   }
-
   private _trackEventTTLDeadline(event: BaseEvent): void {
     this.locks._trackTTL(event.event_id, this._earliestTTLDeadline(event))
   }
@@ -565,28 +532,27 @@ export class EventBus {
         if (event.event_status === 'completed') this._trackEventTTLDeadline(event)
       }
     }
-    const now = Date.now()
+    const now = Date.now() / 1000
     for (;;) {
       const event_id = this.locks._popDue(now)
       if (event_id === null) break
       const event = this.event_history.get(event_id)
       if (!event) continue
-      const age_seconds = this._completedEventAgeSeconds(event)
-      if (age_seconds === null) continue
-
+      const completed = this._completedEventEpochSeconds(event)
+      if (!Number.isFinite(completed)) continue
       for (const [result_id, result] of Array.from(event.event_results.entries())) {
         if (result.eventbus_id !== this.id) {
           continue
         }
         const result_ttl = this._resolveEventResultTTL(event, result)
-        if (result_ttl === null || result_ttl < 0 || age_seconds < result_ttl) {
+        if (core.abxbus_ttl_deadline(completed, result_ttl) > now) {
           continue
         }
         event.event_results.delete(result_id)
       }
 
       const event_ttl = this._resolveEventTTL(event)
-      if (event_ttl === null || event_ttl < 0 || age_seconds < event_ttl) {
+      if (core.abxbus_ttl_deadline(completed, event_ttl) > now) {
         this._trackEventTTLDeadline(event)
         continue
       }

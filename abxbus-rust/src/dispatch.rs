@@ -43,6 +43,39 @@ impl Runloop {
     }
 }
 
+// The three levels are nullable, but a negative override explicitly
+// disables expiry. Resolve inheritance before interpreting that value.
+// Infinity is the identity for min() when selecting the next deadline.
+#[no_mangle]
+pub extern "C" fn abxbus_ttl(handler: f64, event: f64, bus: f64) -> f64 {
+    let ttl = if !handler.is_nan() {
+        handler
+    } else if !event.is_nan() {
+        event
+    } else {
+        bus
+    };
+    if ttl >= 0.0 {
+        ttl
+    } else {
+        f64::INFINITY
+    }
+}
+
+// Compare the same absolute timestamp that was queued. Subtracting two
+// epoch times can round the age below the TTL and requeue a due entry
+// forever. Zero expires immediately, even with a future completion stamp.
+#[no_mangle]
+pub extern "C" fn abxbus_ttl_deadline(completed: f64, ttl: f64) -> f64 {
+    if !completed.is_finite() {
+        f64::INFINITY
+    } else if ttl == 0.0 {
+        0.0
+    } else {
+        completed + ttl
+    }
+}
+
 // Updating a TTL must remove its previous deadline even when it is years
 // away. Keep both indexes under one owner so rescheduling and expiry are
 // atomic, and break equal deadlines in registration order.

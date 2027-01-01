@@ -395,7 +395,30 @@ mod _core {
     }
 
     #[pyfunction]
-    fn handler_source_path(path: &str) -> Option<String> {
+    #[pyo3(signature = (path, line))]
+    fn handler_source_path(path: &str, line: Option<i64>) -> Option<String> {
+        use std::fmt::Write;
+        let mut display = resolved_path(path)?;
+        // HOME can change after registration. Resolve it and the source on
+        // each call; only the final display string crosses into Python.
+        let home = std::env::var("HOME").ok()?;
+        let home = home.trim_end_matches('/');
+        if home.is_empty() {
+            return None;
+        }
+        if display
+            .strip_prefix(home)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        {
+            display.replace_range(..home.len(), "~");
+        }
+        if let Some(line) = line.filter(|n| *n != 0) {
+            write!(&mut display, ":{line}").ok()?;
+        }
+        Some(display)
+    }
+
+    fn resolved_path(path: &str) -> Option<String> {
         // Use the OS resolver for real source files. Generated code and
         // missing files still need Python's non-strict path semantics.
         #[cfg(unix)]
@@ -461,6 +484,21 @@ mod _core {
         fn changed(&mut self, event: Option<f64>, result: Option<f64>) -> bool {
             self.0.changed(event, result)
         }
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (handler, event, bus))]
+    fn ttl(handler: Option<f64>, event: Option<f64>, bus: Option<f64>) -> f64 {
+        abxbus::dispatch::abxbus_ttl(
+            handler.unwrap_or(f64::NAN),
+            event.unwrap_or(f64::NAN),
+            bus.unwrap_or(f64::NAN),
+        )
+    }
+
+    #[pyfunction]
+    fn ttl_deadline(completed: f64, ttl: f64) -> f64 {
+        abxbus::dispatch::abxbus_ttl_deadline(completed, ttl)
     }
 
     #[pyfunction]

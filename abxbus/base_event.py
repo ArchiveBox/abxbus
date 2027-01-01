@@ -3,7 +3,7 @@ import contextvars
 import inspect
 import logging
 import os
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Literal, Self, TypeAlias, cast
@@ -1448,7 +1448,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
 
     def _create_pending_handler_results(
         self,
-        handlers: dict[PythonIdStr, EventHandler | ContravariantEventHandlerCallable[Any]],
+        handlers: Mapping[PythonIdStr, EventHandler | ContravariantEventHandlerCallable[Any]],
         *,
         eventbus: 'EventBus | None' = None,
         timeout: float | None = None,
@@ -1529,14 +1529,13 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         if not applicable_handlers:
             return
 
-        pending_handler_map: dict[PythonIdStr, EventHandler | ContravariantEventHandlerCallable[Any]] = dict(applicable_handlers)
         resolved_event_timeout = (
             timeout if timeout is not None else (self.event_timeout if self.event_timeout is not None else eventbus.event_timeout)
         )
         if resolved_event_timeout is not None and resolved_event_timeout <= 0:
             resolved_event_timeout = None
         pending_results = self._create_pending_handler_results(
-            pending_handler_map,
+            applicable_handlers,
             eventbus=eventbus,
             timeout=resolved_event_timeout,
         )
