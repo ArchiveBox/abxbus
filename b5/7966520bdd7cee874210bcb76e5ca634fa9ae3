@@ -1,0 +1,25 @@
+abxbus/event_bus.py
+  s_13875c652141e9::t_5db0cafb0b5ea0 2578,2585
+  s_13875c652141e9::t_e828e0ae951106 2030-2035,2157-2158
+abxbus-go/event_bus.go
+  s_13875c652141e9::t_8b41a7b30c103c 17,1368-1371,1373-1374,1585-1588,1590-1594,1596
+abxbus/base_event.py
+  s_13875c652141e9::t_5db0cafb0b5ea0 573,591-595,693-706,736
+  s_13875c652141e9::t_e828e0ae951106 1061-1063,1067,1109,1112,1402-1403
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b57966520bdd7cee874210bcb76e5ca634fa9ae3",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
