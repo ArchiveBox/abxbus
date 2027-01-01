@@ -128,6 +128,9 @@ impl HandlerDispatch {
     pub fn start(&self) -> Dispatch {
         match (self.total, self.parallel, self.first) {
             (0, _, _) => Dispatch::Complete,
+            // No sibling can run concurrently or win a race. The host still
+            // uses the event's actual lock mode and handler execution context.
+            (1, _, _) => Dispatch::Invoke(0),
             (_, false, _) => Dispatch::Invoke(0),
             (_, true, true) => Dispatch::Race,
             (_, true, false) => Dispatch::Parallel,

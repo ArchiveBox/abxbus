@@ -1423,7 +1423,7 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	if action >= 0 {
 		for action >= 0 {
 			i := action
-			if err := runSingleHandler(ctx, bus, e, handlers[i], results[i], signalFirstHandlerStarted); err != nil {
+			if err := runSingleHandler(ctx, bus, e, handlers[i], results[i], signalFirstHandlerStarted, false); err != nil {
 				return err
 			}
 			action = finishDispatch(id, first, results[i])
@@ -1450,9 +1450,21 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	}
 	outcomes := make(chan outcome, len(handlers))
 	for i, h := range handlers {
+		result := results[i]
+		// Race issues all starts before accepting a winner. Claim the result
+		// now: a goroutine that has not yet been scheduled must still enter
+		// its callback, even if a sibling returns synchronously.
+		if action == dispatchRace {
+			if !result.markStarted() {
+				outcomes <- outcome{result, nil}
+				signalFirstHandlerStarted()
+				continue
+			}
+			bus.notifyEventResultChange(e, result, "started")
+			signalFirstHandlerStarted()
+		}
 		go func() {
-			result := results[i]
-			outcomes <- outcome{result, runSingleHandler(runCtx, bus, e, h, result, signalFirstHandlerStarted)}
+			outcomes <- outcome{result, runSingleHandler(runCtx, bus, e, h, result, signalFirstHandlerStarted, action == dispatchRace)}
 		}()
 	}
 	var firstError error
@@ -1501,18 +1513,16 @@ func (e *BaseEvent) cancelRemainingHandlers(bus *EventBus, results []*EventResul
 	}
 }
 
-func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, handler *EventHandler, result *EventResult, signalFirstHandlerStarted func()) error {
-	if !result.markStarted() {
-		if signalFirstHandlerStarted != nil {
+func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, handler *EventHandler, result *EventResult, signalFirstHandlerStarted func(), started bool) error {
+	if !started {
+		if !result.markStarted() {
 			signalFirstHandlerStarted()
+			return nil
 		}
-		return nil
-	}
-	defer result.releaseQueueJumpPauses()
-	bus.notifyEventResultChange(event, result, "started")
-	if signalFirstHandlerStarted != nil {
+		bus.notifyEventResultChange(event, result, "started")
 		signalFirstHandlerStarted()
 	}
+	defer result.releaseQueueJumpPauses()
 	ctx2 := ctx
 	if event.dispatchCtx != nil {
 		ctx2 = mergeHandlerContext(ctx, event.dispatchCtx)
@@ -1540,7 +1550,9 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 		resolved_handler_timeout = resolved_event_timeout
 		handler_timeout_from_event_timeout = true
 	}
+	result.mu.Lock()
 	result.HandlerTimeout = resolved_handler_timeout
+	result.mu.Unlock()
 	resolved_handler_slow_timeout := handler.HandlerSlowTimeout
 	if resolved_handler_slow_timeout == nil {
 		resolved_handler_slow_timeout = event.EventHandlerSlowTimeout
