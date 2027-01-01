@@ -223,14 +223,29 @@ func eventTimeout(event, bus *float64) *float64 {
 	return ptr(math.Float64frombits(result))
 }
 
-func handlerTimeout(handler, defaultTimeout, event *float64) *float64 {
+func handlerTimeout(handler, defaultTimeout, event *float64) (*float64, *float64) {
 	wasmMemory.Lock()
 	result := lockCall("abxbus_handler_timeout", timeoutSeconds(handler), timeoutSeconds(defaultTimeout), timeoutSeconds(event))
+	deadline := lockCall("abxbus_handler_deadline", result, timeoutSeconds(event))
 	wasmMemory.Unlock()
 	if result == 0 {
+		return nil, nil
+	}
+	timeout := math.Float64frombits(result)
+	if deadline == 0 {
+		return &timeout, nil
+	}
+	return &timeout, &timeout
+}
+
+func handlerSlowTimeout(handler, event, bus *float64) *float64 {
+	wasmMemory.Lock()
+	slow := math.Float64frombits(lockCall("abxbus_handler_slow_timeout", timeoutSeconds(handler), timeoutSeconds(event), timeoutSeconds(bus)))
+	wasmMemory.Unlock()
+	if slow < 0 {
 		return nil
 	}
-	return ptr(math.Float64frombits(result))
+	return &slow
 }
 
 func shouldWarn(slow, timeout *float64) bool {

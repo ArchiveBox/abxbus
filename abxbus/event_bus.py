@@ -918,14 +918,9 @@ class EventBus:
 
     @staticmethod
     def _resolve_handler_slow_timeout(event: BaseEvent[Any], handler: EventHandler, eventbus: 'EventBus') -> float | None:
-        if 'handler_slow_timeout' in handler.model_fields_set and handler.handler_slow_timeout is not None:
-            return handler.handler_slow_timeout
-        event_handler_slow_timeout = (
-            event.event_handler_slow_timeout
-            if event.event_handler_slow_timeout is not None
-            else eventbus.event_handler_slow_timeout
+        return _core.handler_slow_timeout(
+            handler.handler_slow_timeout, event.event_handler_slow_timeout, eventbus.event_handler_slow_timeout
         )
-        return event_handler_slow_timeout if event_handler_slow_timeout is not None and event_handler_slow_timeout > 0 else None
 
     @staticmethod
     def _resolve_handler_timeout(

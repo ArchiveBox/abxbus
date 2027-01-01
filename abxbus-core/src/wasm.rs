@@ -68,6 +68,17 @@ pub extern "C" fn abxbus_handler_timeout(handler: f64, default: f64, event: f64)
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_handler_deadline(limit: f64, event: f64) -> f64 {
+    dispatch::handler_deadline(Some(limit), (event > 0.).then_some(event)).unwrap_or_default()
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_slow_timeout(handler: f64, event: f64, bus: f64) -> f64 {
+    let supplied = |seconds: f64| (seconds >= 0.).then_some(seconds);
+    dispatch::handler_slow_timeout(supplied(handler), supplied(event), supplied(bus)).unwrap_or(-1.)
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_event_lock(event: u32, default: u32) -> u32 {
     use types::EventConcurrencyMode::*;
     let mode = |value| match value {

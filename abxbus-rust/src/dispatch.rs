@@ -467,6 +467,22 @@ pub fn handler_timeout(
     }
 }
 
+// A handler timer is only needed if it wins outright. The enclosing
+// event owns ties, including the error type and descendant cancellation.
+// A remaining budget of zero means expired, not disabled.
+pub fn handler_deadline(limit: Option<f64>, remaining: Option<f64>) -> Option<f64> {
+    limit.filter(|limit| *limit > 0.0 && remaining.is_none_or(|left| *limit < left))
+}
+
+pub fn handler_slow_timeout(
+    handler: Option<f64>,
+    event: Option<f64>,
+    bus: Option<f64>,
+) -> Option<f64> {
+    // Select before checking for zero: it explicitly disables warnings.
+    handler.or(event).or(bus)
+}
+
 // A warning at or beyond the hard deadline cannot fire while the call
 // is still running. Zero disables a deadline in every runtime.
 pub fn should_warn(slow: f64, timeout: f64) -> bool {

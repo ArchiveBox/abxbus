@@ -1328,17 +1328,11 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 	if event.dispatchCtx != nil {
 		ctx2 = mergeHandlerContext(ctx, event.dispatchCtx)
 	}
-	resolved_handler_timeout := handlerTimeout(handler.HandlerTimeout, event.EventHandlerTimeout, eventTimeout)
+	resolved_handler_timeout, deadline := handlerTimeout(handler.HandlerTimeout, event.EventHandlerTimeout, eventTimeout)
 	result.mu.Lock()
 	result.HandlerTimeout = resolved_handler_timeout
 	result.mu.Unlock()
-	resolved_handler_slow_timeout := handler.HandlerSlowTimeout
-	if resolved_handler_slow_timeout == nil {
-		resolved_handler_slow_timeout = event.EventHandlerSlowTimeout
-	}
-	if resolved_handler_slow_timeout == nil {
-		resolved_handler_slow_timeout = bus.EventHandlerSlowTimeout
-	}
+	resolved_handler_slow_timeout := handlerSlowTimeout(handler.HandlerSlowTimeout, event.EventHandlerSlowTimeout, bus.EventHandlerSlowTimeout)
 	var handler_slow_timer *time.Timer
 	if shouldWarn(resolved_handler_slow_timeout, resolved_handler_timeout) {
 		// EventResult links back to its event. Keep the same lifetime rule
@@ -1357,12 +1351,6 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 		})
 	}
 	var return_value any
-	// The event already owns its deadline and interrupts running handlers.
-	// Only a tighter handler limit needs a second goroutine and timer.
-	deadline := resolved_handler_timeout
-	if deadline != nil && eventTimeout != nil && *deadline == *eventTimeout {
-		deadline = nil
-	}
 	err := runWithTimeout(ctx2, deadline, func() error {
 		return &EventHandlerTimeoutError{Message: fmt.Sprintf("%s.on(%s, %s) timed out after %.3fs", bus.Name, event.EventType, handler.HandlerName, *resolved_handler_timeout), TimeoutSeconds: *resolved_handler_timeout}
 	}, func(ctx3 context.Context) error {

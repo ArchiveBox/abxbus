@@ -581,13 +581,13 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
                 )
             if self.timeout is None:
                 handler_return_value = await handler_task
-            elif event_timeout is not None and self.timeout >= event_timeout:
+            elif (deadline := _core.handler_deadline(self.timeout, event_timeout)) is None:
                 # The event timer was armed before this call and wins ties.
                 # Keep the shield so a cancellation-resistant callback cannot
                 # keep the whole event alive after that timer expires.
                 handler_return_value = await asyncio.shield(handler_task)
             else:
-                timeout_scope = asyncio.timeout(self.timeout)
+                timeout_scope = asyncio.timeout(deadline)
                 try:
                     # A child event or an I/O operation may time out well before
                     # this handler's deadline. wait_for raises TimeoutError in

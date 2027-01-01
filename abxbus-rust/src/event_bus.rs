@@ -3932,14 +3932,9 @@ impl EventBus {
         }
         let remaining =
             deadline.map(|(end, _)| end.saturating_duration_since(Instant::now()).as_secs_f64());
-        let handler_timeout_won_on_timeout =
-            result_timeout.is_some_and(|limit| remaining.is_none_or(|left| limit < left));
-        // An exhausted event deadline is an immediate timeout, not disabled.
-        let call_timeout = if handler_timeout_won_on_timeout {
-            result_timeout
-        } else {
-            remaining
-        };
+        let handler_deadline = crate::dispatch::handler_deadline(result_timeout, remaining);
+        let handler_timeout_won_on_timeout = handler_deadline.is_some();
+        let call_timeout = handler_deadline.or(remaining);
 
         let recursion_depth = self.handler_dispatched_ancestor(&event, &handler.id);
         if recursion_depth > self.max_handler_recursion_depth {
@@ -3987,17 +3982,14 @@ impl EventBus {
         }
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
             let inner = event.inner.lock();
-            (
-                inner.event_type.clone(),
-                inner
-                    .event_handler_slow_timeout
-                    .or(self.event_handler_slow_timeout),
-            )
+            (inner.event_type.clone(), inner.event_handler_slow_timeout)
         };
-        if let Some(slow_timeout) = handler
-            .handler_slow_timeout
-            .or(event_handler_slow_timeout)
-            .filter(|slow| should_warn(*slow, call_timeout.unwrap_or_default()))
+        if let Some(slow_timeout) = crate::dispatch::handler_slow_timeout(
+            handler.handler_slow_timeout,
+            event_handler_slow_timeout,
+            self.event_handler_slow_timeout,
+        )
+        .filter(|slow| should_warn(*slow, call_timeout.unwrap_or_default()))
         {
             // A diagnostic timer must not retain an evicted event and its results.
             let event_for_warning = Arc::downgrade(&event);

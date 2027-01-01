@@ -189,10 +189,12 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
   get handler_slow_timeout(): number | null {
     const original = this.event._event_original ?? this.event
 
-    if (this.handler.handler_slow_timeout !== undefined && this.handler.handler_slow_timeout !== null) {
-      return this.handler.handler_slow_timeout
-    }
-    return original.event_handler_slow_timeout ?? this.bus.event_handler_slow_timeout ?? null
+    const slow = core.abxbus_handler_slow_timeout(
+      this.handler.handler_slow_timeout ?? -1,
+      original.event_handler_slow_timeout ?? -1,
+      this.bus.event_handler_slow_timeout ?? -1
+    )
+    return slow < 0 ? null : slow
   }
 
   // Create a slow-handler warning timer that logs if the handler runs too long.
@@ -367,8 +369,9 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
           // callback, without retaining a second chain of promises.
           // A bus dispatch arms the event timer first. Standalone runHandler
           // has no enclosing timer and must still enforce the entire limit.
-          if (timeout !== null && timeout !== event_timeout) {
-            deadline = setTimeout(() => this._signalAbort(this._createHandlerTimeoutError(event)), timeout * 1000)
+          const limit = core.abxbus_handler_deadline(timeout ?? 0, event_timeout ?? 0)
+          if (limit) {
+            deadline = setTimeout(() => this._signalAbort(this._createHandlerTimeoutError(event)), limit * 1000)
           }
           const task = Promise.resolve().then(() => this.handler._handler_async(handler_event))
           const handler_result = await Promise.race([task, abort_signal])

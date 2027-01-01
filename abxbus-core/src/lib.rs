@@ -1007,6 +1007,22 @@ mod _core {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (limit, event))]
+    fn handler_deadline(limit: f64, event: Option<f64>) -> Option<f64> {
+        abxbus::dispatch::handler_deadline(Some(limit), event.filter(|v| *v > 0.0))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (handler, event, bus))]
+    fn handler_slow_timeout(
+        handler: Option<f64>,
+        event: Option<f64>,
+        bus: Option<f64>,
+    ) -> Option<f64> {
+        abxbus::dispatch::handler_slow_timeout(handler, event, bus)
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (slow, timeout))]
     fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {
         abxbus::dispatch::should_warn(slow.unwrap_or_default(), timeout.unwrap_or_default())
