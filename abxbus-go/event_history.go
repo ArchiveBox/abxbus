@@ -15,7 +15,7 @@ type EventHistory struct {
 	MaxHistoryDrop bool
 	deadlines      *LockManager
 	events         map[string]*BaseEvent
-	order          []string
+	order          []*BaseEvent
 	mu             sync.RWMutex
 }
 
@@ -30,14 +30,23 @@ func NewEventHistory(max_history_size *int, max_history_drop bool) *EventHistory
 	if max_history_size != nil && *max_history_size < 0 {
 		max_history_size = nil
 	}
-	return &EventHistory{MaxHistorySize: max_history_size, MaxHistoryDrop: max_history_drop, events: map[string]*BaseEvent{}, order: []string{}}
+	return &EventHistory{MaxHistorySize: max_history_size, MaxHistoryDrop: max_history_drop, events: map[string]*BaseEvent{}}
 }
 
 func (h *EventHistory) AddEvent(event *BaseEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, exists := h.events[event.EventID]; !exists {
-		h.order = append(h.order, event.EventID)
+	// Iterate live records directly during eviction and TTL checks. Only
+	// replacing an existing ID needs to find its original insertion slot.
+	if previous, exists := h.events[event.EventID]; !exists {
+		h.order = append(h.order, event)
+	} else if previous != event {
+		for i, entry := range h.order {
+			if entry == previous {
+				h.order[i] = event
+				break
+			}
+		}
 	}
 	h.events[event.EventID] = event
 	h.trimLocked(nil)
@@ -102,20 +111,14 @@ func (h *EventHistory) Values() []*BaseEvent {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	out := make([]*BaseEvent, 0, len(h.order))
-	for _, id := range h.order {
-		if e := h.events[id]; e != nil {
-			out = append(out, e)
-		}
-	}
-	return out
+	return append([]*BaseEvent{}, h.order...)
 }
 
 func (h *EventHistory) Clear() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.events = map[string]*BaseEvent{}
-	h.order = []string{}
+	h.order = nil
 }
 
 func (h *EventHistory) Find(event_pattern string, where func(event *BaseEvent) bool, options *EventHistoryFindOptions) *BaseEvent {
@@ -211,13 +214,16 @@ func EventIsChildOfStatic(h *EventHistory, event *BaseEvent, ancestor *BaseEvent
 func (h *EventHistory) RemoveEvent(event_id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ok := h.events[event_id]; !ok {
+	event, ok := h.events[event_id]
+	if !ok {
 		return false
 	}
 	h.removeLocked(event_id)
 	for i := len(h.order) - 1; i >= 0; i-- {
-		if h.order[i] == event_id {
-			h.order = append(h.order[:i], h.order[i+1:]...)
+		if h.order[i] == event {
+			copy(h.order[i:], h.order[i+1:])
+			h.order[len(h.order)-1] = nil
+			h.order = h.order[:len(h.order)-1]
 			break
 		}
 	}
@@ -255,17 +261,17 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 		// child-count map over the whole history for every insertion.
 		if max > 0 && overage == 1 {
 			oldest := h.order[0]
-			if is_event_complete(h.events[oldest]) {
+			if is_event_complete(oldest) {
 				hasChild := false
-				for _, event := range h.events {
-					if parent := event.EventParentID; parent != nil && *parent == oldest {
+				for _, event := range h.order {
+					if parent := event.EventParentID; parent != nil && *parent == oldest.EventID {
 						hasChild = true
 						break
 					}
 				}
 				if !hasChild {
-					h.removeLocked(oldest)
-					h.order[0] = ""
+					h.removeLocked(oldest.EventID)
+					h.order[0] = nil
 					h.order = h.order[1:]
 					return 1
 				}
@@ -276,13 +282,12 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 	// Rust owns the dependency order; a zero index means no retained parent.
 	snapshot := make([]uint32, len(h.order))
 	var positions map[string]uint32
-	for i, id := range h.order {
-		event := h.events[id]
+	for i, event := range h.order {
 		if max > 0 && event.EventParentID != nil {
 			if positions == nil {
 				positions = make(map[string]uint32, len(h.order))
-				for index, key := range h.order {
-					positions[key] = uint32(index + 1)
+				for index, entry := range h.order {
+					positions[entry.EventID] = uint32(index + 1)
 				}
 			}
 			snapshot[i] = positions[*event.EventParentID] << 1
@@ -296,13 +301,14 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 		return 0
 	}
 	for _, index := range removed {
-		h.removeLocked(h.order[index])
+		h.removeLocked(h.order[index].EventID)
+		h.order[index] = nil
 	}
 	// Compact once instead of copying the tail after every eviction.
 	kept := h.order[:0]
-	for _, id := range h.order {
-		if _, ok := h.events[id]; ok {
-			kept = append(kept, id)
+	for _, event := range h.order {
+		if event != nil {
+			kept = append(kept, event)
 		}
 	}
 	clear(h.order[len(kept):])

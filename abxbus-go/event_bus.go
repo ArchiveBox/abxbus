@@ -736,13 +736,8 @@ func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
 	for _, event := range b.EventHistory.Values() {
 		event.mu.Lock()
 		active := event.EventStatus == "completed" && (event.EventTTL != nil || b.EventTTL != nil || event.EventResultTTL != nil || b.EventResultTTL != nil)
-		if !active && event.EventStatus == "completed" {
-			for _, result := range event.EventResults {
-				if result != nil && result.EventBusID == b.ID && (result.HandlerResultTTL != nil || (result.Handler != nil && result.Handler.HandlerResultTTL != nil)) {
-					active = true
-					break
-				}
-			}
+		if !active && event.EventStatus == "completed" && len(event.EventResults) > 0 {
+			active = b.hasHandlerTTL(event)
 		}
 		event.mu.Unlock()
 		if active {
@@ -750,6 +745,26 @@ func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
 		}
 	}
 }
+
+func (b *EventBus) hasHandlerTTL(event *BaseEvent) bool {
+	hasTTL := func(result *EventResult) bool {
+		return result != nil && result.EventBusID == b.ID && (result.HandlerResultTTL != nil || (result.Handler != nil && result.Handler.HandlerResultTTL != nil))
+	}
+	// A public result map can be edited after dispatch. Use insertion
+	// order only when it still accounts for the sole live result.
+	if len(event.EventResults) == 1 && len(event.eventResultOrder) == 1 {
+		if result, ok := event.EventResults[event.eventResultOrder[0]]; ok {
+			return hasTTL(result)
+		}
+	}
+	for _, result := range event.EventResults {
+		if hasTTL(result) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *EventBus) trimEventHistory(includeTTL bool) {
 	if b.EventHistory.MaxHistorySize != nil && (*b.EventHistory.MaxHistorySize == 0 || b.EventHistory.MaxHistoryDrop) {
 		b.EventHistory.TrimEventHistory(nil)
