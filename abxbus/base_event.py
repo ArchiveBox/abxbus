@@ -122,7 +122,7 @@ class EventHandlerCompletionMode(StrEnum):
 
 
 # Values of abxbus::dispatch::Dispatch in the embedded extension.
-_COMPLETE, _INVOKE, _PARALLEL, _RACE, _CANCEL = range(5)
+_PARALLEL, _CANCEL = -2, -4
 
 
 class EventConcurrencyMode(StrEnum):
@@ -1508,20 +1508,22 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
 
         first = (self.event_handler_completion or eventbus.event_handler_completion) == EventHandlerCompletionMode.FIRST
         parallel = (self.event_handler_concurrency or eventbus.event_handler_concurrency) == EventHandlerConcurrencyMode.PARALLEL
-        count = len(applicable_handlers)
-        action = _core.dispatch(parallel, first, count, False, False)
+        dispatch = _core.HandlerDispatch(parallel, first, len(applicable_handlers))
+        action = dispatch.start()
         run = eventbus._run_handler  # pyright: ignore[reportPrivateUsage]
-        if action == _INVOKE:
-            for index, (handler_id, entry) in enumerate(applicable_handlers.items()):
+        if action >= 0:
+            handler_ids = tuple(applicable_handlers)
+            while action >= 0:
+                index = action
+                handler_id = handler_ids[index]
                 try:
-                    await run(self, entry, timeout=timeout)
+                    await run(self, applicable_handlers[handler_id], timeout=timeout)
                 except Exception:
                     logger.debug('Handler %s failed', handler_id, exc_info=True)
-                result = self.event_results.get(handler_id)
-                included = result is not None and self._is_first_mode_winning_result(result)
-                action = _core.dispatch(False, first, count - index - 1, True, included)
+                result = self.event_results.get(handler_id) if first else None
+                action = dispatch.finish(result is not None and self._is_first_mode_winning_result(result))
                 if action == _CANCEL:
-                    for remaining in list(applicable_handlers)[index + 1 :]:
+                    for remaining in handler_ids[index + 1 :]:
                         if remaining in self.event_results:
                             await self._mark_remaining_first_mode_result_cancelled(
                                 self.event_results[remaining], eventbus=eventbus
@@ -1548,7 +1550,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                         task.exception()
                     result = self.event_results.get(tasks[task])
                     included = result is not None and self._is_first_mode_winning_result(result)
-                    if _core.dispatch(True, first, len(pending), True, included) == _CANCEL:
+                    if dispatch.finish(included) == _CANCEL:
                         winner = tasks[task]
                 if winner is not None:
                     for task in pending:

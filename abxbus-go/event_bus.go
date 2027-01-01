@@ -1416,15 +1416,18 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	if concurrency == "" {
 		concurrency = bus.EventHandlerConcurrency
 	}
-	fn := dispatchModule.ExportedFunction("abxbus_dispatch")
 	first := completion == EventHandlerCompletionFirst
-	action := dispatch(fn, concurrency == EventHandlerConcurrencyParallel, first, len(handlers), nil)
-	if action == dispatchInvoke {
-		for i, h := range handlers {
-			if err := runSingleHandler(ctx, bus, e, h, results[i], signalFirstHandlerStarted); err != nil {
+	id := uint64(uint32(dispatchCall("abxbus_dispatch_new", flag(concurrency == EventHandlerConcurrencyParallel), flag(first), uint64(len(handlers)))))
+	defer dispatchCall("abxbus_dispatch_free", id)
+	action := dispatchCall("abxbus_dispatch_start", id)
+	if action >= 0 {
+		for action >= 0 {
+			i := action
+			if err := runSingleHandler(ctx, bus, e, handlers[i], results[i], signalFirstHandlerStarted); err != nil {
 				return err
 			}
-			if dispatch(fn, false, first, len(handlers)-i-1, results[i]) == dispatchCancel {
+			action = finishDispatch(id, first, results[i])
+			if action == dispatchCancel {
 				e.cancelRemainingHandlers(bus, results[i+1:])
 				return nil
 			}
@@ -1453,12 +1456,12 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 		}()
 	}
 	var firstError error
-	for i := range handlers {
+	for range handlers {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case done := <-outcomes:
-			if action == dispatchRace && dispatch(fn, true, first, len(handlers)-i-1, done.result) == dispatchCancel {
+			if action == dispatchRace && finishDispatch(id, first, done.result) == dispatchCancel {
 				e.cancelRemainingHandlers(bus, results)
 				return nil
 			}

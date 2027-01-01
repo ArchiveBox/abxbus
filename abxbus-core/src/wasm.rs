@@ -4,28 +4,58 @@
 #[path = "../../abxbus-rust/src/dispatch.rs"]
 mod dispatch;
 
-use dispatch::AsyncLockState;
+use dispatch::{AsyncLockState, HandlerDispatch};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
+    static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
     static LOCKS: RefCell<(u32,BTreeMap<u32, AsyncLockState<u32>>)> = const { RefCell::new((0,BTreeMap::new())) };
+}
+
+fn insert<T>((next, entries): &mut (u32, BTreeMap<u32, T>), value: T) -> u32 {
+    loop {
+        *next = next.wrapping_add(1);
+        if *next != 0 && !entries.contains_key(next) {
+            entries.insert(*next, value);
+            return *next;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_dispatch_new(parallel: u32, first: u32, count: u32) -> u32 {
+    DISPATCHES.with_borrow_mut(|entries| {
+        insert(
+            entries,
+            HandlerDispatch::new(parallel != 0, first != 0, count as usize),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_dispatch_start(id: u32) -> i32 {
+    DISPATCHES.with_borrow(|(_, entries)| entries[&id].start().code())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_dispatch_finish(id: u32, included: u32) -> i32 {
+    DISPATCHES
+        .with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().finish(included != 0).code())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_dispatch_free(id: u32) {
+    DISPATCHES.with_borrow_mut(|(_, entries)| {
+        entries.remove(&id);
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn abxbus_lock_new() -> u32 {
-    LOCKS.with_borrow_mut(|(next, locks)| {
-        loop {
-            *next = next.wrapping_add(1);
-            if *next != 0 && !locks.contains_key(next) {
-                break;
-            }
-        }
-        locks.insert(*next, AsyncLockState::default());
-        *next
-    })
+    LOCKS.with_borrow_mut(|entries| insert(entries, AsyncLockState::default()))
 }
 
 #[no_mangle]

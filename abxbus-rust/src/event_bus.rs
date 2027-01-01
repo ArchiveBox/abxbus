@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     base_event::{now_iso, BaseEvent, BaseEventData},
-    dispatch::{dispatch, Dispatch},
+    dispatch::{Dispatch, HandlerDispatch},
     event_handler::{
         validate_optional_seconds_nonnegative, EventHandler, EventHandlerCallable,
         EventHandlerOptions,
@@ -2391,18 +2391,59 @@ impl EventBus {
         }
     }
 
+    fn remove_history_entry(&self, event_id: &str) {
+        self.runtime.events.lock().remove(event_id);
+        self.untrack_event_ttl_deadline(event_id);
+        if self
+            .runtime
+            .event_contexts
+            .lock()
+            .remove(event_id)
+            .is_some()
+        {
+            self.runtime
+                .event_context_count
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     fn trim_history_to_capacity(&self, max_size: usize, include_equal: bool) {
         if max_size == 0 {
             return;
         }
         let target = max_size - usize::from(include_equal);
-        let order = {
+        let oldest = {
             let order = self.runtime.history_order.lock();
             if order.len() <= target {
                 return;
             }
-            order.clone()
+            (order.len() == target + 1).then(|| order[0].clone())
         };
+        // One insertion usually displaces one completed leaf. Only snapshot
+        // references here: taking event locks under the history map lock would
+        // invert the lock order used by handlers emitting child events.
+        if let Some(oldest) = oldest {
+            let candidate = self.runtime.events.lock().get(&oldest).cloned();
+            if candidate.is_some_and(|e| e.inner.lock().event_status == EventStatus::Completed) {
+                let events: Vec<_> = self.runtime.events.lock().values().cloned().collect();
+                if !events
+                    .iter()
+                    .any(|e| e.inner.lock().event_parent_id.as_ref() == Some(&oldest))
+                {
+                    let mut order = self.runtime.history_order.lock();
+                    if order.len() == target + 1 && order.front() == Some(&oldest) {
+                        order.pop_front();
+                        drop(order);
+                        self.remove_history_entry(&oldest);
+                        return;
+                    }
+                }
+            }
+        }
+        let order = self.runtime.history_order.lock().clone();
+        if order.len() <= target {
+            return;
+        }
         let events = self.runtime.events.lock().clone();
         let mut children: HashMap<String, usize> = HashMap::new();
         for event in events.values() {
@@ -2433,13 +2474,7 @@ impl EventBus {
             if !removed.insert(oldest.clone()) {
                 continue;
             }
-            self.runtime.events.lock().remove(&oldest);
-            self.untrack_event_ttl_deadline(&oldest);
-            if self.runtime.event_contexts.lock().remove(&oldest).is_some() {
-                self.runtime
-                    .event_context_count
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
+            self.remove_history_entry(&oldest);
             if let Some(parent_id) = events
                 .get(&oldest)
                 .and_then(|event| event.inner.lock().event_parent_id.clone())
@@ -3029,11 +3064,14 @@ impl EventBus {
             if event_slow_timeout > 0.0
                 && event_timeout.is_none_or(|timeout| event_slow_timeout < timeout)
             {
-                let event_for_warning = event.clone();
+                let event_for_warning = Arc::downgrade(&event);
                 let bus_name_for_warning = self.name.clone();
                 Self::slow_warning_scheduler().schedule(
                     Duration::from_secs_f64(event_slow_timeout),
                     move || {
+                    let Some(event_for_warning) = event_for_warning.upgrade() else {
+                        return;
+                    };
                     let still_running =
                         event_for_warning.inner.lock().event_status != EventStatus::Completed;
                     if still_running {
@@ -3075,15 +3113,16 @@ impl EventBus {
 
         let parallel = handler_concurrency == EventHandlerConcurrencyMode::Parallel;
         let first = handler_completion == EventHandlerCompletionMode::First;
-        match dispatch(parallel, first, handlers.len(), false, false) {
+        let mut dispatch = HandlerDispatch::new(parallel, first, handlers.len());
+        match dispatch.start() {
             Dispatch::Complete => {}
-            Dispatch::Cancel => unreachable!("no outcome before invocation"),
-            Dispatch::Invoke => {
-                for (index, handler) in handlers.iter().cloned().enumerate() {
+            Dispatch::Cancel | Dispatch::Wait => unreachable!("no outcome before invocation"),
+            mut action @ Dispatch::Invoke(_) => {
+                while let Dispatch::Invoke(index) = action {
                     let timed_out = self
                         .run_handler_with_context(
                             event.clone(),
-                            handler,
+                            handlers[index].clone(),
                             started_at,
                             event_timeout,
                             false,
@@ -3093,16 +3132,10 @@ impl EventBus {
                         self.cancel_remaining_timeout_results(&event, &handlers[index + 1..]);
                         break;
                     }
-                    let remaining = &handlers[index + 1..];
-                    if dispatch(
-                        false,
-                        first,
-                        remaining.len(),
-                        true,
-                        first && self.winning_handler_id(&event).is_some(),
-                    ) == Dispatch::Cancel
-                    {
-                        self.cancel_remaining_first_mode_results(&event, remaining);
+                    action = dispatch
+                        .finish(first && Self::included_result(&event, &handlers[index].id));
+                    if action == Dispatch::Cancel {
+                        self.cancel_remaining_first_mode_results(&event, &handlers[index + 1..]);
                         break;
                     }
                 }
@@ -3130,14 +3163,20 @@ impl EventBus {
                     drop(tx);
 
                     for _ in 0..handler_count {
-                        let Ok((_handler_id, timed_out)) = rx.recv() else {
+                        let Ok((handler_id, timed_out)) = rx.recv() else {
                             break;
                         };
                         if timed_out {
                             break;
                         }
-                        if let Some(winner_id) = self.winning_handler_id(&event) {
-                            self.cancel_parallel_first_mode_losers(&event, &winner_id);
+                        if dispatch.finish(Self::included_result(&event, &handler_id))
+                            == Dispatch::Cancel
+                        {
+                            // Multiple workers can complete before the receiver wakes.
+                            // Resolve that tie by completion timestamp, not channel order.
+                            if let Some(winner_id) = self.winning_handler_id(&event) {
+                                self.cancel_parallel_first_mode_losers(&event, &winner_id);
+                            }
                             break;
                         }
                     }
@@ -3274,50 +3313,51 @@ impl EventBus {
         handlers: &[EventHandler],
         event_timeout: Option<f64>,
     ) {
-        let event_id = event.inner.lock().event_id.clone();
-        let pending_results: Vec<(String, EventResult)> = handlers
-            .iter()
-            .map(|handler| {
-                (
-                    handler.id.clone(),
+        // Handler lookup is by pattern, but result order is by registration time.
+        // Sort references, preserving the first matching handler for duplicate ids.
+        let mut ordered: Vec<_> = handlers.iter().collect();
+        ordered.sort_unstable_by(|a, b| {
+            a.handler_registered_at
+                .cmp(&b.handler_registered_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut inner = event.inner.lock();
+        let event_handler_timeout = inner.event_handler_timeout;
+        inner.event_results.reserve(handlers.len());
+        inner.event_result_order.reserve(handlers.len());
+        let mut known = HashSet::with_capacity(handlers.len());
+        known.extend(inner.event_result_order.iter().map(String::as_str));
+        let additional: Vec<_> = ordered
+            .into_iter()
+            .filter(|handler| known.insert(handler.id.as_str()))
+            .map(|handler| handler.id.clone())
+            .collect();
+        drop(known);
+        inner.event_result_order.extend(additional);
+        let event_id = inner.event_id.clone();
+        for handler in handlers {
+            inner
+                .event_results
+                .entry(handler.id.clone())
+                .or_insert_with(|| {
                     EventResult::new(
                         event_id.clone(),
                         handler.clone(),
-                        self.result_timeout_for_handler(event, handler, event_timeout),
-                    ),
-                )
-            })
-            .collect();
-        let mut ordered_handler_ids: Vec<(String, String)> = pending_results
-            .iter()
-            .map(|(handler_id, result)| {
-                (
-                    result.handler.handler_registered_at.clone(),
-                    handler_id.clone(),
-                )
-            })
-            .collect();
-        ordered_handler_ids.sort();
-        let mut inner = event.inner.lock();
-        let mut known_order_ids: HashSet<String> =
-            inner.event_result_order.iter().cloned().collect();
-        for (_, handler_id) in ordered_handler_ids {
-            if known_order_ids.insert(handler_id.clone()) {
-                inner.event_result_order.push(handler_id);
-            }
-        }
-        for (handler_id, result) in pending_results {
-            inner.event_results.entry(handler_id).or_insert(result);
+                        Self::result_timeout_for_handler(
+                            event_handler_timeout,
+                            handler,
+                            event_timeout,
+                        ),
+                    )
+                });
         }
     }
 
     fn result_timeout_for_handler(
-        &self,
-        event: &Arc<BaseEvent>,
+        event_handler_timeout: Option<f64>,
         handler: &EventHandler,
         event_timeout: Option<f64>,
     ) -> Option<f64> {
-        let event_handler_timeout = event.inner.lock().event_handler_timeout;
         let mut resolved_handler_timeout = handler.handler_timeout.or(event_handler_timeout);
         if resolved_handler_timeout.is_some_and(|timeout| timeout <= 0.0) {
             resolved_handler_timeout = None;
@@ -3346,44 +3386,45 @@ impl EventBus {
             .unwrap_or(self.event_handler_completion)
     }
 
+    fn included_result(event: &Arc<BaseEvent>, handler_id: &str) -> bool {
+        event
+            .inner
+            .lock()
+            .event_results
+            .get(handler_id)
+            .is_some_and(Self::is_winner)
+    }
+
+    fn is_winner(result: &EventResult) -> bool {
+        result.status == EventResultStatus::Completed
+            && result.error.is_none()
+            && result
+                .result
+                .as_ref()
+                .is_some_and(|v| !v.is_null() && !BaseEvent::is_base_event_json(v))
+    }
+
     fn winning_handler_id(&self, event: &Arc<BaseEvent>) -> Option<String> {
-        let mut candidates: Vec<(String, EventResult)> = event
+        event
             .inner
             .lock()
             .event_results
             .iter()
-            .filter_map(|(handler_id, result)| {
-                if result.status == EventResultStatus::Completed
-                    && result.error.is_none()
-                    && !matches!(result.result, None | Some(Value::Null))
-                    && !result
-                        .result
-                        .as_ref()
-                        .is_some_and(BaseEvent::is_base_event_json)
-                {
-                    Some((handler_id.clone(), result.clone()))
-                } else {
-                    None
-                }
+            .filter(|(_, result)| Self::is_winner(result))
+            .min_by(|left, right| {
+                left.1
+                    .completed_at
+                    .cmp(&right.1.completed_at)
+                    .then_with(|| left.1.started_at.cmp(&right.1.started_at))
+                    .then_with(|| {
+                        left.1
+                            .handler
+                            .handler_registered_at
+                            .cmp(&right.1.handler.handler_registered_at)
+                    })
+                    .then_with(|| left.0.cmp(&right.0))
             })
-            .collect();
-        candidates.sort_by(|left, right| {
-            left.1
-                .completed_at
-                .cmp(&right.1.completed_at)
-                .then_with(|| left.1.started_at.cmp(&right.1.started_at))
-                .then_with(|| {
-                    left.1
-                        .handler
-                        .handler_registered_at
-                        .cmp(&right.1.handler.handler_registered_at)
-                })
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        candidates
-            .into_iter()
-            .next()
-            .map(|(handler_id, _)| handler_id)
+            .map(|(handler_id, _)| handler_id.clone())
     }
 
     fn cancel_remaining_first_mode_results(
@@ -3574,9 +3615,8 @@ impl EventBus {
         context_snapshot: Option<dcontext::ContextSnapshot>,
         inline_call: bool,
     ) -> bool {
-        let mut explicit_handler_timeout = handler
-            .handler_timeout
-            .or(event.inner.lock().event_handler_timeout);
+        let event_handler_timeout = event.inner.lock().event_handler_timeout;
+        let mut explicit_handler_timeout = handler.handler_timeout.or(event_handler_timeout);
         if explicit_handler_timeout.is_some_and(|timeout| timeout <= 0.0) {
             explicit_handler_timeout = None;
         }
@@ -3586,8 +3626,11 @@ impl EventBus {
         }
         let resolved_handler_timeout = explicit_handler_timeout.or(resolved_event_timeout);
 
-        let result_timeout =
-            self.result_timeout_for_handler(&event, &handler, resolved_event_timeout);
+        let result_timeout = Self::result_timeout_for_handler(
+            event_handler_timeout,
+            &handler,
+            resolved_event_timeout,
+        );
 
         let remaining_event_timeout = resolved_event_timeout.map(|timeout| {
             let elapsed = _event_started_at.elapsed().as_secs_f64();
@@ -3640,19 +3683,14 @@ impl EventBus {
 
         {
             let mut inner = event.inner.lock();
-            let mut result = inner
-                .event_results
-                .get(&handler.id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    EventResult::new(inner.event_id.clone(), handler.clone(), result_timeout)
-                });
+            let Some(result) = inner.event_results.get_mut(&handler.id) else {
+                return false;
+            };
             if result.status != EventResultStatus::Pending {
                 return false;
             }
             result.status = EventResultStatus::Started;
             result.started_at = Some(now_iso());
-            inner.event_results.insert(handler.id.clone(), result);
         }
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
             let inner = event.inner.lock();
@@ -3684,13 +3722,17 @@ impl EventBus {
                     )
                     .await;
             }
-            let event_for_warning = event.clone();
+            // A diagnostic timer must not retain an evicted event and its results.
+            let event_for_warning = Arc::downgrade(&event);
             let handler_id_for_warning = handler.id.clone();
             let handler_name_for_warning = handler.handler_name.clone();
             let bus_name_for_warning = self.name.clone();
             Self::slow_warning_scheduler().schedule(
                 Duration::from_secs_f64(slow_timeout),
                 move || {
+                    let Some(event_for_warning) = event_for_warning.upgrade() else {
+                        return;
+                    };
                     let still_running = event_for_warning
                         .inner
                         .lock()
@@ -3783,61 +3825,43 @@ impl EventBus {
         drop(runloop_pause);
         Self::notify_all_queues();
 
-        let mut current = event
-            .inner
-            .lock()
-            .event_results
-            .get(&handler.id)
-            .cloned()
-            .expect("missing result row");
-        if current.status != EventResultStatus::Started {
-            current.release_queue_jump_pauses();
-            return false;
-        }
-        current.release_queue_jump_pauses();
-
-        match call_result {
-            Ok(Ok(value)) => match event.validate_result_value(value) {
-                Ok(value) => {
-                    current.status = EventResultStatus::Completed;
-                    current.result = Some(value);
-                }
-                Err(error) => {
-                    current.status = EventResultStatus::Error;
-                    current.result = None;
-                    current.error = Some(error);
-                }
-            },
-            Ok(Err(error)) => {
-                current.status = EventResultStatus::Error;
-                current.error = Some(error);
-            }
+        // Validation can call user code. Commit under the event lock *after*
+        // validation so a late response cannot undo cancellation or lose children.
+        let event_timed_out =
+            matches!(&call_result, Err(e) if e == "timeout") && !handler_timeout_won_on_timeout;
+        let outcome = match call_result {
+            Ok(Ok(value)) => event.validate_result_value(value),
+            Ok(Err(error)) => Err(error),
             Err(error) => {
-                current.status = EventResultStatus::Error;
                 let error_type = if error == "timeout" && handler_timeout_won_on_timeout {
                     "EventHandlerTimeoutError"
                 } else {
                     "EventHandlerAbortedError"
                 };
-                current.error = Some(format!("{error_type}: {error}"));
-                current.completed_at = Some(now_iso());
-                if let Some(latest) = event.inner.lock().event_results.get(&handler.id).cloned() {
-                    current.event_children = latest.event_children;
-                }
-                event
-                    .inner
-                    .lock()
-                    .event_results
-                    .insert(handler.id.clone(), current);
-                return error == "timeout" && !handler_timeout_won_on_timeout;
+                Err(format!("{error_type}: {error}"))
+            }
+        };
+        let mut inner = event.inner.lock();
+        let Some(current) = inner.event_results.get_mut(&handler.id) else {
+            return false;
+        };
+        current.release_queue_jump_pauses();
+        if current.status != EventResultStatus::Started {
+            return false;
+        }
+        current.completed_at = Some(now_iso());
+        match outcome {
+            Ok(value) => {
+                current.status = EventResultStatus::Completed;
+                current.result = Some(value);
+            }
+            Err(error) => {
+                current.status = EventResultStatus::Error;
+                current.result = None;
+                current.error = Some(error);
+                return event_timed_out;
             }
         }
-
-        current.completed_at = Some(now_iso());
-        if let Some(latest) = event.inner.lock().event_results.get(&handler.id).cloned() {
-            current.event_children = latest.event_children;
-        }
-        event.inner.lock().event_results.insert(handler.id, current);
         false
     }
 }

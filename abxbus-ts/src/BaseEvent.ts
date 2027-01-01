@@ -19,10 +19,8 @@ import type { EventHandlerCallable, EventResultType } from './types.js'
 import { monotonicDatetime } from './helpers.js'
 import { core } from './core.js'
 
-const dispatch = core.abxbus_dispatch
-const INVOKE = 1
-const RACE = 3
-const CANCEL = 4
+const RACE = -3
+const CANCEL = -4
 
 const RESERVED_USER_EVENT_FIELDS = new Set([
   'bus',
@@ -1192,32 +1190,41 @@ export class BaseEvent {
     }
     const parallel = (original.event_handler_concurrency ?? this.event_bus?.event_handler_concurrency) === 'parallel'
     const first = (original.event_handler_completion ?? this.event_bus?.event_handler_completion) === 'first'
-    const action = dispatch(parallel, first, pending_results.length, false, false)
-    if (action === INVOKE) {
-      for (const [index, entry] of pending_results.entries()) {
-        await this._runHandlerWithLock(original, entry)
-        if (dispatch(false, first, pending_results.length - index - 1, true, this._isFirstModeWinningResult(entry)) === CANCEL) {
-          original._markRemainingFirstModeResultCancelled(entry)
-          return
+    const dispatch = core.abxbus_dispatch_new(parallel, first, pending_results.length)
+    try {
+      let action = core.abxbus_dispatch_start(dispatch)
+      if (action >= 0) {
+        while (action >= 0) {
+          const entry = pending_results[action]
+          await this._runHandlerWithLock(original, entry)
+          action = core.abxbus_dispatch_finish(dispatch, first && this._isFirstModeWinningResult(entry))
+          if (action === CANCEL) {
+            original._markRemainingFirstModeResultCancelled(entry)
+          }
         }
+        return
       }
-      return
+      if (action === RACE) {
+        // No callback may touch a released dispatch, including after a sibling
+        // rejects. Drain outstanding calls before propagating the first error.
+        const calls = pending_results.map(async (entry) => {
+          await this._runHandlerWithLock(original, entry)
+          if (core.abxbus_dispatch_finish(dispatch, this._isFirstModeWinningResult(entry)) === CANCEL) {
+            original._markRemainingFirstModeResultCancelled(entry)
+          }
+        })
+        try {
+          await Promise.all(calls)
+        } catch (error) {
+          await Promise.allSettled(calls)
+          throw error
+        }
+        return
+      }
+      await Promise.all(pending_results.map((entry) => this._runHandlerWithLock(original, entry)))
+    } finally {
+      core.abxbus_dispatch_free(dispatch)
     }
-    const calls = pending_results.map((entry) => this._runHandlerWithLock(original, entry))
-    if (action === RACE) {
-      await Promise.all(
-        calls.map((call, index) =>
-          call.then(() => {
-            const entry = pending_results[index]
-            if (dispatch(true, first, 0, true, this._isFirstModeWinningResult(entry)) === CANCEL) {
-              original._markRemainingFirstModeResultCancelled(entry)
-            }
-          })
-        )
-      )
-      return
-    }
-    await Promise.all(calls)
   }
 
   _getHandlerLock(default_concurrency?: EventHandlerConcurrencyMode): AsyncLock | null {

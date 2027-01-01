@@ -53,55 +53,72 @@ impl<T> AsyncLockState<T> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub enum Dispatch {
-    Complete = 0,
-    Invoke = 1,
-    Parallel = 2,
-    Race = 3,
-    Cancel = 4,
+    Complete,
+    Invoke(usize),
+    Parallel,
+    Race,
+    Cancel,
+    Wait,
 }
 
-// The host supplies an ordinal into its native callables. Nothing here
-// depends on a runtime's object layout, task implementation or clock.
-pub fn dispatch(
-    parallel: bool,
-    first: bool,
-    remaining: usize,
-    completed: bool,
-    result: bool,
-) -> Dispatch {
-    if completed && first && result {
-        Dispatch::Cancel
-    } else if remaining == 0 {
-        Dispatch::Complete
-    } else if !parallel {
-        Dispatch::Invoke
-    } else if completed {
-        // All parallel callbacks have already been issued. An error, null or
-        // forwarded event cannot win, so leave the remaining calls alone.
-        Dispatch::Complete
-    } else if first {
-        Dispatch::Race
-    } else {
-        Dispatch::Parallel
+impl Dispatch {
+    // Nonnegative results are ordinals in the host's callable array. Returning
+    // a single integer avoids allocating an object for every serial callback.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Invoke(index) => index as i32,
+            Self::Complete => -1,
+            Self::Parallel => -2,
+            Self::Race => -3,
+            Self::Cancel => -4,
+            Self::Wait => -5,
+        }
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-#[no_mangle]
-pub extern "C" fn abxbus_dispatch(
-    parallel: u32,
-    first: u32,
-    remaining: u32,
-    completed: u32,
-    result: u32,
-) -> u32 {
-    dispatch(
-        parallel != 0,
-        first != 0,
-        remaining as usize,
-        completed != 0,
-        result != 0,
-    ) as u32
+pub struct HandlerDispatch {
+    parallel: bool,
+    first: bool,
+    total: usize,
+    completed: usize,
+}
+
+impl HandlerDispatch {
+    pub fn new(parallel: bool, first: bool, total: usize) -> Self {
+        Self {
+            parallel,
+            first,
+            total,
+            completed: 0,
+        }
+    }
+
+    pub fn start(&self) -> Dispatch {
+        match (self.total, self.parallel, self.first) {
+            (0, _, _) => Dispatch::Complete,
+            (_, false, _) => Dispatch::Invoke(0),
+            (_, true, true) => Dispatch::Race,
+            (_, true, false) => Dispatch::Parallel,
+        }
+    }
+
+    pub fn finish(&mut self, included: bool) -> Dispatch {
+        // A parallel callback can finish while another is unwinding. Only
+        // the first qualifying response may cause cancellation.
+        if self.completed == self.total {
+            return Dispatch::Complete;
+        }
+        self.completed += 1;
+        if self.first && included {
+            self.completed = self.total;
+            Dispatch::Cancel
+        } else if self.completed == self.total {
+            Dispatch::Complete
+        } else if self.parallel {
+            Dispatch::Wait
+        } else {
+            Dispatch::Invoke(self.completed)
+        }
+    }
 }

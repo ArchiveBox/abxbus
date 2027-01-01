@@ -58,15 +58,23 @@ mod _core {
         }
     }
 
-    #[pyfunction]
-    fn dispatch(
-        parallel: bool,
-        first: bool,
-        remaining: usize,
-        completed: bool,
-        result: bool,
-    ) -> u32 {
-        abxbus::dispatch::dispatch(parallel, first, remaining, completed, result) as u32
+    #[pyclass]
+    struct HandlerDispatch(abxbus::dispatch::HandlerDispatch);
+
+    #[pymethods]
+    impl HandlerDispatch {
+        #[new]
+        fn new(parallel: bool, first: bool, count: usize) -> Self {
+            Self(abxbus::dispatch::HandlerDispatch::new(parallel, first, count))
+        }
+
+        fn start(&self) -> i32 {
+            self.0.start().code()
+        }
+
+        fn finish(&mut self, included: bool) -> i32 {
+            self.0.finish(included).code()
+        }
     }
 }
 

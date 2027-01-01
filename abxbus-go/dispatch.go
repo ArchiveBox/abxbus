@@ -47,31 +47,28 @@ func freeLock(id uint64) {
 }
 
 const (
-	dispatchComplete uint64 = iota
-	dispatchInvoke
-	dispatchParallel
-	dispatchRace
-	dispatchCancel
+	dispatchRace   = -3
+	dispatchCancel = -4
 )
 
-func dispatch(fn api.Function, parallel, first bool, remaining int, completed *EventResult) uint64 {
-	var args [5]uint64
-	if parallel {
-		args[0] = 1
+func flag(value bool) uint64 {
+	if value {
+		return 1
 	}
+	return 0
+}
+
+func dispatchCall(name string, args ...uint64) int32 {
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	return int32(lockCall(name, args...))
+}
+
+func finishDispatch(id uint64, first bool, completed *EventResult) int32 {
+	included := false
 	if first {
-		args[1] = 1
-	}
-	args[2] = uint64(remaining)
-	if completed != nil {
-		args[3] = 1
 		status, value, _, _ := completed.snapshot()
-		if status == EventResultCompleted && value != nil && !isBaseEventResult(value) {
-			args[4] = 1
-		}
+		included = status == EventResultCompleted && value != nil && !isBaseEventResult(value)
 	}
-	if err := fn.CallWithStack(context.Background(), args[:]); err != nil {
-		panic(err)
-	}
-	return args[0]
+	return dispatchCall("abxbus_dispatch_finish", id, flag(included))
 }
