@@ -394,11 +394,8 @@ impl BaseEvent {
         *self.runtime_eventbus_id.lock() = eventbus_id;
     }
 
-    pub(crate) fn runtime_eventbus_id(&self) -> Option<String> {
-        self.runtime_eventbus_id
-            .lock()
-            .as_ref()
-            .map(|eventbus_id| eventbus_id.to_string())
+    pub(crate) fn runtime_eventbus_id(&self) -> Option<Arc<str>> {
+        self.runtime_eventbus_id.lock().clone()
     }
 
     fn validate_event_type(event_type: &str, from_host: bool) -> Result<(), String> {

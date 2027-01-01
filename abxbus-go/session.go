@@ -15,6 +15,7 @@ import (
 )
 
 type session struct {
+	handle     string
 	client     uintptr
 	request    func(uintptr, string, uintptr, uintptr)
 	callback   uintptr
@@ -69,7 +70,7 @@ func bindEvent(handle string, event *BaseEvent) {
 func (s *session) call(operation map[string]any) (coreReply, error) {
 	defer runtime.KeepAlive(s)
 	var reply coreReply
-	if event, ok := operation["event"].(*BaseEvent); ok {
+	if event, ok := operation["event"].(*BaseEvent); ok && operation["type"] != "add_event" {
 		// Keep native int fields distinct from untyped JSON numbers. The
 		// schema and public payload remain identical for other runtimes.
 		var fields []string
@@ -197,7 +198,8 @@ func connectSession(bus *EventBus, path, id string) *session {
 	if id != "" {
 		options["id"] = id
 	}
-	bus.ID = s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options, "include_result_metadata": true, "process_id": os.Getpid()}).BusID
+	reply := s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options, "include_result_metadata": true, "process_id": os.Getpid()})
+	bus.ID, s.handle = reply.BusID, reply.Handle
 	return s
 }
 
@@ -367,7 +369,7 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	if source := event.Bus; source != nil && source.session != nil && source.session.ctx.Err() == nil {
 		// Forwarding must not create a second delivery or release the
 		// emitter's event before the last bus has finished.
-		snapshot := source.session.must(map[string]any{"type": "forward_event", "bus_id": bus.ID, "event_id": event.EventID, "event_timeout": event.EventTimeout}).Event
+		snapshot := source.session.must(map[string]any{"type": "forward_event", "handle": s.handle, "event_id": event.EventID, "event_timeout": event.EventTimeout}).Event
 		event.mu.Lock()
 		if event.EventStatus != "completed" || snapshot.EventStatus == "completed" {
 			event.EventPath = snapshot.EventPath
@@ -448,7 +450,7 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 		return nil, err
 	}
 	snapshot := reply.Event
-	event.applySnapshot(snapshot)
+	event.applySnapshot(event.Bus, snapshot)
 	event.mu.Unlock()
 	if snapshot.EventStatus == "completed" {
 		event.signalCompleted()
@@ -485,7 +487,7 @@ func (s *session) resolveChildren(bus *EventBus, event *BaseEvent) error {
 	return nil
 }
 
-func (event *BaseEvent) applySnapshot(snapshot *BaseEvent) {
+func (event *BaseEvent) applySnapshot(bus *EventBus, snapshot *BaseEvent) {
 	event.EventStatus = snapshot.EventStatus
 	event.EventStartedAt = snapshot.EventStartedAt
 	event.EventCompletedAt = snapshot.EventCompletedAt
@@ -494,12 +496,14 @@ func (event *BaseEvent) applySnapshot(snapshot *BaseEvent) {
 	event.EventPendingBusCount = snapshot.EventPendingBusCount
 	event.EventResults = snapshot.EventResults
 	event.eventResultOrder = snapshot.eventResultOrder
-	event.Bus.mu.Lock()
-	defer event.Bus.mu.Unlock()
+	// Direct writes to history don't set event.Bus. Resolve callbacks on
+	// the bus that supplied the snapshot without changing event ownership.
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
 	for _, result := range event.EventResults {
 		result.Event = event
-		if result.EventBusID == event.Bus.ID {
-			result.Handler = event.Bus.handlers[result.HandlerID]
+		if result.EventBusID == bus.ID {
+			result.Handler = bus.handlers[result.HandlerID]
 		}
 	}
 }

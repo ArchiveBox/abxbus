@@ -157,6 +157,8 @@ def test_shared_dispatch(runtime: str):
         'eventbus_locking',
         'eventbus_debounce',
         'eventbus_log_tree',
+        'eventbus_serialization',
+        'history_ancestry' if runtime in ('python', 'rust') else 'eventbus_history_ancestry',
         'event_result',
     )
     if runtime == 'python':

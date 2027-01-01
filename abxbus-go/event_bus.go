@@ -1775,7 +1775,9 @@ func EventBusFromJSON(data []byte) (*EventBus, error) {
 	if err := validateOptionalSecondsAtLeastMinusOne("event_result_ttl", parsed.EventResultTTL); err != nil {
 		return nil, err
 	}
-	bus := NewEventBus(parsed.Name, &EventBusOptions{
+	// A snapshot is an independent bus, even if its source is still
+	// connected. Restore the public name without joining the live bus.
+	bus := NewEventBus("", &EventBusOptions{
 		ID:                          parsed.ID,
 		MaxHistorySize:              maxHistorySize,
 		MaxHistoryDrop:              parsed.MaxHistoryDrop,
@@ -1789,6 +1791,7 @@ func EventBusFromJSON(data []byte) (*EventBus, error) {
 		EventHandlerSlowTimeout:     parsed.EventHandlerSlowTimeout,
 		EventHandlerDetectFilePaths: &parsed.EventHandlerDetectFilePaths,
 	})
+	bus.Name = parsed.Name
 	if parsed.Handlers != nil {
 		bus.handlers = parsed.Handlers
 	}

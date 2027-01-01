@@ -78,6 +78,11 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   set(event_id: string, event: TEvent): this {
+    if (this._session) {
+      if (event_id !== event.event_id) throw new Error('History key must match event_id')
+      this._session.addEvent(event)
+      return this
+    }
     this._events.set(event_id, event)
     return this
   }
@@ -92,7 +97,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   addEvent(event: TEvent): void {
-    this._events.set(event.event_id, event)
+    this.set(event.event_id, event)
   }
 
   getEvent(event_id: string): TEvent | undefined {

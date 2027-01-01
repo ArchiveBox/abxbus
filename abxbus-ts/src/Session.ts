@@ -92,6 +92,7 @@ export class Session {
   }
 
   private readonly transport: Transport
+  private readonly handle: string
   private readonly invocation = createAsyncLocalStorage()
   private readonly calls = new Map<number, EventResult>()
   private readonly completions = new Set<Promise<void>>()
@@ -121,7 +122,9 @@ export class Session {
       event_result_ttl: bus.event_result_ttl,
       event_handler_slow_timeout: bus.event_handler_slow_timeout,
     }
-    bus.id = this.transport.request({ type: 'register_bus', name: bus.name, process_id: process.pid, options }).bus_id
+    const reply = this.transport.request({ type: 'register_bus', name: bus.name, process_id: process.pid, options })
+    bus.id = reply.bus_id
+    this.handle = reply.handle
     bus.event_history._session = this
     for (const key of ['event_ttl', 'event_result_ttl'] as const) {
       let value = bus[key]
@@ -141,10 +144,22 @@ export class Session {
     return this.transport.request({ type: 'event_history', bus_id: this.bus.id, event_id, ids_only })
   }
 
+  addEvent(event: BaseEvent): void {
+    const reply = this.transport.request({ type: 'add_event', bus_id: this.bus.id, event: event.toJSON() })
+    Session.bind(reply.handles[0]!, event)
+  }
+
+  private static bind(handle: string, event: BaseEvent): void {
+    Session.handles.set(handle, new WeakRef(event))
+    Session.cleanup.register(event, handle)
+  }
+
   historyEvents<T extends BaseEvent>(event_id: string | null = null): T[] {
     const reply = this.history(event_id, false)
     return reply.events.map((record, index) => {
-      const event = hydrate(BaseEvent.fromJSON(record), Session.handles.get(reply.handles[index]!)?.deref())
+      const original = Session.handles.get(reply.handles[index]!)?.deref()
+      if (original) return this.applySnapshot(original, record) as T
+      const event = hydrate(BaseEvent.fromJSON(record))
       event.event_bus = this.bus
       return event as T
     })
@@ -356,7 +371,7 @@ export class Session {
       // The original session owns the event through its final completion.
       const reply = source.transport.request({
         type: 'forward_event',
-        bus_id: this.bus.id,
+        handle: this.handle,
         event_id: event.event_id,
         event_timeout: event.event_timeout,
       })
@@ -373,8 +388,7 @@ export class Session {
         ? this.transport.request({ type: 'emit_child', invocation_id, event: payload })
         : this.transport.request({ type: 'emit_event', bus_id: this.bus.id, event: payload })
     Session.prune(reply)
-    Session.handles.set(reply.handle, new WeakRef(event))
-    Session.cleanup.register(event, reply.handle)
+    Session.bind(reply.handle, event)
     // The daemon already put ready calls on the transport. Deliver them
     // after emit returns, before timers, as with embedded callbacks.
     if (this.listening) queueMicrotask(() => this.receive())
@@ -398,9 +412,15 @@ export class Session {
       : { type: 'wait_event_completed' }
     const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
     if (event.event_status === 'completed') return event
-    const model = event.constructor as unknown as { fromJSON(data: unknown): T }
-    const snapshot = hydrate(model.fromJSON(reply.event), event)
-    const record = reply.event as { event_results?: Record<string, { event_children?: string[] }> }
+    this.applySnapshot(event, reply.event)
+    return event
+  }
+
+  private applySnapshot(event: BaseEvent, data: unknown): BaseEvent {
+    // Only the lifecycle belongs to the remote execution. Re-decoding the
+    // caller's already-typed payload can run one-way Zod transforms twice.
+    const record = data as { event_results?: Record<string, { event_children?: string[] }> }
+    const snapshot = hydrate(new BaseEvent(record), event)
     if (Object.values(record.event_results ?? {}).some((result) => result.event_children?.length)) {
       for (const child of this.children(event.event_id) ?? []) {
         const id = child.event_emitted_by_handler_id

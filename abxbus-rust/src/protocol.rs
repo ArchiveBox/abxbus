@@ -116,7 +116,7 @@ pub enum HostToCoreMessage {
         event: Map<String, Value>,
     },
     ForwardEvent {
-        bus_id: String,
+        handle: String,
         event_id: String,
         event_timeout: Option<f64>,
     },
@@ -148,6 +148,8 @@ pub enum HostToCoreMessage {
         event_id: Option<String>,
         #[serde(default)]
         ids_only: bool,
+        #[serde(default)]
+        include_result_metadata: Option<bool>,
     },
     AddEvent {
         bus_id: String,
@@ -240,6 +242,7 @@ pub enum HandlerOutcome {
 pub enum CoreToHostMessage {
     BusRegistered {
         bus_id: String,
+        handle: String,
     },
     HandlerRegistered {
         handler_id: String,

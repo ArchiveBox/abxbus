@@ -93,7 +93,7 @@ fn close_session_drains_pending_invocations() {
 fn emitting_and_handling_on_the_same_connection() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();
-    let Reply::BusRegistered { bus_id } = host
+    let Reply::BusRegistered { bus_id, .. } = host
         .request(Request::RegisterBus {
             process_id: None,
             include_result_metadata: false,
@@ -179,7 +179,7 @@ fn emitting_and_handling_on_the_same_connection() {
 fn future_find_and_filter_share_the_emitting_connection() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();
-    let Reply::BusRegistered { bus_id } = host
+    let Reply::BusRegistered { bus_id, .. } = host
         .request(Request::RegisterBus {
             process_id: None,
             include_result_metadata: false,
@@ -239,7 +239,7 @@ fn future_find_and_filter_share_the_emitting_connection() {
 fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();
-    let Reply::BusRegistered { bus_id } = host
+    let Reply::BusRegistered { bus_id, .. } = host
         .request(Request::RegisterBus {
             process_id: None,
             include_result_metadata: false,
@@ -335,7 +335,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();
     let other = TachyonTransport::connect(&path).unwrap();
-    let Reply::BusRegistered { bus_id } = host
+    let Reply::BusRegistered { bus_id, .. } = host
         .request(Request::RegisterBus {
             process_id: None,
             include_result_metadata: false,
@@ -458,7 +458,7 @@ fn shared_bus_large_event_and_disconnect() {
     let (_dir, daemon, path) = start();
     let connect = || {
         let host = TachyonTransport::connect(&path).unwrap();
-        let Reply::BusRegistered { bus_id } = host
+        let Reply::BusRegistered { bus_id, .. } = host
             .request(Request::RegisterBus {
                 process_id: None,
                 include_result_metadata: false,

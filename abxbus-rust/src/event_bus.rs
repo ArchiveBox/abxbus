@@ -155,6 +155,7 @@ impl Drop for RunloopOwner {
 }
 
 struct BusRuntime {
+    handle: std::sync::OnceLock<String>,
     host_callbacks: bool,
     queue: Mutex<PendingEventQueue<Arc<BaseEvent>>>,
     queue_notify: Event,
@@ -612,6 +613,15 @@ impl EventBus {
         Self::live_instances().find(|bus| bus.id == eventbus_id)
     }
     pub fn event_bus_for_event(event: &Arc<BaseEvent>) -> Option<Arc<EventBus>> {
+        // Deserializing a snapshot preserves its public ID, not its live
+        // transport. Match the emitting instance even when both are alive.
+        let owner = event.runtime_eventbus_id();
+        let resolve = |id: &str| match &owner {
+            Some(original) if &**original == id => {
+                Self::live_instances().find(|bus| Arc::ptr_eq(&bus.id_ref, original))
+            }
+            _ => Self::live_instance_by_id(id),
+        };
         let event_id = event.inner.lock().event_id.clone();
         if let Some(current_bus_id) = CURRENT_EVENT_ID.with(|current_event_id| {
             CURRENT_BUS_ID.with(|current_bus_id| {
@@ -620,14 +630,12 @@ impl EventBus {
                     .flatten()
             })
         }) {
-            if let Some(bus) = Self::live_instance_by_id(&current_bus_id) {
+            if let Some(bus) = resolve(&current_bus_id) {
                 return Some(bus);
             }
         }
 
-        event
-            .runtime_eventbus_id()
-            .and_then(|eventbus_id| Self::live_instance_by_id(&eventbus_id))
+        owner.as_deref().and_then(resolve)
     }
 
     pub fn event_bus_for_event_id(event_id: &str) -> Option<Arc<EventBus>> {
@@ -771,6 +779,7 @@ impl EventBus {
             handlers: Arc::new(Mutex::new(HashMap::new())),
             owner: None,
             runtime: Arc::new(BusRuntime {
+                handle: Default::default(),
                 host_callbacks: !native,
                 queue: Mutex::default(),
                 queue_notify: Event::new(),
@@ -974,6 +983,13 @@ impl EventBus {
         }
     }
 
+    // A public ID survives serialization and may be supplied by the caller.
+    // Only this handle identifies a particular live registration for IPC.
+    #[doc(hidden)]
+    pub fn handle(&self) -> &str {
+        self.runtime.handle.get_or_init(uuid_v7_string)
+    }
+
     pub fn label(&self) -> String {
         format!(
             "{}#{}",
@@ -1073,6 +1089,7 @@ impl EventBus {
                     bus_id: self.id.clone(),
                     event_id: None,
                     ids_only: true,
+                    include_result_metadata: None,
                 })
                 .expect("event_history")
             else {
@@ -2446,13 +2463,14 @@ impl EventBus {
     }
 
     #[doc(hidden)]
-    pub fn add_event(&self, record: Value) -> Result<(), String> {
+    pub fn add_event(&self, record: Value) -> Result<Arc<BaseEvent>, String> {
+        let _guard = self.runtime.shared_emit.lock();
         let event = BaseEvent::try_from_json_value(record)?;
         if !self.register_in_history(event.clone(), None) {
             return Err("EventBus history limit reached".into());
         }
         self.track_event_ttl_deadline(&event);
-        Ok(())
+        Ok(event)
     }
 
     fn register_in_history(

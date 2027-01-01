@@ -717,7 +717,10 @@ export class EventBus {
     if (typeof record.event_handler_detect_file_paths === 'boolean') {
       options.event_handler_detect_file_paths = record.event_handler_detect_file_paths
     }
-    const bus = new EventBus(name, options)
+    // A restored snapshot shares the source's public ID, but its pending
+    // queue and handlers must not replace those of a live connection.
+    const bus = new EventBus(undefined, options)
+    bus.name = name
 
     const raw_handlers = record.handlers ?? {}
     if (!raw_handlers || typeof raw_handlers !== 'object' || Array.isArray(raw_handlers)) {

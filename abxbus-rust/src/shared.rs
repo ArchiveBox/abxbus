@@ -64,7 +64,7 @@ impl Drop for DispatchContext {
 impl EventBus {
     pub(super) fn connect(name: String, options: EventBusOptions, path: &Path) -> Arc<Self> {
         let host = Arc::new(TachyonTransport::connect(path).expect("connect to abxbusd"));
-        let Reply::BusRegistered { bus_id } = host
+        let Reply::BusRegistered { bus_id, handle } = host
             .request_sync(Request::RegisterBus {
                 process_id: Some(std::process::id()),
                 include_result_metadata: true,
@@ -86,6 +86,7 @@ impl EventBus {
             false,
             Some(host.clone()),
         );
+        bus.runtime.handle.set(handle).expect("new bus");
         let weak = Arc::downgrade(&bus);
         // Register the receive before exposing the bus. Otherwise even a
         // synchronous first registration can race the receiver's startup.
@@ -351,6 +352,9 @@ impl TachyonTransport {
                 bus_id: bus_id.into(),
                 event_id: None,
                 ids_only: false,
+                // Live results carry timeout and type information for the
+                // host. A history export must match BaseEvent::to_json_value.
+                include_result_metadata: Some(false),
             })
             .expect("event_history")
         else {
@@ -438,7 +442,7 @@ impl TachyonTransport {
                     event: payload,
                     pruned_results,
                 } = source.request_sync(Request::ForwardEvent {
-                    bus_id: bus.id.clone(),
+                    handle: bus.handle().to_owned(),
                     event_id,
                     event_timeout: event.inner.lock().event_timeout,
                 })?

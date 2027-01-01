@@ -34,6 +34,11 @@ func NewEventHistory(max_history_size *int, max_history_drop bool) *EventHistory
 }
 
 func (h *EventHistory) AddEvent(event *BaseEvent) {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		reply := h.bus.session.must(map[string]any{"type": "add_event", "bus_id": h.bus.ID, "event": event})
+		bindEvent(reply.Handles[0], event)
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// Iterate live records directly during eviction and TTL checks. Only
@@ -64,8 +69,15 @@ func (h *EventHistory) history(id *string, idsOnly bool) coreReply {
 				// Always read the current snapshot from Rust, including TTL
 				// pruning that occurred after the original event completed.
 				original.mu.Lock()
-				original.applySnapshot(event)
+				// A completion delivery can overtake this history request.
+				// Never rewind the caller or strand an existing Done waiter.
+				if original.EventStatus != "completed" || event.EventStatus == "completed" {
+					original.applySnapshot(h.bus, event)
+				}
 				original.mu.Unlock()
+				if event.EventStatus == "completed" {
+					original.signalCompleted()
+				}
 				reply.Events[i] = original
 			}
 		}

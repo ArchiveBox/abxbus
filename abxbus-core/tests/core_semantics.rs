@@ -54,7 +54,7 @@ fn canonical_utc_requires_a_valid_calendar_date() {
 
 fn attach(core: &Arc<Core>, name: &str) -> (Arc<Session>, String) {
     let host = core.connect();
-    let Reply::BusRegistered { bus_id } = host
+    let Reply::BusRegistered { bus_id, .. } = host
         .dispatch(Request::RegisterBus {
             process_id: None,
             include_result_metadata: false,
@@ -161,6 +161,42 @@ fn separate_cores_with_same_bus_name() {
             event_id: event.clone()
         })
         .is_err());
+    assert_eq!(wait(&second, &event, false)["event_id"], event);
+}
+
+#[test]
+fn independent_buses_with_the_same_explicit_id() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let id = abxbus_core::abxbus::id::uuid_v7_string();
+    let create = || {
+        let session = core.connect();
+        let Reply::BusRegistered { handle, .. } = session
+            .dispatch(Request::RegisterBus {
+                name: "HistoryOrderBus".into(),
+                process_id: Some(std::process::id()),
+                options: EventBusOptions {
+                    id: Some(id.clone()),
+                    ..Default::default()
+                },
+                include_result_metadata: false,
+                first_result_snapshot: false,
+            })
+            .unwrap()
+        else {
+            panic!("missing bus")
+        };
+        (session, handle)
+    };
+    let (first, a) = create();
+    let (second, b) = create();
+    assert_ne!(a, b);
+    let event = emit(&first, &id);
+    assert_eq!(wait(&first, &event, false)["event_id"], event);
+    assert!(second
+        .dispatch(Request::GetEvent { event_id: event })
+        .is_err());
+    first.close();
+    let event = emit(&second, &id);
     assert_eq!(wait(&second, &event, false)["event_id"], event);
 }
 

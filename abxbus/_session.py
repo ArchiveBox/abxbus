@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import os
+import weakref
 from collections.abc import Iterator
 from contextvars import Context, ContextVar
 from typing import TYPE_CHECKING, Any, cast
@@ -87,7 +88,8 @@ class _EventHistory(EventHistory[BaseEvent[Any]]):
     def __setitem__(self, key: str, event: BaseEvent[Any]) -> None:
         if key != event.event_id:
             raise ValueError('History key must match event_id')
-        self.session.request('add_event', bus_id=self.session.bus.id, event=event)
+        reply = self.session.request('add_event', bus_id=self.session.bus.id, event=event)
+        self.session.transport.bind_event(reply['handles'][0], event)
 
     def get(self, key: object, default: Any = None, /) -> Any:
         if not isinstance(key, str):
@@ -129,7 +131,9 @@ class Session:
     def __init__(self, path: str, bus: EventBus, bus_id: str | None) -> None:
         self.transport = _core.TachyonTransport(path)
         self.invocation: ContextVar[int | None] = ContextVar('invocation_id', default=None)
-        self.bus = bus
+        # An idle transport must not keep the bus (and its remote
+        # registrations) alive until the next cyclic collection.
+        self._bus = weakref.ref(bus)
         self.event_types: dict[str, type[BaseEvent[Any]]] = {}
         self.listener: asyncio.Task[None] | None = None
         self.calls: dict[int, asyncio.Task[None]] = {}
@@ -149,15 +153,24 @@ class Session:
             'event_handler_detect_file_paths': bus.event_handler_detect_file_paths,
             'max_handler_recursion_depth': bus.max_handler_recursion_depth,
         }
-        bus.id = self.request(
+        reply = self.request(
             'register_bus',
             name=bus.name,
             process_id=os.getpid(),
             options=options,
             first_result_snapshot=True,
             include_result_metadata=True,
-        )['bus_id']
+        )
+        bus.id = reply['bus_id']
+        self.handle = reply['handle']
         bus.event_history = _EventHistory(self, bus.event_history)
+
+    @property
+    def bus(self) -> EventBus:
+        bus = self._bus()
+        if bus is None:
+            raise RuntimeError('session closed')
+        return bus
 
     def hydrate(self, record: dict[str, Any]) -> BaseEvent[Any]:
         model = next(
@@ -351,7 +364,7 @@ class Session:
             # Forward the daemon's original event. Only the original emitter
             # owns a completion subscription and its matching release.
             snapshot = source.request(
-                'forward_event', bus_id=self.bus.id, event_id=event.event_id, event_timeout=event.event_timeout
+                'forward_event', handle=self.handle, event_id=event.event_id, event_timeout=event.event_timeout
             )['event']
             event.event_path = snapshot['event_path']
             event.event_pending_bus_count = snapshot['event_pending_bus_count']
