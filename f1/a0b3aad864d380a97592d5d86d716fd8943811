@@ -1,0 +1,41 @@
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_0369dd3d1ade37 7
+abxbus-go/helpers.go
+  s_13875c652141e9::t_0369dd3d1ade37 30-32,34-37
+abxbus-rust/src/dispatch.rs
+  s_13875c652141e9::t_0369dd3d1ade37 186-222,233
+  s_13875c652141e9::t_809cd61dea7f80 223-232,234-236
+abxbus-rust/src/base_event.rs
+  s_13875c652141e9::t_0369dd3d1ade37 34
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_0369dd3d1ade37 319-330
+  s_d98318136cd007::t_10fbead4c547d7 318
+abxbus-ts/src/helpers.ts
+  s_13875c652141e9::t_61e40ab9325d74 6,48-51
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_b5a0ea57227106 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f1a0b3aad864d380a97592d5d86d716fd8943811",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_d98318136cd007": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cf8d-8678-7be1-b2c0-643e234b4182",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
