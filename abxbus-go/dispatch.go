@@ -72,7 +72,7 @@ func newPendingEventQueue() *pendingEventQueue {
 	return q
 }
 
-func (q *pendingEventQueue) push(event *BaseEvent) {
+func (q *pendingEventQueue) push(event *BaseEvent) uint32 {
 	q.next++
 	for q.next == 0 || q.events[q.next] != nil {
 		q.next++
@@ -81,6 +81,18 @@ func (q *pendingEventQueue) push(event *BaseEvent) {
 	lockCall("abxbus_queue_push", q.id, uint64(q.next))
 	wasmMemory.Unlock()
 	q.events[q.next] = event
+	return q.next
+}
+
+func (q *pendingEventQueue) claimParallel(manager *LockManager, token uint32, event *BaseEvent) bool {
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	transferEventID(event.EventID)
+	if lockCall("abxbus_claim_parallel", manager.id, q.id, uint64(token)) == 0 {
+		return false
+	}
+	delete(q.events, token)
+	return true
 }
 
 func (q *pendingEventQueue) pop() *BaseEvent {
@@ -128,40 +140,15 @@ func (l *LockManager) matchWaiters(kind string, waiters map[uint64]*findWaiter, 
 	}
 }
 
-func (q *pendingEventQueue) remove(event *BaseEvent, byID, all bool) bool {
-	// A restored queue may contain the same event more than once. Only in
-	// that case must we ask Rust which matching handle is first.
-	var match uint32
+func (q *pendingEventQueue) remove(event *BaseEvent) {
 	for token, queued := range q.events {
-		if queued != event && (!byID || queued.EventID != event.EventID) {
-			continue
-		}
-		if all {
+		if queued == event || queued.EventID == event.EventID {
 			wasmMemory.Lock()
 			lockCall("abxbus_queue_take", q.id, uint64(token))
 			wasmMemory.Unlock()
 			delete(q.events, token)
-		} else if match != 0 {
-			wasmMemory.Lock()
-			defer wasmMemory.Unlock()
-			for i := 0; i < len(q.events); i++ {
-				t := uint32(lockCall("abxbus_queue_get", q.id, uint64(i)))
-				if q.events[t] == event || (byID && q.events[t].EventID == event.EventID) {
-					lockCall("abxbus_queue_remove", q.id, uint64(i))
-					delete(q.events, t)
-					return true
-				}
-			}
 		}
-		match = token
 	}
-	if !all && match != 0 {
-		wasmMemory.Lock()
-		lockCall("abxbus_queue_take", q.id, uint64(match))
-		wasmMemory.Unlock()
-		delete(q.events, match)
-	}
-	return match != 0
 }
 
 func (q *pendingEventQueue) ids() []string {

@@ -374,6 +374,23 @@ pub extern "C" fn abxbus_next_match(id: u32, after: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_claim_parallel(id: u32, queue: u32, token: u32) -> bool {
+    // A concurrent runner or now() can consume this handle during the
+    // pending hook. In that case it already owns both dispatch and cleanup.
+    QUEUES.with_borrow_mut(|(_, entries)| {
+        let queue = entries.get_mut(&queue).unwrap();
+        if token == 0
+            || !queue.iter().rev().any(|&item| item == token)
+            || abxbus_claim_event(id, false, false) != 1
+        {
+            return false;
+        }
+        queue.take_last(|&item| item == token);
+        true
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_claim_queue_head(id: u32, queue: u32, expected: u32) -> u32 {
     // A handler can pause the runner or jump the head while the host
     // awaits a permit. Check both again before committing the claim.

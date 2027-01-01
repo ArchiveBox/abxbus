@@ -106,6 +106,34 @@ mod _core {
         fn begin(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
             self.processing.bind(id.py()).add(id)
         }
+        fn claim_parallel(
+            &self,
+            event: &Bound<'_, PyAny>,
+            queue: &Bound<'_, PyAny>,
+            dequeued: bool,
+        ) -> PyResult<bool> {
+            let py = event.py();
+            if !dequeued {
+                if queue.is_none() {
+                    return Ok(false);
+                }
+                let native = queue.getattr(pyo3::intern!(py, "_queue"))?;
+                let mut queue = native.cast::<PendingEventQueue>()?.borrow_mut();
+                // asyncio runs deferred callbacks in FIFO order. Prefer
+                // the head on a burst and the tail behind a serial backlog.
+                // now() or the main consumer may have already taken it.
+                let found = if queue.0.get(0).is_some_and(|item| item.is(event)) {
+                    queue.0.next_event()
+                } else {
+                    queue.0.take_last(|item| item.is(event))
+                };
+                if found.is_none() {
+                    return Ok(false);
+                }
+            }
+            self.begin(&event.getattr(pyo3::intern!(py, "event_id"))?)?;
+            Ok(true)
+        }
         fn complete(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
             self.in_flight.bind(id.py()).discard(id)?;
             Ok(())

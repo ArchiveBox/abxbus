@@ -49,7 +49,8 @@ thread_local! {
 // Context snapshots belong to this process, not to the daemon's event
 // history. Keep them alive only through the terminal delivery, even when
 // the emitter drops its Arc immediately or registration fails.
-static CONTEXTS: std::sync::LazyLock<Mutex<HashMap<String, dcontext::ContextSnapshot>>> =
+type Context = (Weak<BaseEvent>, Option<dcontext::ContextSnapshot>);
+static CONTEXTS: std::sync::LazyLock<Mutex<HashMap<String, Context>>> =
     std::sync::LazyLock::new(Default::default);
 
 struct DispatchContext(String);
@@ -125,10 +126,16 @@ impl EventBus {
                 calls.lock().insert(invocation_id, handle);
                 let calls = calls.clone();
                 Self::handler_call_executor().spawn_ok(async move {
-                    let work =
-                        std::panic::AssertUnwindSafe(bus.invoke(invocation_id, handler_id, event))
-                            .catch_unwind();
-                    let context = dispatch_context.and_then(|id| CONTEXTS.lock().get(&id).cloned());
+                    let (owner, context) = dispatch_context
+                        .and_then(|id| CONTEXTS.lock().get(&id).cloned())
+                        .unwrap_or_default();
+                    let work = std::panic::AssertUnwindSafe(bus.invoke(
+                        invocation_id,
+                        handler_id,
+                        event,
+                        owner,
+                    ))
+                    .catch_unwind();
                     let work =
                         dcontext::ContextFutureExt::attach(work, context.unwrap_or_default());
                     let result = Abortable::new(work, registration).await;
@@ -252,11 +259,35 @@ impl EventBus {
         matches
     }
 
-    async fn invoke(&self, id: u64, handler_id: String, payload: Value) -> Result<Value, String> {
+    async fn invoke(
+        &self,
+        id: u64,
+        handler_id: String,
+        payload: Value,
+        owner: Weak<BaseEvent>,
+    ) -> Result<Value, String> {
         let event = BaseEvent::try_from_json_value(payload)?;
         event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
         let (event_id, pattern, mode) = {
             let inner = event.inner.lock();
+            // The caller may already be inspecting the original Arc when
+            // its handler starts. Publish only this invocation's fields.
+            if let Some(owner) = owner.upgrade() {
+                let mut data = owner.inner.lock();
+                if data.event_status != EventStatus::Completed {
+                    data.event_status = inner.event_status;
+                    data.event_started_at.clone_from(&inner.event_started_at);
+                    if let Some(result) = inner.event_results.get(&handler_id) {
+                        if data
+                            .event_results
+                            .insert(handler_id.clone(), result.clone())
+                            .is_none()
+                        {
+                            data.event_result_order.push(handler_id.clone());
+                        }
+                    }
+                }
+            }
             (
                 inner.event_id.clone(),
                 inner.event_type.clone(),
@@ -428,12 +459,14 @@ impl TachyonTransport {
         let Value::Object(payload) = event.to_json_value() else {
             return Err("invalid event".into());
         };
-        let context = EventBus::capture_context_snapshot().map(|snapshot| {
-            let id = uuid::Uuid::new_v4().to_string();
-            CONTEXTS.lock().insert(id.clone(), snapshot);
-            DispatchContext(id)
-        });
-        let dispatch_context = context.as_ref().map(|c| c.0.clone());
+        // Bind before sending: a reader on another worker can receive the
+        // invocation before emit returns the daemon's persistent handle.
+        let context = DispatchContext(uuid::Uuid::new_v4().to_string());
+        CONTEXTS.lock().insert(
+            context.0.clone(),
+            (Arc::downgrade(event), EventBus::capture_context_snapshot()),
+        );
+        let dispatch_context = Some(context.0.clone());
         let request = match (child, INVOCATION.get()) {
             (true, Some(invocation_id)) => Request::EmitChild {
                 dispatch_context,

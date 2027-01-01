@@ -912,9 +912,7 @@ impl EventBus {
         let removed = {
             let mut queue = self.runtime.queue.lock();
             if queue
-                .take(|queued| {
-                    Arc::ptr_eq(queued, &event) || queued.inner.lock().event_id == event_id
-                })
+                .take_last(|queued| Arc::ptr_eq(queued, &event))
                 .is_some()
             {
                 self.runtime

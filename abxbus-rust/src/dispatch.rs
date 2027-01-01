@@ -427,6 +427,13 @@ impl<T> PendingEventQueue<T> {
         self.0.remove(index)
     }
 
+    // Parallel emit normally reclaims the item it just appended. A peer
+    // may have enqueued another event, but cannot reuse its live handle.
+    pub fn take_last(&mut self, matches: impl FnMut(&T) -> bool) -> Option<T> {
+        let index = self.0.iter().rposition(matches)?;
+        self.0.remove(index)
+    }
+
     pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
         self.0.iter()
     }

@@ -1033,14 +1033,16 @@ export class EventBus {
     }
 
     original_event.event_pending_bus_count += 1
-    this.queue.push(original_event)
+    const token = this.queue.push(original_event)
     original_event._notifyDispatchChange()
     switch (this.locks._scheduleEvent(original_event)) {
       case 1:
         this.scheduleMicrotask(() => void this._runloop())
         break
       case 2:
-        this._startParallelEventTaskFromQueue(original_event)
+        if (this.queue.claimParallel(token, original_event.event_id, this.locks._inFlight)) {
+          this.scheduleMicrotask(() => void this._processEvent(original_event))
+        }
         break
     }
 
@@ -1223,18 +1225,6 @@ export class EventBus {
     if (!this.locks._startRunloop()) return
     this.scheduleMicrotask(() => {
       void this._runloop()
-    })
-  }
-
-  private _startParallelEventTaskFromQueue(event: BaseEvent): void {
-    const queue_index = this.queue.indexOf(event)
-    if (queue_index < 0 && event.event_status === 'completed') return
-    if (!this.locks._inFlight.claim(event.event_id)) return
-    if (queue_index >= 0) {
-      this.queue.remove(queue_index)
-    }
-    this.scheduleMicrotask(() => {
-      void this._processEvent(event)
     })
   }
 

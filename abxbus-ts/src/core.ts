@@ -20,6 +20,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_next_match: (id: number, after: number) => number
   abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
   abxbus_claim_queue_head: (id: number, queue: number, expected: number) => 0 | 1 | 2
+  abxbus_claim_parallel: (id: number, queue: number, token: number) => number
   abxbus_settle_buses: (pending: number, settled: number) => number
   abxbus_completion_ready: (force: boolean, pending: boolean, blocked: boolean) => number
   abxbus_track_ttl: (id: number, deadline: number) => void
@@ -108,6 +109,9 @@ export class InFlightEventIDs extends Set<string> {
   }
   claimHead(key: string, queue: number, token: number): 0 | 1 | 2 {
     return core.abxbus_claim_queue_head(this.transfer(key), queue, token)
+  }
+  claimParallel(key: string, queue: number, token: number): boolean {
+    return Boolean(core.abxbus_claim_parallel(this.transfer(key), queue, token))
   }
   override add(value: string): this {
     this.claim(value)
@@ -240,10 +244,17 @@ export class PendingEventQueue<T extends object> {
     return -1
   }
 
-  push(event: T): void {
+  claimParallel(token: number, key: string, active: InFlightEventIDs): boolean {
+    if (!active.claimParallel(key, this.id, token)) return false
+    this.refs.delete(token)
+    return true
+  }
+
+  push(event: T): number {
     const token = this.token()
     this.refs.set(token, event)
     core.abxbus_queue_push(this.id, token)
+    return token
   }
 
   remove(index: number): void {

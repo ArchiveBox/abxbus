@@ -822,9 +822,8 @@ class EventBus:
 
     def _start_parallel_event_task_from_queue(self, event: BaseEvent[Any], claimed: bool = False) -> None:
         """Launch only the owner of the queue entry, including during a queue jump."""
-        if not claimed and not self.remove_event_from_pending_queue(event):
+        if not self._runloop.claim_parallel(event, self.pending_event_queue, claimed):
             return
-        self._runloop.begin(event.event_id)
 
         async def process_parallel_event() -> None:
             try:

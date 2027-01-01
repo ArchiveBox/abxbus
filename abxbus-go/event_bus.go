@@ -660,7 +660,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		settleEventProcessing(original_event, 1)
 		return original_event
 	}
-	b.pendingEventQueue.push(original_event)
+	token := b.pendingEventQueue.push(original_event)
 	b.mu.Unlock()
 	b.trimEventHistory(true)
 	b.notifyEventChange(original_event, "pending")
@@ -669,7 +669,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 	case 1:
 		go b.runloop(context.Background())
 	case 2:
-		b.startParallelEventTaskFromQueue(original_event)
+		b.startParallelEventTaskFromQueue(original_event, token)
 	case 3:
 		go func(result *EventResult) {
 			_ = result.waitWithContext(context.Background())
@@ -832,19 +832,13 @@ func (b *EventBus) trimEventHistory(includeTTL bool) {
 	}
 }
 
-func (b *EventBus) startParallelEventTaskFromQueue(event *BaseEvent) {
+func (b *EventBus) startParallelEventTaskFromQueue(event *BaseEvent, token uint32) {
 	b.mu.Lock()
-	if b.locks.eventCall("abxbus_claim_event", event.EventID) == 0 {
-		b.mu.Unlock()
-		return
-	}
-	removed := b.pendingEventQueue.remove(event, true, false)
-	if !removed && event.shouldSkipHandlerExecution() {
-		b.locks.eventCall("abxbus_event_finished", event.EventID)
-		b.mu.Unlock()
-		return
-	}
+	claimed := b.pendingEventQueue.claimParallel(b.locks, token, event)
 	b.mu.Unlock()
+	if !claimed {
+		return
+	}
 
 	firstHandlerStarted := make(chan struct{})
 	go func() {
@@ -1521,7 +1515,7 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			busEventLock := bus.locks.getLockForEvent(originalEvent)
 			bypassEventLocks := dispatchCall("abxbus_bypass_event_lock", b.locks.id, flag(bus == b), flag(initiatingLock != nil && busEventLock == initiatingLock)) != 0
 			bus.mu.Lock()
-			bus.pendingEventQueue.remove(originalEvent, true, true)
+			bus.pendingEventQueue.remove(originalEvent)
 			claim := bus.locks.eventCall("abxbus_claim_event", originalEvent.EventID, flag(bypassEventLocks), flag(bypassEventLocks && bus.eventHasLocalActiveResults(originalEvent)))
 			bus.mu.Unlock()
 			if claim == 0 {

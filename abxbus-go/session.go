@@ -252,18 +252,27 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 		event := call.Event
 		event.Bus = bus
 		event.invocationID = call.InvocationID
+		result := event.EventResults[call.HandlerID]
+		result.Event, result.Handler = event, h
 		if call.DispatchContext != "" {
 			if ref, ok := eventHandles.Load(call.DispatchContext); ok {
 				if owner := ref.(weak.Pointer[BaseEvent]).Value(); owner != nil {
 					owner.mu.Lock()
 					event.dispatchCtx = owner.dispatchCtx
+					// A late delivery must never undo a terminal snapshot.
+					if owner.EventStatus != "completed" {
+						owner.EventStatus = event.EventStatus
+						owner.EventStartedAt = event.EventStartedAt
+						if owner.EventResults == nil {
+							owner.EventResults = make(map[string]*EventResult)
+						}
+						owner.storeEventResultLocked(call.HandlerID, result)
+					}
 					owner.mu.Unlock()
 					ctx = mergeHandlerContext(ctx, event.dispatchCtx)
 				}
 			}
 		}
-		result := event.EventResults[call.HandlerID]
-		result.Event, result.Handler = event, h
 		ctx = context.WithValue(ctx, handlerExecutionContextKey{}, result)
 		err = bus.locks.runWithHandlerDispatchContext(result, ctx, func() error {
 			var handlerErr error
@@ -362,18 +371,19 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	}
 	// WaitInvocation can beat the emit reply on another goroutine. Bind
 	// before submitting, and never send Go context values over IPC.
-	if event.dispatchCtx != nil {
-		token := newUUIDv7String()
-		bindEvent(token, event)
-		operation["dispatch_context"] = token
-	}
+	token := newUUIDv7String()
+	eventHandles.Store(token, weak.Make(event))
+	operation["dispatch_context"] = token
 	reply := s.must(operation)
+	event.mu.Lock()
 	event.Bus = bus
 	event.EventPath = append(event.EventPath, bus.Label())
 	event.EventPendingBusCount++
+	event.mu.Unlock()
 	bindEvent(reply.Handle, event)
 	s.deliveries.Add(1)
 	go func() {
+		defer eventHandles.Delete(token)
 		_, err := s.wait(event, false, EventWaitOptions{})
 		// Rust owns idle detection. Its reply can precede the last FFI
 		// delivery, so wake local readers only after publishing the result.
