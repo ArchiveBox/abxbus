@@ -458,7 +458,7 @@ impl BaseEvent {
     pub async fn now_with_context(
         self: &Arc<Self>,
         options: EventWaitOptions,
-        initiating: Option<(String, String, String)>,
+        initiating: Option<Arc<crate::event_bus::EventBus>>,
     ) -> Result<Arc<Self>, String> {
         self.ensure_attached_or_completed()?;
         if options.timeout.is_some_and(|timeout| timeout < 0.0) {
@@ -480,9 +480,7 @@ impl BaseEvent {
             // on the queue jump. A caller timeout does not cancel the work.
             // A forwarded event's most recent bus is not necessarily the
             // one whose lock is held by the awaiting invocation.
-            let context = initiating.or_else(|| {
-                crate::event_bus::EventBus::mark_blocks_parent_completion_if_awaited(self.clone())
-            });
+            let context = initiating.or_else(|| crate::event_bus::EventBus::awaiting_bus(self));
             crate::event_bus::EventBus::spawn_queue_jump_if_waited_with_context(
                 self.clone(),
                 context,

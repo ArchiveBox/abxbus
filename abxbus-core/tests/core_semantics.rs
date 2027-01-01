@@ -339,6 +339,37 @@ fn now_does_not_wait_for_an_unrelated_bus_with_the_same_ids() {
 }
 
 #[test]
+fn handler_lookups_use_the_current_registration_for_identical_ids() {
+    use abxbus_core::abxbus::{base_event::BaseEvent, event_bus::EventBus};
+    use futures::executor::block_on;
+
+    let first = EventBus::new(Some("First".into()));
+    let second = EventBus::new_with_options(
+        Some("Second".into()),
+        EventBusOptions {
+            id: Some(first.id.clone()),
+            ..Default::default()
+        },
+    );
+    let event = BaseEvent::new("ParentEvent", Default::default());
+    let copy = BaseEvent::from_json_value(event.to_json_value());
+    block_on(first.emit_base(event).wait()).unwrap();
+    second.on_raw("ParentEvent", "lookup", |event| async move {
+        let id = event.inner.lock().event_id.clone();
+        let owner = EventBus::event_bus_for_event_id(&id).unwrap();
+        let live = EventBus::event_for_event_id(&id).unwrap();
+        Ok(json!([owner.name, Arc::ptr_eq(&live, &event)]))
+    });
+    let copy = second.emit_base(copy);
+    assert_eq!(
+        block_on(copy.event_result()).unwrap(),
+        Some(json!(["Second", true]))
+    );
+    first.destroy();
+    second.destroy();
+}
+
+#[test]
 fn independent_buses_with_the_same_explicit_id() {
     let core = Arc::new(Core::new(InMemoryStore::default()));
     let id = abxbus_core::abxbus::id::uuid_v7_string();

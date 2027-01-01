@@ -214,6 +214,12 @@ def test_shared_dispatch(runtime: str):
     if runtime != 'rust':
         suites += ('eventbus_history_gc' if runtime == 'ts' else 'history_gc',)
 
+    # Each file has two independently scheduled processes: the host and
+    # its private daemon. Oversubscribing both can starve a 1 ms handler
+    # for its entire 10 ms deadline while other hosts compile their files.
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    workers = max(1, cpus // 2)
+
     def run(args: list[str], directory: Path = cwd) -> None:
         with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
             assert daemon.stdout is not None
@@ -226,6 +232,7 @@ def test_shared_dispatch(runtime: str):
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
         suites += ('eventbus_registration',)
+
         # Node runs each file in its own process with its own global lock.
         # Preserve that isolation: a global-serial handler waiting on a gate
         # in one file must never occupy another file's global lock.
@@ -234,7 +241,7 @@ def test_shared_dispatch(runtime: str):
             name = name.replace('event_result', 'EventResult').replace('base_event', 'BaseEvent')
             run(['node', '--import', 'tsx', '--test', '--expose-gc', f'tests/{name}.test.ts'])
 
-        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(node, suites))
         return
     elif runtime == 'go':
@@ -252,7 +259,7 @@ def test_shared_dispatch(runtime: str):
                 assert tests, suite
                 run([binary, '-test.v', '-test.run', '^(' + '|'.join(tests) + ')$', '-test.timeout=10m'], cwd / 'tests')
 
-            with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 list(pool.map(go, suites))
         return
     else:

@@ -47,11 +47,7 @@ static QUEUE_JUMP_EXECUTOR: OnceLock<HandlerExecutor> = OnceLock::new();
 static SLOW_WARNING_SCHEDULER: OnceLock<SlowWarningScheduler> = OnceLock::new();
 static ALL_INSTANCES: OnceLock<Mutex<Vec<Weak<EventBus>>>> = OnceLock::new();
 thread_local! {
-    static CURRENT_TIMEOUT: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
-    static CURRENT_BUS_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static CURRENT_EVENT_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static CURRENT_HANDLER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static CURRENT_EVENT_CONCURRENCY: std::cell::RefCell<Option<EventConcurrencyMode>> = const { std::cell::RefCell::new(None) };
+    static CURRENT_HANDLER: std::cell::RefCell<Option<HandlerContext>> = const { std::cell::RefCell::new(None) };
 }
 
 // A remote invocation listens for the committed cancellation reason. The
@@ -72,37 +68,25 @@ impl Drop for HostCall {
 // Workers and the transport reader are shared by unrelated handlers. Restore
 // the previous context on nested calls and unwinding, not just normal return.
 struct HandlerContext {
+    bus: Weak<EventBus>,
+    event: Arc<BaseEvent>,
+    event_id: String,
+    handler_id: String,
+    concurrency: EventConcurrencyMode,
     timeout: Option<Arc<std::sync::atomic::AtomicBool>>,
-    bus: Option<String>,
-    event: Option<String>,
-    handler: Option<String>,
-    concurrency: Option<EventConcurrencyMode>,
 }
 
+struct HandlerGuard(Option<HandlerContext>);
+
 impl HandlerContext {
-    fn enter(
-        bus: String,
-        event: String,
-        handler: String,
-        concurrency: EventConcurrencyMode,
-    ) -> Self {
-        Self {
-            timeout: CURRENT_TIMEOUT.take(),
-            bus: CURRENT_BUS_ID.replace(Some(bus)),
-            event: CURRENT_EVENT_ID.replace(Some(event)),
-            handler: CURRENT_HANDLER_ID.replace(Some(handler)),
-            concurrency: CURRENT_EVENT_CONCURRENCY.replace(Some(concurrency)),
-        }
+    fn enter(self) -> HandlerGuard {
+        HandlerGuard(CURRENT_HANDLER.replace(Some(self)))
     }
 }
 
-impl Drop for HandlerContext {
+impl Drop for HandlerGuard {
     fn drop(&mut self) {
-        CURRENT_TIMEOUT.set(self.timeout.take());
-        CURRENT_BUS_ID.set(self.bus.take());
-        CURRENT_EVENT_ID.set(self.event.take());
-        CURRENT_HANDLER_ID.set(self.handler.take());
-        CURRENT_EVENT_CONCURRENCY.set(self.concurrency.take());
+        CURRENT_HANDLER.set(self.0.take());
     }
 }
 
@@ -542,86 +526,58 @@ impl EventBus {
     }
 
     fn current_handler_context_is_stale() -> bool {
-        let Some((current_event_id, current_handler_id)) = Self::current_handler_context() else {
-            return false;
-        };
-        if CURRENT_TIMEOUT
-            .with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)))
-        {
-            return true;
-        }
-
-        let Some(current_event) = Self::event_for_event_id(&current_event_id) else {
-            return false;
-        };
-        let Some(current_inner) = current_event.inner.try_lock() else {
-            return false;
-        };
-        let Some(result) = current_inner.event_results.get(&current_handler_id) else {
-            return false;
-        };
-        if result.status != EventResultStatus::Error {
-            return false;
-        }
-        result.error.as_ref().is_some_and(|error| {
-            error.starts_with("EventHandlerTimeoutError:")
-                || error.starts_with("EventHandlerCancelledError:")
-                || error.starts_with("EventHandlerAbortedError:")
+        CURRENT_HANDLER.with_borrow(|current| {
+            let Some(ctx) = current else { return false };
+            if ctx
+                .timeout
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                return true;
+            }
+            // The caller can be holding this very event's lock. Do not
+            // substitute a different live event with the same public ID.
+            let Some(data) = ctx.event.inner.try_lock() else {
+                return false;
+            };
+            data.event_results
+                .get(&ctx.handler_id)
+                .is_some_and(|result| {
+                    result.status == EventResultStatus::Error
+                        && result.error.as_ref().is_some_and(|error| {
+                            error.starts_with("EventHandlerTimeoutError:")
+                                || error.starts_with("EventHandlerCancelledError:")
+                                || error.starts_with("EventHandlerAbortedError:")
+                        })
+                })
         })
     }
 
     pub fn is_inside_handler_context() -> bool {
-        CURRENT_HANDLER_ID.with(|handler_id| handler_id.borrow().is_some())
-    }
-
-    fn current_handler_context() -> Option<(String, String)> {
-        CURRENT_EVENT_ID.with(|event_id| {
-            CURRENT_HANDLER_ID
-                .with(|handler_id| Some((event_id.borrow().clone()?, handler_id.borrow().clone()?)))
-        })
-    }
-
-    fn handler_context_is_active_in_runtime(&self, event_id: &str, handler_id: &str) -> bool {
-        let parent = { self.runtime.events.lock().get(event_id).cloned() };
-        let Some(parent) = parent else {
-            return false;
-        };
-        let status = {
-            parent
-                .inner
-                .lock()
-                .event_results
-                .get(handler_id)
-                .map(|result| result.status)
-        };
-        status.is_some_and(|status| {
-            matches!(
-                status,
-                EventResultStatus::Pending | EventResultStatus::Started
-            )
-        })
+        CURRENT_HANDLER.with_borrow(Option::is_some)
     }
 
     fn current_handler_event_shares_event_lock_with(&self, event: &Arc<BaseEvent>) -> bool {
-        let current_bus_id = CURRENT_BUS_ID.with(|bus_id| bus_id.borrow().clone());
-        let current_concurrency = CURRENT_EVENT_CONCURRENCY.with(|mode| *mode.borrow());
-        let (Some(current_bus_id), Some(current_concurrency)) =
-            (current_bus_id, current_concurrency)
-        else {
-            return false;
-        };
-        let target_concurrency = event
-            .inner
-            .lock()
-            .event_concurrency
-            .unwrap_or(self.event_concurrency);
-        match (current_concurrency, target_concurrency) {
-            (EventConcurrencyMode::GlobalSerial, EventConcurrencyMode::GlobalSerial) => true,
-            (EventConcurrencyMode::BusSerial, EventConcurrencyMode::BusSerial) => {
-                current_bus_id == self.id
+        CURRENT_HANDLER.with_borrow(|current| {
+            let Some(ctx) = current else { return false };
+            let Some(owner) = ctx.bus.upgrade() else {
+                return false;
+            };
+            let target = event
+                .inner
+                .lock()
+                .event_concurrency
+                .unwrap_or(self.event_concurrency);
+            match (ctx.concurrency, target) {
+                (EventConcurrencyMode::GlobalSerial, EventConcurrencyMode::GlobalSerial) => {
+                    Arc::ptr_eq(&owner.global_serial_lock, &self.global_serial_lock)
+                }
+                (EventConcurrencyMode::BusSerial, EventConcurrencyMode::BusSerial) => {
+                    Arc::ptr_eq(&owner.runtime, &self.runtime)
+                }
+                _ => false,
             }
-            _ => false,
-        }
+        })
     }
 
     pub(crate) fn raise_if_terminal_destroyed(&self) {
@@ -662,22 +618,14 @@ impl EventBus {
     pub fn event_bus_for_event(event: &Arc<BaseEvent>) -> Option<Arc<EventBus>> {
         // Inside a forwarding callback prefer that participant. Outside a
         // callback the latest accepting bus owns the public event reference.
-        let current = CURRENT_EVENT_ID.with_borrow(|id| {
-            let id = id.as_ref()?;
-            (*id == event.inner.lock().event_id)
-                .then(|| CURRENT_BUS_ID.with_borrow(Clone::clone))
+        let current = CURRENT_HANDLER.with_borrow(|current| {
+            let ctx = current.as_ref()?;
+            Arc::ptr_eq(&ctx.event, event)
+                .then(|| ctx.bus.upgrade())
                 .flatten()
         });
-        let buses = event.buses.lock();
         current
-            .and_then(|id| {
-                buses
-                    .iter()
-                    .rev()
-                    .filter_map(Weak::upgrade)
-                    .find(|bus| bus.id == id)
-            })
-            .or_else(|| buses.last()?.upgrade())
+            .or_else(|| event.buses.lock().last()?.upgrade())
             .filter(|bus| !bus.runtime.runloop.lock().destroyed())
     }
 
@@ -685,26 +633,34 @@ impl EventBus {
         if event_id.is_empty() {
             return None;
         }
-        if let Some(current_bus_id) = CURRENT_EVENT_ID.with(|current_event_id| {
-            CURRENT_BUS_ID.with(|current_bus_id| {
-                (current_event_id.borrow().as_deref() == Some(event_id))
-                    .then(|| current_bus_id.borrow().clone())
-                    .flatten()
+        CURRENT_HANDLER
+            .with_borrow(|current| {
+                current
+                    .as_ref()
+                    .filter(|ctx| ctx.event_id == event_id)?
+                    .bus
+                    .upgrade()
             })
-        }) {
-            if let Some(bus) = Self::live_instance_by_id(&current_bus_id) {
-                return Some(bus);
-            }
-        }
-
-        Self::live_instances().find(|bus| bus.runtime.events.lock().contains_key(event_id))
+            .or_else(|| {
+                Self::live_instances().find(|bus| bus.runtime.events.lock().contains_key(event_id))
+            })
     }
 
     pub fn event_for_event_id(event_id: &str) -> Option<Arc<BaseEvent>> {
         if event_id.is_empty() {
             return None;
         }
-        Self::live_instances().find_map(|bus| bus.runtime.events.lock().get(event_id).cloned())
+        CURRENT_HANDLER
+            .with_borrow(|current| {
+                current
+                    .as_ref()
+                    .filter(|ctx| ctx.event_id == event_id)
+                    .map(|ctx| ctx.event.clone())
+            })
+            .or_else(|| {
+                Self::live_instances()
+                    .find_map(|bus| bus.runtime.events.lock().get(event_id).cloned())
+            })
     }
 
     pub fn new(name: Option<String>) -> Arc<Self> {
@@ -2119,7 +2075,15 @@ impl EventBus {
             child.event_emitted_by_handler_id = Some(handler_id.to_owned());
             child.event_blocks_parent_completion = false;
         }
-        let _guard = HandlerContext::enter(self.id.clone(), parent_id, handler_id.to_owned(), mode);
+        let _guard = HandlerContext {
+            bus: self.registration.clone(),
+            event: parent.clone(),
+            event_id: parent_id,
+            handler_id: handler_id.to_owned(),
+            concurrency: mode,
+            timeout: None,
+        }
+        .enter();
         self.emit_shared_with_relation(event, true)
     }
 
@@ -2226,14 +2190,23 @@ impl EventBus {
             host.emit(self, &event, track_child, queue_jump)?;
             return Ok(event);
         }
-        let current_handler_context = Self::current_handler_context();
-        let emitted_from_active_handler =
-            current_handler_context
-                .as_ref()
-                .is_some_and(|(parent_id, handler_id)| {
-                    self.handler_context_is_active_in_runtime(parent_id, handler_id)
-                });
-        let emitted_inside_active_handler = current_handler_context.is_some();
+        let emitted_from_active_handler = CURRENT_HANDLER.with_borrow(|current| {
+            current.as_ref().is_some_and(|ctx| {
+                ctx.bus.ptr_eq(&self.registration)
+                    && ctx
+                        .event
+                        .inner
+                        .lock()
+                        .event_results
+                        .get(&ctx.handler_id)
+                        .is_some_and(|result| {
+                            matches!(
+                                result.status,
+                                EventResultStatus::Pending | EventResultStatus::Started
+                            )
+                        })
+            })
+        });
 
         let bus_label = self.label();
         let (event_id, already_in_event_path, should_skip_handler_execution) = {
@@ -2274,45 +2247,34 @@ impl EventBus {
             let mut inner = event.inner.lock();
             inner.event_pending_bus_count += 1;
             inner.event_path.push(bus_label);
-            if track_child && inner.event_parent_id.is_none() {
-                CURRENT_EVENT_ID.with(|id| {
-                    let current_parent = id.borrow().clone();
-                    if current_parent.as_deref() != Some(inner.event_id.as_str()) {
-                        inner.event_parent_id = current_parent;
+            if track_child {
+                CURRENT_HANDLER.with_borrow(|current| {
+                    let Some(ctx) = current else { return };
+                    if inner.event_parent_id.is_none() && ctx.event_id != inner.event_id {
+                        inner.event_parent_id = Some(ctx.event_id.clone());
                     }
-                });
-            }
-            if track_child
-                && emitted_from_active_handler
-                && inner.event_emitted_by_handler_id.is_none()
-            {
-                CURRENT_HANDLER_ID.with(|id| {
-                    inner.event_emitted_by_handler_id = id.borrow().clone();
+                    if emitted_from_active_handler && inner.event_emitted_by_handler_id.is_none() {
+                        inner.event_emitted_by_handler_id = Some(ctx.handler_id.clone());
+                    }
                 });
             }
         }
 
         if track_child && emitted_from_active_handler {
-            let emitted_child_id = event.inner.lock().event_id.clone();
-            CURRENT_EVENT_ID.with(|current_event_id| {
-                CURRENT_HANDLER_ID.with(|current_handler_id| {
-                    let Some(parent_id) = current_event_id.borrow().clone() else {
-                        return;
-                    };
-                    let Some(handler_id) = current_handler_id.borrow().clone() else {
-                        return;
-                    };
-                    let Some(parent_event) = self.runtime.events.lock().get(&parent_id).cloned()
-                    else {
-                        return;
-                    };
-                    let mut parent_inner = parent_event.inner.lock();
-                    if let Some(result) = parent_inner.event_results.get_mut(&handler_id) {
-                        if !result.event_children.contains(&emitted_child_id) {
-                            result.event_children.push(emitted_child_id.clone());
-                        }
+            let child_id = event.inner.lock().event_id.clone();
+            CURRENT_HANDLER.with_borrow(|current| {
+                let Some(ctx) = current else { return };
+                if let Some(result) = ctx
+                    .event
+                    .inner
+                    .lock()
+                    .event_results
+                    .get_mut(&ctx.handler_id)
+                {
+                    if !result.event_children.contains(&child_id) {
+                        result.event_children.push(child_id);
                     }
-                });
+                }
             });
         }
 
@@ -2328,8 +2290,7 @@ impl EventBus {
             .event_concurrency
             .unwrap_or(self.event_concurrency);
         let defer_for_handler_queue_jump = emitted_from_active_handler
-            || (emitted_inside_active_handler
-                && self.current_handler_event_shares_event_lock_with(&event));
+            || self.current_handler_event_shares_event_lock_with(&event);
         if defer_for_handler_queue_jump && event_concurrency != EventConcurrencyMode::Parallel {
             // Acquire the target pause before publishing the child. Otherwise
             // an already running consumer can take it before now() claims it.
@@ -2399,21 +2360,18 @@ impl EventBus {
     }
 
     fn pause_current_handler_queue_jumps(&self) {
-        let Some((current_event_id, current_handler_id)) = Self::current_handler_context() else {
-            return;
-        };
-        for bus in Self::live_instances() {
-            let Some(parent_event) = bus.runtime.events.lock().get(&current_event_id).cloned()
-            else {
-                continue;
-            };
-            let mut parent_inner = parent_event.inner.lock();
-            let Some(result) = parent_inner.event_results.get_mut(&current_handler_id) else {
-                continue;
-            };
-            result.ensure_queue_jump_pause(self.locks.clone());
-            break;
-        }
+        CURRENT_HANDLER.with_borrow(|current| {
+            let Some(ctx) = current else { return };
+            if let Some(result) = ctx
+                .event
+                .inner
+                .lock()
+                .event_results
+                .get_mut(&ctx.handler_id)
+            {
+                result.ensure_queue_jump_pause(self.locks.clone());
+            }
+        });
     }
 
     pub fn queue_jump_if_waited(event: Arc<BaseEvent>) {
@@ -2426,12 +2384,9 @@ impl EventBus {
 
     fn queue_jump_if_waited_blocking(event: Arc<BaseEvent>, dedicated_thread: bool) {
         let (tx, rx) = std_mpsc::channel();
-        let initiating_context = Self::mark_blocks_parent_completion_if_awaited(event.clone());
+        let initiating_bus = Self::awaiting_bus(&event);
         let job = move || {
-            block_on(Self::queue_jump_if_waited_async_with_context(
-                event,
-                initiating_context,
-            ));
+            block_on(Self::queue_jump(event, initiating_bus));
             let _ = tx.send(());
         };
         if dedicated_thread {
@@ -2443,13 +2398,21 @@ impl EventBus {
     }
 
     pub async fn queue_jump_if_waited_async(event: Arc<BaseEvent>) {
-        let initiating_context = Self::mark_blocks_parent_completion_if_awaited(event.clone());
-        Self::queue_jump_if_waited_async_with_context(event, initiating_context).await;
+        let initiating_bus = Self::awaiting_bus(&event);
+        Self::queue_jump(event, initiating_bus).await;
+    }
+
+    pub(crate) fn awaiting_bus(event: &BaseEvent) -> Option<Arc<Self>> {
+        CURRENT_HANDLER.with_borrow(|current| {
+            let ctx = current.as_ref()?;
+            Self::mark_awaited_child(event, &ctx.event, &ctx.event_id, &ctx.handler_id);
+            ctx.bus.upgrade()
+        })
     }
 
     pub(crate) fn spawn_queue_jump_if_waited_with_context(
         event: Arc<BaseEvent>,
-        initiating_context: Option<(String, String, String)>,
+        initiating_bus: Option<Arc<Self>>,
     ) {
         // A single initiating bus bypasses its own lock. For host callbacks
         // the first poll only queues a delivery, so do it in request order.
@@ -2458,9 +2421,9 @@ impl EventBus {
         // different bus's blocking lock and must stay off the reader.
         if let Some(bus) = Self::event_bus_for_event(&event) {
             if bus.runtime.host_callbacks
-                && initiating_context
+                && initiating_bus
                     .as_ref()
-                    .is_none_or(|(id, _, _)| *id == bus.id)
+                    .is_none_or(|owner| Arc::ptr_eq(&owner.runtime, &bus.runtime))
                 && event.inner.lock().event_path.len() == 1
             {
                 Self::poll_host_work(async move {
@@ -2473,10 +2436,7 @@ impl EventBus {
             }
         }
         Self::queue_jump_executor().spawn(move || {
-            block_on(Self::queue_jump_if_waited_async_with_context(
-                event,
-                initiating_context,
-            ));
+            block_on(Self::queue_jump(event, initiating_bus));
         });
     }
 
@@ -2484,10 +2444,16 @@ impl EventBus {
         event: Arc<BaseEvent>,
         initiating_context: Option<(String, String, String)>,
     ) {
-        let initiating_bus = initiating_context
-            .as_ref()
-            .and_then(|(bus_id, _, _)| Self::live_instance_by_id(bus_id))
-            .or_else(|| Self::event_bus_for_event(&event));
+        let initiating_bus = initiating_context.and_then(|(bus_id, parent_id, _)| {
+            Self::event_bus_for_event_id(&parent_id)
+                .filter(|bus| bus.id == bus_id)
+                .or_else(|| Self::live_instance_by_id(&bus_id))
+        });
+        Self::queue_jump(event, initiating_bus).await;
+    }
+
+    async fn queue_jump(event: Arc<BaseEvent>, initiating_bus: Option<Arc<Self>>) {
+        let initiating_bus = initiating_bus.or_else(|| Self::event_bus_for_event(&event));
         let initiating_event_lock = initiating_bus
             .as_ref()
             .and_then(|bus| bus.locks.get_lock_for_event(bus, &event));
@@ -2517,24 +2483,12 @@ impl EventBus {
     pub fn mark_blocks_parent_completion_if_awaited(
         event: Arc<BaseEvent>,
     ) -> Option<(String, String, String)> {
-        let context = CURRENT_BUS_ID.with(|bus_id| {
-            CURRENT_EVENT_ID.with(|event_id| {
-                CURRENT_HANDLER_ID.with(|handler_id| {
-                    Some((
-                        bus_id.borrow().clone()?,
-                        event_id.borrow().clone()?,
-                        handler_id.borrow().clone()?,
-                    ))
-                })
-            })
-        });
-        let (bus_id, parent_id, handler_id) = context?;
-        if let Some(parent) = Self::live_instance_by_id(&bus_id)
-            .and_then(|bus| bus.runtime.events.lock().get(&parent_id).cloned())
-        {
-            Self::mark_awaited_child(&event, &parent, &parent_id, &handler_id);
-        }
-        Some((bus_id, parent_id, handler_id))
+        CURRENT_HANDLER.with_borrow(|current| {
+            let ctx = current.as_ref()?;
+            let bus = ctx.bus.upgrade()?;
+            Self::mark_awaited_child(&event, &ctx.event, &ctx.event_id, &ctx.handler_id);
+            Some((bus.id.clone(), ctx.event_id.clone(), ctx.handler_id.clone()))
+        })
     }
 
     fn mark_awaited_child(
@@ -2569,14 +2523,14 @@ impl EventBus {
 
     #[doc(hidden)]
     pub fn mark_shared_child_awaited(
-        &self,
+        self: &Arc<Self>,
         child: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Option<(String, String, String)> {
+    ) -> Option<Arc<Self>> {
         let parent_id = parent.inner.lock().event_id.clone();
         Self::mark_awaited_child(&child, parent, &parent_id, handler_id);
-        Some((self.id.clone(), parent_id, handler_id.to_owned()))
+        Some(self.clone())
     }
 
     async fn process_event_immediately_if_queued(
@@ -4310,7 +4264,7 @@ impl EventBus {
                     inner.event_concurrency.unwrap_or(self.event_concurrency),
                 )
             };
-            let bus_id = self.id.clone();
+            let bus = self.registration.clone();
             let handler_id = handler.id.clone();
             let (tx, rx) = futures::channel::oneshot::channel();
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4319,17 +4273,19 @@ impl EventBus {
             let work = async move {
                 // Handlers can resume on another thread. Even creating a sync
                 // callback's future can run user code, so enter on every poll.
-                let work = async move { call(input).await };
+                let work = async { call(input.clone()).await };
                 futures::pin_mut!(work);
                 let scoped = futures::future::poll_fn(|cx| {
                     use std::future::Future;
-                    let _guard = HandlerContext::enter(
-                        bus_id.clone(),
-                        event_id.clone(),
-                        handler_id.clone(),
-                        mode,
-                    );
-                    CURRENT_TIMEOUT.set(Some(flag.clone()));
+                    let _guard = HandlerContext {
+                        bus: bus.clone(),
+                        event: input.clone(),
+                        event_id: event_id.clone(),
+                        handler_id: handler_id.clone(),
+                        concurrency: mode,
+                        timeout: Some(flag.clone()),
+                    }
+                    .enter();
                     work.as_mut().poll(cx)
                 });
                 let work = std::panic::AssertUnwindSafe(scoped).catch_unwind();

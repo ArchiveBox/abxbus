@@ -339,12 +339,19 @@ impl EventBus {
                 INVOCATION.set(self.0);
             }
         }
-        let work = async move { callable(event).await };
+        let work = async { callable(event.clone()).await };
         futures::pin_mut!(work);
         futures::future::poll_fn(|cx| {
             use std::future::Future;
-            let _context =
-                HandlerContext::enter(self.id.clone(), event_id.clone(), handler_id.clone(), mode);
+            let _context = HandlerContext {
+                bus: self.registration.clone(),
+                event: event.clone(),
+                event_id: event_id.clone(),
+                handler_id: handler_id.clone(),
+                concurrency: mode,
+                timeout: None,
+            }
+            .enter();
             let _reset = Reset(INVOCATION.replace(Some(id)));
             work.as_mut().poll(cx)
         })
@@ -630,14 +637,15 @@ impl TachyonTransport {
         let request = if immediate {
             // A typed child exposes its blocking flag even while the caller
             // is suspended. Only the invocation that emitted it may set it.
-            if let Some((parent_id, handler_id)) = EventBus::current_handler_context() {
+            CURRENT_HANDLER.with_borrow(|current| {
+                let Some(ctx) = current else { return };
                 let mut data = event.inner.lock();
-                if data.event_parent_id.as_ref() == Some(&parent_id)
-                    && data.event_emitted_by_handler_id.as_ref() == Some(&handler_id)
+                if data.event_parent_id.as_ref() == Some(&ctx.event_id)
+                    && data.event_emitted_by_handler_id.as_ref() == Some(&ctx.handler_id)
                 {
                     data.event_blocks_parent_completion = true;
                 }
-            }
+            });
             Request::AwaitEvent {
                 waiter_id,
                 event_id,
