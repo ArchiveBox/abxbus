@@ -852,6 +852,10 @@ impl EventBus {
         });
         let owner = Arc::new(RunloopOwner(Arc::downgrade(&bus.runtime)));
         Arc::get_mut(&mut bus).unwrap().owner = Some(owner);
+        #[cfg(all(unix, feature = "tachyon"))]
+        if bus.transport.is_some() {
+            bus.locks.shared_bus.set(Arc::downgrade(&bus)).unwrap();
+        }
         instances.push(Arc::downgrade(&bus));
         drop(instances);
         bus
@@ -1110,7 +1114,7 @@ impl EventBus {
     }
 
     #[cfg(all(unix, feature = "tachyon"))]
-    fn active_transport(&self) -> Option<&crate::tachyon::TachyonTransport> {
+    pub(crate) fn active_transport(&self) -> Option<&crate::tachyon::TachyonTransport> {
         self.transport
             .as_deref()
             .filter(|_| !self.runtime.runloop.lock().destroyed())
@@ -1165,6 +1169,12 @@ impl EventBus {
     }
 
     fn local_idle(&self) -> bool {
+        // An idle daemon does not mean the final reply has reached the
+        // caller's event yet. Check this on the timeout path as well.
+        #[cfg(all(unix, feature = "tachyon"))]
+        if self.runtime.deliveries.load(Ordering::Acquire) != 0 {
+            return false;
+        }
         let queue_empty = self.runtime.queue.lock().is_empty();
         let no_active = self.runtime.active_event_ids.lock().is_empty();
         let no_processing = self.runtime.processing_event_ids.lock().is_empty();
@@ -3454,13 +3464,9 @@ impl EventBus {
             // A handler can finish between checking the queue and sleeping.
             // Subscribe first and keep one deadline across every wakeup.
             let changed = self.runtime.idle_notify.listen();
-            #[cfg(all(unix, feature = "tachyon"))]
-            let delivered = self.runtime.deliveries.load(Ordering::Acquire) == 0;
-            #[cfg(not(all(unix, feature = "tachyon")))]
-            let delivered = true;
             // The remote wait above already observed the daemon's idle
             // boundary. A new remote emit cannot wake a local subscriber.
-            if delivered && self.local_idle() {
+            if self.local_idle() {
                 return true;
             }
             if let Some(timer) = deadline.as_mut() {

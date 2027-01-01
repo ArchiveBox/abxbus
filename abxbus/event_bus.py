@@ -314,8 +314,8 @@ class EventBus:
         self.handlers_by_key = defaultdict(list)
         self._lock_for_event_bus_serial = ReentrantLock()
         self.locks = LockManager()
-        self._parallel_event_tasks = set()
-        self._pending_middleware_tasks = set()
+        self._parallel_event_tasks = self._runloop.parallel_tasks
+        self._pending_middleware_tasks = self._runloop.middleware_tasks
         try:
             self.event_concurrency = EventConcurrencyMode(event_concurrency or EventConcurrencyMode.BUS_SERIAL)
         except ValueError as exc:
@@ -775,18 +775,13 @@ class EventBus:
                 queue.put_nowait(event)
             bus.pending_event_queue = queue
             bus._on_idle = asyncio.Event()
-            if queue.qsize() == 0 and not bus._has_inflight_events_fast():
-                bus._on_idle.set()
-            else:
-                bus._on_idle.clear()
+            bus._runloop.notify_idle(queue, bus._on_idle)
         else:
             bus.pending_event_queue = None
             bus._on_idle = None
 
         bus._runloop.stop()
         bus._runloop_task = None
-        bus._parallel_event_tasks = set()
-        bus._pending_middleware_tasks = set()
         bus._runloop.clear()
         return bus
 
@@ -835,9 +830,7 @@ class EventBus:
 
         def _on_done(done_task: asyncio.Task[None]) -> None:
             self._parallel_event_tasks.discard(done_task)
-            if self._on_idle and self.pending_event_queue:
-                if not self._has_inflight_events_fast() and self.pending_event_queue.qsize() == 0:
-                    self._on_idle.set()
+            self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
             if done_task.cancelled():
                 return
             try:
@@ -880,9 +873,7 @@ class EventBus:
 
         def _on_done(done_task: asyncio.Task[None]) -> None:
             self._pending_middleware_tasks.discard(done_task)
-            if self._on_idle and self.pending_event_queue:
-                if not self._has_inflight_events_fast() and self.pending_event_queue.qsize() == 0:
-                    self._on_idle.set()
+            self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
             if done_task.cancelled():
                 return
             exc = done_task.exception()
@@ -953,9 +944,6 @@ class EventBus:
             running_handler_count,
             elapsed_seconds,
         )
-
-    def _has_inflight_events_fast(self) -> bool:
-        return bool(self._runloop.active() or self._parallel_event_tasks or self._pending_middleware_tasks)
 
     @property
     def events_pending(self) -> list[BaseEvent[Any]]:
@@ -1625,10 +1613,7 @@ class EventBus:
                     # artificial queue caps; queue stores event object references.
                     self.pending_event_queue = CleanShutdownQueue[BaseEvent[Any]](maxsize=0)
                     self._on_idle = asyncio.Event()
-                    if not self._has_inflight_events_fast() and self.pending_event_queue.qsize() == 0:
-                        self._on_idle.set()
-                    else:
-                        self._on_idle.clear()
+                    self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
 
                 # Create and start the run loop task.
                 # Use a weakref-based runner so an unreferenced EventBus can be GC'd
@@ -1664,7 +1649,7 @@ class EventBus:
         # callbacks. Never issue a remote read just to log shutdown.
         if self._session is None and logger.isEnabledFor(logging.DEBUG):
             queue_size = self.pending_event_queue.qsize() if self.pending_event_queue else 0
-            has_inflight = self._has_inflight_events_fast()
+            has_inflight = self._runloop.active()
             if queue_size or has_inflight:
                 logger.debug(
                     '⚠️ %s destroying with pending events: queue=%d inflight=%s history=%d',
@@ -1775,10 +1760,7 @@ class EventBus:
             # Avoid relying on queue.join() because unfinished-task counters can
             # drift under queue-jump paths while observable runtime state is idle.
             while not self._destroyed:
-                queue_empty = self.pending_event_queue.qsize() == 0
-                has_inflight = self._has_inflight_events_fast()
-                if queue_empty and not has_inflight:
-                    self._on_idle.set()
+                if self._runloop.notify_idle(self.pending_event_queue, self._on_idle):
                     break
 
                 if timeout is not None and timeout > 0:
@@ -1861,9 +1843,7 @@ class EventBus:
                                 queue.task_done()
                             except ValueError:
                                 pass
-                        if bus._on_idle and bus.pending_event_queue:
-                            if not bus._has_inflight_events_fast() and bus.pending_event_queue.qsize() == 0:
-                                bus._on_idle.set()
+                        bus._runloop.notify_idle(bus.pending_event_queue, bus._on_idle)
                 except QueueShutDown:
                     break
                 except asyncio.CancelledError:
@@ -1894,9 +1874,7 @@ class EventBus:
             async with asyncio.timeout(wait_for_timeout):
                 return await self.pending_event_queue.get()
         except TimeoutError:
-            if self._on_idle and self.pending_event_queue:
-                if not self._has_inflight_events_fast() and self.pending_event_queue.qsize() == 0:
-                    self._on_idle.set()
+            self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
             return None
         except (RuntimeError, QueueShutDown):
             # Event loop or queue was shut down. Caller cancellation propagates.
@@ -2027,9 +2005,7 @@ class EventBus:
             #   permanently cleared and `wait_until_idle()` would block forever.
             # - Setting `_on_idle` here when queue+inflight are both empty keeps idle
             #   semantics identical for runloop and direct-step execution paths.
-            if self._on_idle and self.pending_event_queue:
-                if not self._has_inflight_events_fast() and self.pending_event_queue.qsize() == 0:
-                    self._on_idle.set()
+            self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('✅ %s.step(%s) COMPLETE', self, event)

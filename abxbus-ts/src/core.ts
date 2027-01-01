@@ -51,6 +51,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_queue_remove: (id: number, index: number) => number
   abxbus_lock_manager_new: () => number
   abxbus_runloop_start: (id: number) => number
+  abxbus_runloop_next: (id: number, queue: number) => -1 | 0 | 1
   abxbus_schedule_event: (id: number, handler: number, parallel: boolean) => 0 | 1 | 2 | 3
   abxbus_runloop_stop: (id: number) => void
   abxbus_runloop_destroy: (id: number) => number
@@ -114,6 +115,9 @@ export class InFlightEventIDs extends Set<string> {
   }
   claim(value: string): boolean {
     return Boolean(core.abxbus_claim_event(this.transfer(value), false, false))
+  }
+  next(queue: number): -1 | 0 | 1 {
+    return core.abxbus_runloop_next(this.owner.id, queue)
   }
   claimHead(key: string, queue: number, token: number): 0 | 1 | 2 {
     return core.abxbus_claim_queue_head(this.transfer(key), queue, token)
@@ -235,6 +239,17 @@ export class PendingEventQueue<T extends object> {
 
   get(index: number): T | undefined {
     return this.refs.get(core.abxbus_queue_get(this.id, index))
+  }
+
+  nextEvent(active: InFlightEventIDs): T | null | undefined {
+    switch (active.next(this.id)) {
+      case -1:
+        return null
+      case 0:
+        return undefined
+      case 1:
+        return this.get(0)
+    }
   }
 
   claimHead(event: T, key: string, active: InFlightEventIDs): boolean {

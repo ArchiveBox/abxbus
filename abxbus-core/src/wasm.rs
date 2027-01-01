@@ -601,6 +601,24 @@ pub extern "C" fn abxbus_schedule_event(id: u32, handler: u32, parallel: bool) -
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_runloop_next(id: u32, queue: u32) -> i32 {
+    // Stop in the same turn that observes the empty queue. Otherwise a
+    // concurrent emit can see a running consumer just as it exits and
+    // never schedule another one. The claim rechecks after any host await.
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let manager = entries.get_mut(&id).unwrap();
+        if manager.runloop.destroyed() || abxbus_queue_len(queue) == 0 {
+            manager.runloop.stop();
+            0
+        } else if manager.pauses.is_paused() {
+            -1
+        } else {
+            1
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_runloop_start(id: u32) -> bool {
     MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().runloop.start())
 }

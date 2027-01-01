@@ -7,6 +7,9 @@ use std::{
 
 use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
+#[cfg(all(unix, feature = "tachyon"))]
+use crate::protocol::{CoreToHostMessage as Reply, HostToCoreMessage as Request};
+
 use crate::{
     base_event::BaseEvent,
     dispatch::{
@@ -355,6 +358,10 @@ impl Drop for ReentrantContextMark<'_> {
 
 #[derive(Default)]
 pub struct LockManager {
+    // A guard may outlive its EventBus. It must not keep a disconnected
+    // session (or any of the session's outstanding pauses) alive.
+    #[cfg(all(unix, feature = "tachyon"))]
+    pub(crate) shared_bus: std::sync::OnceLock<std::sync::Weak<EventBus>>,
     locks: Mutex<HashMap<String, Arc<ReentrantLock>>>,
     pauses: StdMutex<RunloopPauses>,
     pause_cvar: Condvar,
@@ -409,14 +416,55 @@ impl LockManager {
         Some(self.get_lock(&key))
     }
 
+    #[cfg(all(unix, feature = "tachyon"))]
+    fn shared_bus(&self) -> Option<Arc<EventBus>> {
+        self.shared_bus
+            .get()?
+            .upgrade()
+            .filter(|bus| bus.active_transport().is_some())
+    }
+
+    fn pause(&self) -> PauseToken {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(bus) = self.shared_bus() {
+            let token = crate::id::uuid_v7_string();
+            bus.transport
+                .as_ref()
+                .unwrap()
+                .request_sync(Request::RequestRunloopPause {
+                    bus_id: bus.id.clone(),
+                    token: token.clone(),
+                })
+                .expect("request_runloop_pause");
+            return PauseToken::Shared(token);
+        }
+        PauseToken::Local(self.pauses.lock().expect("pauses").request())
+    }
+
     pub fn request_runloop_pause(&self) -> RunloopPauseGuard<'_> {
         RunloopPauseGuard {
             manager: self,
-            token: self.pauses.lock().expect("pauses").request(),
+            token: Some(self.pause()),
         }
     }
 
-    fn release_runloop_pause(&self, token: u32) {
+    fn release_runloop_pause(&self, token: PauseToken) {
+        let token = match token {
+            PauseToken::Local(token) => token,
+            #[cfg(all(unix, feature = "tachyon"))]
+            PauseToken::Shared(token) => {
+                // Detach releases outstanding tokens, including when the
+                // transport closes concurrently with dropping the guard.
+                if let Some(bus) = self.shared_bus() {
+                    let _ = bus
+                        .transport
+                        .as_ref()
+                        .unwrap()
+                        .request_sync(Request::ReleaseRunloopPause { token });
+                }
+                return;
+            }
+        };
         if self.pauses.lock().expect("pauses").release(token) {
             self.pause_cvar.notify_all();
             self.resumed.notify(usize::MAX);
@@ -425,11 +473,24 @@ impl LockManager {
 
     #[doc(hidden)]
     pub async fn wait_until_runloop_resumed_async(&self) {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(bus) = self.shared_bus() {
+            let wait =
+                bus.transport
+                    .as_ref()
+                    .unwrap()
+                    .request_async(Request::WaitUntilRunloopResumed {
+                        bus_id: bus.id.clone(),
+                    });
+            drop(bus);
+            let _ = wait.await;
+            return;
+        }
         // Blocking the transport reader on the condvar would prevent it
         // from processing the release. Subscribe before checking the guard.
         loop {
             let resumed = self.resumed.listen();
-            if !self.is_paused() {
+            if !self.pauses.lock().expect("pauses").is_paused() {
                 return;
             }
             resumed.await;
@@ -437,6 +498,10 @@ impl LockManager {
     }
 
     pub fn wait_until_runloop_resumed(&self) {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if self.shared_bus.get().is_some() {
+            return pollster::block_on(self.wait_until_runloop_resumed_async());
+        }
         let mut pauses = self.pauses.lock().expect("pauses");
         while pauses.is_paused() {
             pauses = self.pause_cvar.wait(pauses).expect("pauses");
@@ -444,6 +509,18 @@ impl LockManager {
     }
 
     pub fn is_paused(&self) -> bool {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(bus) = self.shared_bus() {
+            return matches!(
+                bus.transport
+                    .as_ref()
+                    .unwrap()
+                    .request_sync(Request::GetRunloop {
+                        bus_id: bus.id.clone()
+                    }),
+                Ok(Reply::Runloop { paused: true, .. })
+            );
+        }
         self.pauses.lock().expect("pauses").is_paused()
     }
 
@@ -467,16 +544,21 @@ impl LockManager {
     }
 }
 
+enum PauseToken {
+    Local(u32),
+    #[cfg(all(unix, feature = "tachyon"))]
+    Shared(String),
+}
+
 pub struct RunloopPauseGuard<'a> {
     manager: &'a LockManager,
-    token: u32,
+    token: Option<PauseToken>,
 }
 
 impl RunloopPauseGuard<'_> {
     pub fn release(&mut self) {
-        if self.token != 0 {
-            self.manager
-                .release_runloop_pause(std::mem::take(&mut self.token));
+        if let Some(token) = self.token.take() {
+            self.manager.release_runloop_pause(token);
         }
     }
 }
@@ -489,7 +571,7 @@ impl Drop for RunloopPauseGuard<'_> {
 
 pub struct OwnedRunloopPauseGuard {
     manager: Arc<LockManager>,
-    token: u32,
+    token: Option<PauseToken>,
 }
 
 impl OwnedRunloopPauseGuard {
@@ -498,9 +580,8 @@ impl OwnedRunloopPauseGuard {
     }
 
     pub fn release(&mut self) {
-        if self.token != 0 {
-            self.manager
-                .release_runloop_pause(std::mem::take(&mut self.token));
+        if let Some(token) = self.token.take() {
+            self.manager.release_runloop_pause(token);
         }
     }
 }
@@ -515,7 +596,7 @@ impl LockManager {
     pub fn request_owned_runloop_pause(self: &Arc<Self>) -> OwnedRunloopPauseGuard {
         OwnedRunloopPauseGuard {
             manager: self.clone(),
-            token: self.pauses.lock().expect("pauses").request(),
+            token: Some(self.pause()),
         }
     }
 }

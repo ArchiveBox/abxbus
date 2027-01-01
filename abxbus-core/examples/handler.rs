@@ -59,8 +59,17 @@ fn main() {
         results.sort();
         assert_eq!(results, [4, 9]);
     });
+    // The Python peer must observe this guard before any more emits.
+    let pause = bus.locks.request_runloop_pause();
     println!("{}", bus.id);
     let mut command = String::new();
+    std::io::stdin().read_line(&mut command).unwrap();
+    assert_eq!(command.trim(), "resume");
+    drop(pause);
+    assert!(bus.locks.is_paused());
+    println!("resumed");
+    bus.locks.wait_until_runloop_resumed();
+    command.clear();
     std::io::stdin().read_line(&mut command).unwrap();
     assert_eq!(command.trim(), "rust");
     block_on(async {

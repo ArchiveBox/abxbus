@@ -243,6 +243,16 @@ async def test_python_typescript_go_rust_tachyon():
         rust = stack.enter_context(process(TARGET / 'examples/handler', env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path)}))
         assert rust.stdout is not None
         assert rust.stdout.readline().strip() == bus['bus_id']
+        # A guard belongs to the shared bus. Releasing Rust's token must
+        # leave Python's pause intact, independent of process timing.
+        assert emit('get_runloop', bus_id=emitter.id)['paused']
+        emit('request_runloop_pause', bus_id=emitter.id, token='python')
+        assert rust.stdin is not None
+        print('resume', file=rust.stdin, flush=True)
+        assert rust.stdout.readline().strip() == 'resumed'
+        assert emit('get_runloop', bus_id=emitter.id)['paused']
+        emit('release_runloop_pause', token='python')
+        assert not emit('get_runloop', bus_id=emitter.id)['paused']
         worker = stack.enter_context(
             process(go, env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(LIBRARY)})
         )

@@ -1228,14 +1228,6 @@ export class EventBus {
     return this.event_history.get(event_id) ?? this.all_instances.findEventById(event_id)
   }
 
-  private _startRunloop(): void {
-    this._raiseIfDestroyed()
-    if (!this.locks._startRunloop()) return
-    this.scheduleMicrotask(() => {
-      void this._runloop()
-    })
-  }
-
   // schedule the processing of an event on the event bus by its normal _runloop
   // optionally using a pre-acquired lock if we're inside handling of a parent event
   private async _processEvent(
@@ -1452,47 +1444,39 @@ export class EventBus {
 
   private async _runloop(): Promise<void> {
     for (;;) {
-      while (this.queue.length > 0) {
-        await Promise.resolve()
-        if (this.locks._isPaused()) {
-          await this.locks._waitUntilRunloopResumed()
-          continue
-        }
-        const next_event = this.queue.get(0)
-        if (!next_event) {
-          continue
-        }
-        const original_event = next_event._event_original ?? next_event
-        if (this._hasProcessedEvent(original_event)) {
-          this.queue.remove(0)
-          this._settleSkippedHandlerExecution(original_event, 1)
-          continue
-        }
-        let pre_acquired_lock: AsyncLock | null = null
-        const event_lock = this.locks.getLockForEvent(original_event)
-        if (event_lock) {
-          await event_lock.acquire()
-          pre_acquired_lock = event_lock
-        }
-        if (!this.queue.claimHead(next_event, original_event.event_id, this.locks._inFlight)) {
-          if (pre_acquired_lock) {
-            pre_acquired_lock.release()
-          }
-          continue
-        }
-        void this._processEvent(original_event, {
-          bypass_event_locks: true,
-          pre_acquired_lock,
-        })
-        await Promise.resolve()
-      }
-      this.runloop_running = false
-      if (this.pending_event_queue.length > 0) {
-        this._startRunloop()
+      await Promise.resolve()
+      const next_event = this.queue.nextEvent(this.locks._inFlight)
+      if (next_event === undefined) {
+        this.locks._notifyIdleListeners()
         return
       }
-      this.locks._notifyIdleListeners()
-      return
+      if (next_event === null) {
+        await this.locks._waitUntilRunloopResumed()
+        continue
+      }
+      const original_event = next_event._event_original ?? next_event
+      if (this._hasProcessedEvent(original_event)) {
+        this.queue.remove(0)
+        this._settleSkippedHandlerExecution(original_event, 1)
+        continue
+      }
+      let pre_acquired_lock: AsyncLock | null = null
+      const event_lock = this.locks.getLockForEvent(original_event)
+      if (event_lock) {
+        await event_lock.acquire()
+        pre_acquired_lock = event_lock
+      }
+      if (!this.queue.claimHead(next_event, original_event.event_id, this.locks._inFlight)) {
+        if (pre_acquired_lock) {
+          pre_acquired_lock.release()
+        }
+        continue
+      }
+      void this._processEvent(original_event, {
+        bypass_event_locks: true,
+        pre_acquired_lock,
+      })
+      await Promise.resolve()
     }
   }
 

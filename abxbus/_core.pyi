@@ -54,6 +54,9 @@ class Runloop:
     def clear_ttl(self) -> None: ...
     in_flight: set[str]
     processing: set[str]
+    parallel_tasks: set[Any]
+    middleware_tasks: set[Any]
+    def notify_idle(self, queue: object, signal: object) -> bool: ...
     running: bool
     destroyed: bool
     def start(self) -> bool: ...

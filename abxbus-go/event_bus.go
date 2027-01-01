@@ -1522,15 +1522,18 @@ func (b *EventBus) startRunloop() {
 func (b *EventBus) runloop(ctx context.Context) {
 	runtime.Gosched()
 	for {
-		if b.locks.isPaused() {
-			_ = b.locks.waitUntilRunloopResumed(ctx)
-		}
 		b.mu.Lock()
-		if len(b.pendingEventQueue.events) == 0 {
-			dispatchCall("abxbus_runloop_stop", b.locks.id)
+		switch dispatchCall("abxbus_runloop_next", b.locks.id, b.pendingEventQueue.id) {
+		case 0:
 			b.mu.Unlock()
 			b.locks.notifyIdleListeners()
 			return
+		case -1:
+			b.mu.Unlock()
+			if b.locks.waitUntilRunloopResumed(ctx) != nil {
+				return
+			}
+			continue
 		}
 		next_event := b.pendingEventQueue.claimHead(b.locks)
 		if next_event == nil {

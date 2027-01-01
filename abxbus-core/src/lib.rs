@@ -38,6 +38,10 @@ mod _core {
         #[pyo3(get)]
         processing: Py<PySet>,
         #[pyo3(get)]
+        parallel_tasks: Py<PySet>,
+        #[pyo3(get)]
+        middleware_tasks: Py<PySet>,
+        #[pyo3(get)]
         find_waiters: Py<PySet>,
     }
 
@@ -52,6 +56,8 @@ mod _core {
                 history_changes: 0,
                 in_flight: PySet::empty(py)?.unbind(),
                 processing: PySet::empty(py)?.unbind(),
+                parallel_tasks: PySet::empty(py)?.unbind(),
+                middleware_tasks: PySet::empty(py)?.unbind(),
                 find_waiters: PySet::empty(py)?.unbind(),
             })
         }
@@ -205,7 +211,30 @@ mod _core {
             self.complete(id)
         }
         fn active(&self, py: Python<'_>) -> bool {
-            !self.in_flight.bind(py).is_empty() || !self.processing.bind(py).is_empty()
+            !self.in_flight.bind(py).is_empty()
+                || !self.processing.bind(py).is_empty()
+                || !self.parallel_tasks.bind(py).is_empty()
+                || !self.middleware_tasks.bind(py).is_empty()
+        }
+        fn notify_idle(
+            &self,
+            queue: &Bound<'_, PyAny>,
+            signal: &Bound<'_, PyAny>,
+        ) -> PyResult<bool> {
+            // A queue jump can consume the last item before the handler
+            // finishes. Only publish idle once its callbacks have drained.
+            let py = queue.py();
+            if signal.is_none()
+                || queue.is_none()
+                || self.active(py)
+                || !queue
+                    .call_method0(pyo3::intern!(py, "empty"))?
+                    .is_truthy()?
+            {
+                return Ok(false);
+            }
+            signal.call_method0(pyo3::intern!(py, "set"))?;
+            Ok(true)
         }
         fn clear(&self, py: Python<'_>) {
             self.in_flight.bind(py).clear();
@@ -214,6 +243,8 @@ mod _core {
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
             visit.call(&self.in_flight)?;
             visit.call(&self.find_waiters)?;
+            visit.call(&self.parallel_tasks)?;
+            visit.call(&self.middleware_tasks)?;
             visit.call(&self.processing)
         }
     }

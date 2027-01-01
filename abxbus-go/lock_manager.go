@@ -180,13 +180,6 @@ func (l *LockManager) wakeRunloop() {
 	}
 }
 
-func (l *LockManager) isPaused() bool {
-	defer runtime.KeepAlive(l)
-	wasmMemory.Lock()
-	defer wasmMemory.Unlock()
-	return lockCall("abxbus_is_paused", l.id) != 0
-}
-
 func (l *LockManager) waitUntilRunloopResumed(ctx context.Context) error {
 	defer runtime.KeepAlive(l)
 	// Subscribe atomically with the Rust check. The channel is only a
