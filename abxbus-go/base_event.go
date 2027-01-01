@@ -361,8 +361,7 @@ func (e *BaseEvent) UnmarshalJSON(data []byte) error {
 				if result.HandlerID == "" {
 					result.HandlerID = entry.key
 				}
-				e.EventResults[result.HandlerID] = result
-				e.noteEventResultOrder(result.HandlerID)
+				e.storeEventResultLocked(result.HandlerID, result)
 			}
 		} else {
 			var resultList []json.RawMessage
@@ -374,8 +373,7 @@ func (e *BaseEvent) UnmarshalJSON(data []byte) error {
 				if err != nil {
 					return err
 				}
-				e.EventResults[result.HandlerID] = result
-				e.noteEventResultOrder(result.HandlerID)
+				e.storeEventResultLocked(result.HandlerID, result)
 			}
 		}
 	}
@@ -567,7 +565,7 @@ func (e *BaseEvent) EventResultUpdate(handler *EventHandler, options *BaseEventR
 		if options.Timeout != nil {
 			result.HandlerTimeout = options.Timeout
 		}
-		e.EventResults[handler.ID] = result
+		e.storeEventResultLocked(handler.ID, result)
 	}
 	e.mu.Unlock()
 
@@ -588,7 +586,6 @@ func (e *BaseEvent) EventResultUpdate(handler *EventHandler, options *BaseEventR
 		result.HandlerTimeout = handler.HandlerTimeout
 	}
 	result.mu.Unlock()
-	e.noteEventResultOrder(handler.ID)
 
 	result.Update(&options.EventResultUpdateOptions)
 	if result.Status == EventResultStarted && result.StartedAt != nil {
@@ -692,7 +689,7 @@ func (e *BaseEvent) activeOperationContext() context.Context {
 	bus := e.Bus
 	e.mu.Unlock()
 	if bus != nil {
-		if ctx := bus.locks.getActiveHandlerContext(); ctx != nil {
+		if ctx := bus.locks.currentHandler().handler; ctx != nil {
 			return ctx
 		}
 	}
@@ -864,8 +861,9 @@ func (e *BaseEvent) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 			parentID := e.EventID
 			event.EventParentID = &parentID
 		}
-		if active := bus.locks.getActiveHandlerResult(); active != nil && active.EventID == e.EventID {
-			if activeCtx := bus.locks.getActiveHandlerContext(); activeCtx != nil && activeCtx.Err() != nil {
+		current := bus.locks.currentHandler()
+		if active := current.result; active != nil && active.EventID == e.EventID {
+			if activeCtx := current.handler; activeCtx != nil && activeCtx.Err() != nil {
 				return event
 			}
 			if bus.locks.getLockForEvent(event) != nil {
@@ -891,7 +889,7 @@ func (e *BaseEvent) markBlocksParentCompletionIfAwaitedFromEmittingHandler() {
 	if blocksParentCompletion || bus == nil || parentID == nil || emittedByHandlerID == nil {
 		return
 	}
-	active := bus.locks.getActiveHandlerResult()
+	active := bus.locks.currentHandler().result
 	if active == nil || active.EventID != *parentID || active.HandlerID != *emittedByHandlerID {
 		return
 	}
@@ -1194,18 +1192,14 @@ func (e *BaseEvent) eventResultsSnapshot() []*EventResult {
 	return results
 }
 
-func (e *BaseEvent) noteEventResultOrder(handlerID string) {
-	if handlerID == "" {
-		return
+func (e *BaseEvent) storeEventResultLocked(handlerID string, result *EventResult) {
+	// Record insertion order atomically with the map entry. An expired
+	// result can leave its original position behind; sortedEventResults
+	// already reads only the first occurrence of each live ID.
+	if _, exists := e.EventResults[handlerID]; !exists && handlerID != "" {
+		e.eventResultOrder = append(e.eventResultOrder, handlerID)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, existing := range e.eventResultOrder {
-		if existing == handlerID {
-			return
-		}
-	}
-	e.eventResultOrder = append(e.eventResultOrder, handlerID)
+	e.EventResults[handlerID] = result
 }
 
 func (e *BaseEvent) eventResultOrderSnapshot() []string {

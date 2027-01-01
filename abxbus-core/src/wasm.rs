@@ -8,11 +8,90 @@ use dispatch::{AsyncLockState, HandlerDispatch, PendingEventQueue, RunloopPauses
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+#[derive(Default)]
+struct LockManager {
+    pauses: RunloopPauses,
+    next: u32,
+    first: u32,
+    last: u32,
+    active: BTreeMap<u32, HandlerContext>,
+    current: BTreeMap<u64, u32>,
+}
+
+struct HandlerContext {
+    previous: u32,
+    next: u32,
+    context: u64,
+    parent: u32,
+}
+
+impl LockManager {
+    // Parallel handlers need not finish in stack order. Link the live
+    // invocations so that finishing 50k siblings in registration order
+    // doesn't shift the remaining siblings 50k times.
+    fn enter(&mut self, context: u64) -> u32 {
+        loop {
+            self.next = self.next.wrapping_add(1);
+            if self.next != 0 && !self.active.contains_key(&self.next) {
+                break;
+            }
+        }
+        let id = self.next;
+        if self.last == 0 {
+            self.first = id;
+        } else {
+            self.active.get_mut(&self.last).unwrap().next = id;
+        }
+        // A goroutine nests calls synchronously. JS provides its own
+        // async-local context, for which there is no numeric thread ID.
+        let parent = if context == 0 {
+            0
+        } else {
+            self.current.insert(context, id).unwrap_or_default()
+        };
+        self.active.insert(
+            id,
+            HandlerContext {
+                previous: self.last,
+                next: 0,
+                context,
+                parent,
+            },
+        );
+        self.last = id;
+        id
+    }
+
+    fn exit(&mut self, id: u32) {
+        // A callback may still be unwinding after the bus was cleared.
+        let Some(entry) = self.active.remove(&id) else {
+            return;
+        };
+        if entry.previous == 0 {
+            self.first = entry.next;
+        } else {
+            self.active.get_mut(&entry.previous).unwrap().next = entry.next;
+        }
+        if entry.next == 0 {
+            self.last = entry.previous;
+        } else {
+            self.active.get_mut(&entry.next).unwrap().previous = entry.previous;
+        }
+        if entry.context != 0 {
+            if entry.parent == 0 {
+                self.current.remove(&entry.context);
+            } else {
+                self.current.insert(entry.context, entry.parent);
+            }
+        }
+    }
+}
+
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
-    static PAUSES: RefCell<(u32, BTreeMap<u32, RunloopPauses>)> = const { RefCell::new((0, BTreeMap::new())) };
+    static MANAGERS: RefCell<(u32, BTreeMap<u32, LockManager>)> = const { RefCell::new((0, BTreeMap::new())) };
     static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
     static LOCKS: RefCell<(u32,BTreeMap<u32, AsyncLockState<u32>>)> = const { RefCell::new((0,BTreeMap::new())) };
 }
@@ -89,35 +168,77 @@ pub extern "C" fn abxbus_queue_take(id: u32, event: u32) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_pauses_new() -> u32 {
-    PAUSES.with_borrow_mut(|entries| insert(entries, RunloopPauses::default()))
+pub extern "C" fn abxbus_lock_manager_new() -> u32 {
+    MANAGERS.with_borrow_mut(|entries| insert(entries, LockManager::default()))
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_pauses_free(id: u32) {
-    PAUSES.with_borrow_mut(|(_, entries)| {
+pub extern "C" fn abxbus_lock_manager_free(id: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
         entries.remove(&id);
     });
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_pauses_clear(id: u32) {
-    PAUSES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().clear());
+pub extern "C" fn abxbus_lock_manager_clear(id: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let manager = entries.get_mut(&id).unwrap();
+        manager.pauses.clear();
+        manager.active.clear();
+        manager.current.clear();
+        manager.first = 0;
+        manager.last = 0;
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_enter(id: u32, context: u64) -> u32 {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().enter(context))
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_exit(id: u32, token: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().exit(token));
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_active_handler(id: u32, context: u64) -> u32 {
+    MANAGERS.with_borrow(|(_, entries)| {
+        let manager = &entries[&id];
+        if context == 0 {
+            manager.last
+        } else {
+            manager.current.get(&context).copied().unwrap_or_default()
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_next_handler(id: u32, previous: u32) -> u32 {
+    MANAGERS.with_borrow(|(_, entries)| {
+        let manager = &entries[&id];
+        if previous == 0 {
+            manager.first
+        } else {
+            manager.active[&previous].next
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn abxbus_request_runloop_pause(id: u32) -> u32 {
-    PAUSES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().request())
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().pauses.request())
 }
 
 #[no_mangle]
 pub extern "C" fn abxbus_release_runloop_pause(id: u32, token: u32) -> u32 {
-    PAUSES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().release(token) as u32)
+    MANAGERS
+        .with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().pauses.release(token) as u32)
 }
 
 #[no_mangle]
 pub extern "C" fn abxbus_is_paused(id: u32) -> u32 {
-    PAUSES.with_borrow(|(_, entries)| entries[&id].is_paused() as u32)
+    MANAGERS.with_borrow(|(_, entries)| entries[&id].pauses.is_paused() as u32)
 }
 
 #[no_mangle]

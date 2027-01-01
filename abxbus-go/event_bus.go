@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -478,17 +479,18 @@ func (b *EventBus) registerHandler(event_pattern string, handler_name string, no
 		h.HandlerResultTTL = options.HandlerResultTTL
 		h.HandlerFilePath = options.HandlerFilePath
 	}
-	if !explicitID {
+	if !explicitID && options != nil && (options.HandlerName != "" || options.HandlerRegisteredAt != "" || options.HandlerFilePath != nil) {
 		h.ID = ComputeHandlerID(b.ID, h.HandlerName, h.HandlerFilePath, h.HandlerRegisteredAt, event_pattern)
 	}
 	b.mu.Lock()
+	_, registered := b.handlers[h.ID]
 	b.handlers[h.ID] = h
 	ids := b.handlersByKey[event_pattern]
-	for _, id := range ids {
-		if id == h.ID {
-			b.mu.Unlock()
-			return h
-		}
+	// Only replacements can already have a position in a live pattern.
+	// Check that pattern too: explicit IDs can occur on multiple patterns.
+	if registered && slices.Contains(ids, h.ID) {
+		b.mu.Unlock()
+		return h
 	}
 	b.handlersByKey[event_pattern] = append(ids, h.ID)
 	b.mu.Unlock()
@@ -579,6 +581,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		panic("event_handler_slow_timeout must be >= 0 or nil")
 	}
 	original_event := event
+	current := b.locks.currentHandler()
 	alreadySeenOnBus := b.EventHistory.Has(original_event.EventID) || b.eventHasLocalSettledResults(original_event)
 	original_event.mu.Lock()
 	for _, label := range original_event.EventPath {
@@ -602,7 +605,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		original_event.dispatchCtx = ctx
 	}
 	if original_event.dispatchCtx == nil {
-		original_event.dispatchCtx = b.locks.getActiveDispatchContext()
+		original_event.dispatchCtx = current.dispatch
 		if original_event.dispatchCtx == nil {
 			original_event.dispatchCtx = context.Background()
 		}
@@ -642,7 +645,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 	b.mu.Unlock()
 	b.trimEventHistory(true)
 	b.notifyEventChange(original_event, "pending")
-	activeHandler := b.locks.getActiveHandlerResult()
+	activeHandler := current.result
 	if activeHandler == nil {
 		activeHandler = b.locks.getAnyActiveHandlerResult()
 	}
@@ -1301,10 +1304,9 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 		result := event.EventResults[h.ID]
 		if result == nil {
 			result = NewEventResult(event, h)
-			event.EventResults[h.ID] = result
+			event.storeEventResultLocked(h.ID, result)
 		}
 		event.mu.Unlock()
-		event.noteEventResultOrder(h.ID)
 		pending_entries = append(pending_entries, result)
 		if result.Status == EventResultPending {
 			b.notifyEventResultChange(event, result, "pending")
@@ -1704,7 +1706,7 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 		}
 
 		initiatingLock := b.locks.getLockForEvent(originalEvent)
-		activeHandlerResult := b.locks.getActiveHandlerResult()
+		activeHandlerResult := b.locks.currentHandler().result
 		if activeHandlerResult == nil {
 			activeHandlerResult = b.locks.getAnyActiveHandlerResult()
 		}

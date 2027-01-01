@@ -38,7 +38,7 @@ export type EventHandlerCompletionMode = (typeof EVENT_HANDLER_COMPLETION_MODES)
 // ─── AsyncLock ───────────────────────────────────────────────────────────────
 
 const lockHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_free(id))
-const pauseHandles = new FinalizationRegistry<number>((id) => core.abxbus_pauses_free(id))
+const managerHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_manager_free(id))
 
 export class AsyncLock {
   size: number
@@ -185,9 +185,9 @@ export class LockManager {
   private auto_schedule_idle_checks: boolean
 
   readonly bus_event_lock: AsyncLock // Per-bus event lock; created with LockManager and never swapped.
-  private readonly pauses = core.abxbus_pauses_new()
+  private readonly id = core.abxbus_lock_manager_new()
   private resumed?: Deferred<void>
-  private active_handler_results: EventResult[] // Stack of active handler results for "inside handler" detection.
+  private readonly results = new Map<number, EventResult>()
 
   private idle_waiters: Array<(became_idle: boolean) => void> // Resolvers waiting for stable idle; cleared when idle confirmed.
   private idle_check_pending: boolean // Debounce flag to avoid scheduling redundant idle checks.
@@ -198,8 +198,7 @@ export class LockManager {
     this.auto_schedule_idle_checks = options.auto_schedule_idle_checks ?? true
     this.bus_event_lock = new AsyncLock(1) // used for the bus-serial concurrency mode
 
-    pauseHandles.register(this, this.pauses)
-    this.active_handler_results = []
+    managerHandles.register(this, this.id)
 
     this.idle_waiters = []
     this.idle_check_pending = false
@@ -207,9 +206,9 @@ export class LockManager {
   }
 
   _requestRunloopPause(): () => void {
-    const token = core.abxbus_request_runloop_pause(this.pauses)
+    const token = core.abxbus_request_runloop_pause(this.id)
     return () => {
-      if (core.abxbus_release_runloop_pause(this.pauses, token)) {
+      if (core.abxbus_release_runloop_pause(this.id, token)) {
         this.resumed?.resolve()
         this.resumed = undefined
       }
@@ -224,21 +223,20 @@ export class LockManager {
   }
 
   _isPaused(): boolean {
-    return Boolean(core.abxbus_is_paused(this.pauses))
+    return Boolean(core.abxbus_is_paused(this.id))
   }
 
   async _runWithHandlerDispatchContext<T>(result: EventResult, fn: () => Promise<T>): Promise<T> {
-    this.active_handler_results.push(result)
+    const token = core.abxbus_handler_enter(this.id, 0n)
+    this.results.set(token, result)
     try {
       if (!handler_context_storage) {
         return await fn()
       }
       return await handler_context_storage.run(result, fn)
     } finally {
-      const idx = this.active_handler_results.indexOf(result)
-      if (idx >= 0) {
-        this.active_handler_results.splice(idx, 1)
-      }
+      core.abxbus_handler_exit(this.id, token)
+      this.results.delete(token)
     }
   }
 
@@ -252,12 +250,16 @@ export class LockManager {
   }
 
   _getActiveHandlerResults(): EventResult[] {
-    return [...this.active_handler_results]
+    const results: EventResult[] = []
+    for (let token = core.abxbus_next_handler(this.id, 0); token; token = core.abxbus_next_handler(this.id, token)) {
+      results.push(this.results.get(token)!)
+    }
+    return results
   }
 
   // Per-bus check: true only if this specific bus has a handler on its stack.
   _isAnyHandlerActive(): boolean {
-    return this.active_handler_results.length > 0
+    return Boolean(core.abxbus_active_handler(this.id, 0n))
   }
 
   waitForIdle(timeout_seconds: number | null = null): Promise<boolean> {
@@ -393,10 +395,10 @@ export class LockManager {
   // Reset all state to initial values
   clear(): void {
     const idle_waiters = this.idle_waiters
-    core.abxbus_pauses_clear(this.pauses)
+    core.abxbus_lock_manager_clear(this.id)
     this.resumed?.resolve()
     this.resumed = undefined
-    this.active_handler_results = []
+    this.results.clear()
     this.idle_waiters = []
     this.idle_check_pending = false
     this.idle_check_streak = 0
