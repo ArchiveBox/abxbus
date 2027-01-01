@@ -118,6 +118,7 @@ impl EventBus {
             },
             true,
             false,
+            Self::global_serial_lock(),
             Some(host.clone()),
         );
         bus.runtime.handle.set(handle).expect("new bus");

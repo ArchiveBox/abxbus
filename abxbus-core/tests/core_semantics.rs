@@ -166,6 +166,59 @@ fn separate_cores_with_same_bus_name() {
 }
 
 #[test]
+fn global_serial_is_scoped_to_the_core() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let (a, a_id) = attach(&core, "SerialA");
+    let (b, b_id) = attach(&core, "SerialB");
+    let (other, other_id) = attach(&Arc::new(Core::new(InMemoryStore::default())), "SerialA");
+    let a_handler = register(&a, &a_id, "a");
+    let b_handler = register(&b, &b_id, "b");
+    let other_handler = register(&other, &other_id, "other");
+    let emit_serial = |host: &Arc<Session>, bus_id: String| {
+        let Reply::EventEmitted {
+            invocation_ready,
+            event_id,
+            ..
+        } = host
+            .dispatch(Request::EmitEvent {
+                dispatch_context: None,
+                integer_fields: vec![],
+                bus_id,
+                event: json!({"event_type":"PyTsIntResultEvent", "value":7, "label":"parent",
+                "event_concurrency":"global-serial"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            })
+            .unwrap()
+        else {
+            panic!("missing emit")
+        };
+        (event_id, invocation_ready)
+    };
+    // Rust polls immediately runnable work before acknowledging emit. A's
+    // handler is still active, so only B in the same store must be queued.
+    let (first, ready) = emit_serial(&a, a_id);
+    assert!(ready);
+    let running = receive(&a, &a_handler);
+    let (second, ready) = emit_serial(&b, b_id);
+    assert!(!ready);
+    let (independent, ready) = emit_serial(&other, other_id);
+    assert!(ready);
+    other
+        .dispatch(outcome(receive(&other, &other_handler), 8))
+        .unwrap();
+    assert_eq!(
+        wait(&other, &independent, false)["event_status"],
+        "completed"
+    );
+    a.dispatch(outcome(running, 9)).unwrap();
+    b.dispatch(outcome(receive(&b, &b_handler), 10)).unwrap();
+    assert_eq!(wait(&a, &first, false)["event_status"], "completed");
+    assert_eq!(wait(&b, &second, false)["event_status"], "completed");
+}
+
+#[test]
 fn independent_buses_with_the_same_explicit_id() {
     let core = Arc::new(Core::new(InMemoryStore::default()));
     let id = abxbus_core::abxbus::id::uuid_v7_string();

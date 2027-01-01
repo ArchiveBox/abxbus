@@ -62,6 +62,9 @@ struct RegisteredBus {
 #[derive(Default)]
 pub struct InMemoryStore {
     buses: Mutex<Vec<RegisteredBus>>,
+    // All hosts attached to this store share global-serial ordering, but
+    // a second embedded store must make progress independently.
+    global_serial_lock: Arc<abxbus::lock_manager::ReentrantLock>,
 }
 
 impl EventStore for InMemoryStore {
@@ -92,7 +95,8 @@ impl EventStore for InMemoryStore {
         }
         // The host has already resolved the public name. Renaming a bus again
         // here would make its path disagree with the host's name#id label.
-        let bus = EventBus::new_embedded(Some(name), options.clone(), false);
+        let bus =
+            EventBus::new_embedded(Some(name), options.clone(), self.global_serial_lock.clone());
         buses.push(RegisteredBus {
             options,
             bus: bus.clone(),
@@ -209,17 +213,22 @@ struct Waiter {
 struct EventWaiter {
     bus_id: String,
     _pause: Option<abxbus::lock_manager::OwnedRunloopPauseGuard>,
-    first: Option<(Weak<BaseEvent>, event_listener::Event)>,
+    _first: Option<Arc<FirstDelivery>>,
 }
 
-impl Drop for EventWaiter {
+struct FirstDelivery(event_listener::Event);
+
+impl Drop for FirstDelivery {
     fn drop(&mut self) {
-        // Detach and disconnect must wake the same listeners as an explicit
-        // acknowledgement, including simultaneous now() and wait() calls.
-        if let Some((_, delivered)) = &self.first {
-            delivered.notify(usize::MAX);
-        }
+        // Only first-result waiters own this signal. The final release,
+        // including detach or disconnect, wakes all completion subscribers.
+        self.0.notify(usize::MAX);
     }
+}
+
+struct EmittedEvent {
+    event: Arc<BaseEvent>,
+    first: Weak<FirstDelivery>,
 }
 
 #[derive(Default)]
@@ -237,7 +246,7 @@ struct State {
     handlers: HashMap<String, HashMap<String, String>>,
     // A caller can retain a BaseEvent after eviction (including max_history_size=0).
     // Keep its actual Arc until ReleaseEvent, never a second copy of the results.
-    events: HashMap<String, Arc<BaseEvent>>,
+    events: HashMap<String, EmittedEvent>,
     invocations: HashMap<u64, Invocation>,
     middleware: HashMap<u64, (String, oneshot::Sender<()>)>,
     closed: bool,
@@ -250,7 +259,13 @@ impl State {
         if self.events.contains_key(id) {
             return Err("duplicate event id".into());
         }
-        self.events.insert(id.to_owned(), event.clone());
+        self.events.insert(
+            id.to_owned(),
+            EmittedEvent {
+                event: event.clone(),
+                first: Weak::new(),
+            },
+        );
         Ok(())
     }
 
@@ -440,7 +455,7 @@ impl<S: EventStore + 'static> Session<S> {
         state
             .events
             .get(id)
-            .cloned()
+            .map(|entry| entry.event.clone())
             .or_else(|| state.buses.values().find_map(|bus| bus.event_by_id(id)))
             .or_else(|| {
                 state
@@ -1106,16 +1121,30 @@ impl<S: EventStore + 'static> Session<S> {
                             && bus.locks.get_lock_for_event(&bus, &event).is_some()
                             && !event.should_skip_handler_execution())
                         .then(|| bus.locks.request_owned_runloop_pause());
-                        let delivery = options
-                            .first_result
-                            .then(|| (Arc::downgrade(&event), event_listener::Event::new()));
+                        // A peer reading history has no local completion
+                        // subscription. Only order replies to the emitter
+                        // and never match a new event reusing a released ID.
+                        let delivery = state
+                            .events
+                            .get_mut(event_id)
+                            .filter(|entry| {
+                                options.first_result && Arc::ptr_eq(&entry.event, &event)
+                            })
+                            .map(|entry| {
+                                entry.first.upgrade().unwrap_or_else(|| {
+                                    let signal =
+                                        Arc::new(FirstDelivery(event_listener::Event::new()));
+                                    entry.first = Arc::downgrade(&signal);
+                                    signal
+                                })
+                            });
                         if pause.is_some() || delivery.is_some() {
                             state.event_waiters.insert(
                                 id.clone(),
                                 EventWaiter {
                                     bus_id: bus.id.clone(),
                                     _pause: pause,
-                                    first: delivery,
+                                    _first: delivery,
                                 },
                             );
                         }
@@ -1144,16 +1173,15 @@ impl<S: EventStore + 'static> Session<S> {
                     // Only hold the final reply, never execution or history.
                     // The same host object receives both snapshots, and its
                     // executor may otherwise apply completion before the winner.
-                    let pending: Vec<_> = self
+                    let pending = self
                         .state
                         .lock()
-                        .event_waiters
-                        .values()
-                        .filter_map(|waiter| waiter.first.as_ref())
-                        .filter(|(target, ..)| target.as_ptr() == Arc::as_ptr(&event))
-                        .map(|(_, delivered)| delivered.listen())
-                        .collect();
-                    for delivered in pending {
+                        .events
+                        .get(event_id)
+                        .filter(|entry| Arc::ptr_eq(&entry.event, &event))
+                        .and_then(|entry| entry.first.upgrade())
+                        .map(|signal| signal.0.listen());
+                    if let Some(delivered) = pending {
                         delivered.await;
                     }
                 }

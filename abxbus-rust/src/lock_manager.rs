@@ -393,7 +393,7 @@ impl LockManager {
         event_lock(
             mode,
             bus.event_concurrency,
-            EventBus::global_serial_lock,
+            || bus.global_serial_lock.clone(),
             || bus.event_bus_serial_lock(),
         )
     }

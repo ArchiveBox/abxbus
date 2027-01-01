@@ -386,6 +386,7 @@ pub struct EventBus {
     runtime: Arc<BusRuntime>,
     owner: Option<Arc<RunloopOwner>>,
     bus_serial_lock: Arc<ReentrantLock>,
+    pub(crate) global_serial_lock: Arc<ReentrantLock>,
 }
 
 impl Serialize for EventBus {
@@ -740,7 +741,15 @@ impl EventBus {
                 return Self::connect(name.clone(), options, path.as_ref());
             }
         }
-        Self::new_embedded(name, options, true)
+        Self::new_with_options_and_loop(
+            name,
+            options,
+            true,
+            true,
+            Self::global_serial_lock(),
+            #[cfg(all(unix, feature = "tachyon"))]
+            None,
+        )
     }
 
     // The daemon owns the actual runner. It must never recursively attach
@@ -749,18 +758,17 @@ impl EventBus {
     pub fn new_embedded(
         name: Option<String>,
         options: EventBusOptions,
-        enforce_unique_name: bool,
+        global_serial_lock: Arc<ReentrantLock>,
     ) -> Arc<Self> {
         // A host may emit immediately after attaching. Worker creation is
         // connection setup, not time spent executing the first callback.
-        if !enforce_unique_name {
-            Self::handler_call_executor();
-        }
+        Self::handler_call_executor();
         Self::new_with_options_and_loop(
             name,
             options,
-            enforce_unique_name,
-            enforce_unique_name,
+            false,
+            false,
+            global_serial_lock,
             #[cfg(all(unix, feature = "tachyon"))]
             None,
         )
@@ -771,6 +779,7 @@ impl EventBus {
         options: EventBusOptions,
         native: bool,
         enforce_unique_name: bool,
+        global_serial_lock: Arc<ReentrantLock>,
         #[cfg(all(unix, feature = "tachyon"))] transport: Option<
             Arc<crate::tachyon::TachyonTransport>,
         >,
@@ -850,6 +859,7 @@ impl EventBus {
                 next_waiter_id: Mutex::new(0),
             }),
             bus_serial_lock: Arc::new(ReentrantLock::default()),
+            global_serial_lock,
         });
         let owner = Arc::new(RunloopOwner(Arc::downgrade(&bus.runtime)));
         Arc::get_mut(&mut bus).unwrap().owner = Some(owner);
@@ -1765,6 +1775,7 @@ impl EventBus {
             options,
             true,
             false,
+            Self::global_serial_lock(),
             #[cfg(all(unix, feature = "tachyon"))]
             None,
         );
