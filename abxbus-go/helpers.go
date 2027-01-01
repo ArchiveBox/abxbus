@@ -10,6 +10,15 @@ var fixedRFC3339Nano = "2006-01-02T15:04:05.000000000Z07:00"
 
 func monotonicDatetime(isoString ...string) string {
 	if len(isoString) > 0 {
+		if len(isoString[0]) == 30 {
+			wasmMemory.Lock()
+			transferEventID(isoString[0])
+			canonical := lockCall("abxbus_canonical_utc") != 0
+			wasmMemory.Unlock()
+			if canonical {
+				return isoString[0]
+			}
+		}
 		t, err := time.Parse(time.RFC3339Nano, isoString[0])
 		if err != nil {
 			panic(fmt.Errorf("invalid ISO datetime: %w", err))

@@ -162,6 +162,7 @@ thread_local! {
     // One transfer buffer per instance; a call consumes it synchronously
     // before any user code can run. IDs must not be reduced to hashes.
     static EVENT_ID: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static HISTORY: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static ENTERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static HANDLER_LOCKS: RefCell<(u32, BTreeMap<u32, HandlerExecutionState>)> = const { RefCell::new((0, BTreeMap::new())) };
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
@@ -285,6 +286,36 @@ pub extern "C" fn abxbus_event_id(len: u32) -> *mut u8 {
         buf.resize(len as usize, 0);
         buf.as_mut_ptr()
     })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_history(len: usize) -> *mut u32 {
+    HISTORY.with_borrow_mut(|buf| {
+        buf.resize(len, 0);
+        buf.as_mut_ptr()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_trim_history(limit: usize) -> usize {
+    // Each word is a one-based parent index and one eligibility bit. Consume
+    // the snapshot before any host callback, then return only removed indices.
+    HISTORY.with_borrow_mut(|buf| {
+        let parents: Vec<_> = buf
+            .iter()
+            .map(|v| ((v >> 1) as usize).checked_sub(1))
+            .collect();
+        let removed = dispatch::history_removals(&parents, limit, |i| buf[i] & 1 != 0);
+        for (slot, &idx) in buf.iter_mut().zip(&removed) {
+            *slot = idx as u32;
+        }
+        removed.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_canonical_utc() -> bool {
+    EVENT_ID.with_borrow(|value| dispatch::canonical_utc(value))
 }
 
 #[no_mangle]

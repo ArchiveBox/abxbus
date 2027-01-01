@@ -127,13 +127,7 @@ class LockManager:
         - Returns and lazily initializes the event handler lock for `'serial'`.
         """
         del event_result  # reserved for future mode-specific rules
-        if _core.parallel_handlers(event.event_handler_concurrency, bus.event_handler_concurrency):
-            return None
-        current_lock = event._get_handler_lock()  # pyright: ignore[reportPrivateUsage]
-        if current_lock is None:
-            current_lock = ReentrantLock()
-            event._set_handler_lock(current_lock)  # pyright: ignore[reportPrivateUsage]
-        return current_lock
+        return _core.handler_lock(event, event.event_handler_concurrency, bus.event_handler_concurrency, ReentrantLock)
 
     @asynccontextmanager
     async def _run_with_event_lock(self, bus: 'EventBus', event: BaseEvent[T_EventResultType]):

@@ -215,6 +215,51 @@ mod _core {
     }
 
     #[pyfunction]
+    fn history_removals<'py>(
+        history: &Bound<'py, pyo3::types::PyDict>,
+        retained: &Bound<'py, pyo3::types::PyDict>,
+        limit: usize,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let py = history.py();
+        let entries: Vec<_> = history.iter().collect();
+        let complete = pyo3::intern!(py, "completed");
+        let status = pyo3::intern!(py, "event_status");
+        let parent_key = pyo3::intern!(py, "event_parent_id");
+        // Resolve only actual parent links. Most histories are flat, so
+        // allocating a second index of every ID on every trim is wasteful.
+        let mut positions = None;
+        let mut eligible = Vec::with_capacity(entries.len());
+        let mut parents = Vec::with_capacity(entries.len());
+        for (id, event) in &entries {
+            eligible.push(
+                event.getattr(status)?.eq(complete)? && (limit == 0 || !retained.contains(id)?),
+            );
+            let mut parent = None;
+            if limit > 0 {
+                let value = event.getattr(parent_key)?;
+                if !value.is_none() {
+                    if positions.is_none() {
+                        let index = pyo3::types::PyDict::new(py);
+                        for (i, (key, _)) in entries.iter().enumerate() {
+                            index.set_item(key, i)?;
+                        }
+                        positions = Some(index);
+                    }
+                    if let Some(index) = &positions {
+                        parent = index
+                            .get_item(value)?
+                            .map(|i| i.extract::<usize>())
+                            .transpose()?;
+                    }
+                }
+            }
+            parents.push(parent);
+        }
+        let removed = abxbus::dispatch::history_removals(&parents, limit, |i| eligible[i]);
+        Ok(removed.into_iter().map(|i| entries[i].0.clone()).collect())
+    }
+
+    #[pyfunction]
     fn settle_buses(pending: usize, settled: usize) -> usize {
         abxbus::dispatch::abxbus_settle_buses(pending, settled)
     }
@@ -256,6 +301,33 @@ mod _core {
             }
         }
         Ok(completed)
+    }
+
+    #[pyfunction]
+    fn mark_started(
+        event: &Bound<'_, PyAny>,
+        stamp: &Bound<'_, PyAny>,
+        started: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let py = event.py();
+        let status = event.getattr(pyo3::intern!(py, "event_status"))?;
+        if status.eq(pyo3::intern!(py, "completed"))?
+            || !event
+                .getattr(pyo3::intern!(py, "event_completed_at"))?
+                .is_none()
+        {
+            return Ok(());
+        }
+        // Forwarding and parallel callbacks can report starts out of order.
+        // Keep the earliest timestamp without replaying the pending transition.
+        let previous = event.getattr(pyo3::intern!(py, "event_started_at"))?;
+        if previous.is_none() || stamp.lt(previous)? {
+            event.setattr(pyo3::intern!(py, "event_started_at"), stamp)?;
+        }
+        if status.eq(pyo3::intern!(py, "pending"))? {
+            event.setattr(pyo3::intern!(py, "event_status"), started)?;
+        }
+        event.setattr(pyo3::intern!(py, "_event_is_complete_flag"), false)
     }
 
     #[pyfunction]
@@ -314,6 +386,20 @@ mod _core {
         }
         event.setattr(pyo3::intern!(py, "event_status"), completed)?;
         event.setattr(pyo3::intern!(py, "_event_is_complete_flag"), true)?;
+        // Don't retain an idle serial lock in every history record. A forced
+        // completion may still have a callback or a handoff on another loop.
+        let key = pyo3::intern!(py, "_lock_for_event_handler");
+        let lock = event.getattr(key)?;
+        if !lock.is_none()
+            && lock
+                .getattr(pyo3::intern!(py, "_lock"))?
+                .cast::<AsyncLock>()?
+                .borrow()
+                .active
+                .is_empty()
+        {
+            event.setattr(key, py.None())?;
+        }
         if !signal.is_none() && !signalled {
             signal.call_method0("set")?;
         }
@@ -354,6 +440,11 @@ mod _core {
         pattern: &str,
     ) -> String {
         abxbus::id::compute_handler_id(bus_id, name, path, registered_at, pattern)
+    }
+
+    #[pyfunction]
+    fn canonical_utc(value: &str) -> bool {
+        abxbus::dispatch::canonical_utc(value.as_bytes())
     }
 
     #[pyfunction]
@@ -465,6 +556,26 @@ mod _core {
             }
         };
         abxbus::dispatch::parallel_handlers(event.map(mode), mode(default))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (event, mode, default, factory))]
+    fn handler_lock<'py>(
+        event: &Bound<'py, PyAny>,
+        mode: Option<&str>,
+        default: &str,
+        factory: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if parallel_handlers(mode, default) {
+            return Ok(None);
+        }
+        let key = pyo3::intern!(event.py(), "_lock_for_event_handler");
+        let mut lock = event.getattr(key)?;
+        if lock.is_none() {
+            lock = factory.call0()?;
+            event.setattr(key, &lock)?;
+        }
+        Ok(Some(lock))
     }
 
     #[pyfunction]

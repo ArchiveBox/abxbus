@@ -5,6 +5,9 @@ import { wasm } from './dispatch_wasm.js'
 const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
   abxbus_monotonic_ns: (epoch_ns: bigint) => bigint
+  abxbus_canonical_utc: () => number
+  abxbus_history: (size: number) => number
+  abxbus_trim_history: (limit: number) => number
   abxbus_should_warn: (slow: number, timeout: number) => number
   abxbus_handler_timeout: (handler: number, default_timeout: number, event: number) => number
   abxbus_event_lock: (event: number, defaultMode: number) => 0 | 1 | 2

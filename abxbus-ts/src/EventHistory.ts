@@ -1,4 +1,5 @@
 import { BaseEvent } from './BaseEvent.js'
+import { core } from './core.js'
 import type { Session } from './Session.js'
 import type { EventPattern, FindWindow } from './types.js'
 import { normalizeEventPattern } from './types.js'
@@ -257,35 +258,30 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
       }
     }
 
-    // Keep pending work and every retained child's ancestry queryable.
-    const children = new Map<string, number>()
-    for (const event of this._events.values()) {
-      if (event.event_parent_id) children.set(event.event_parent_id, (children.get(event.event_parent_id) ?? 0) + 1)
-    }
-    // Stop once enough leaves exist to absorb the overage, unless a
-    // caller-provided predicate needs to observe the full ordered scan.
-    const leaves: string[] = []
-    const overage = this.size - max_history_size
-    for (const event of this._events.values()) {
-      if (is_event_complete(event) && !children.get(event.event_id)) leaves.push(event.event_id)
-      if (!options.is_event_complete && leaves.length === overage) break
-    }
-    let removed_count = 0
-    for (let index = 0; index < leaves.length && this.size > max_history_size; index++) {
-      const event_id = leaves[index]!
-      const event = this._events.get(event_id)!
-      this._events.delete(event_id)
-      on_remove?.(event)
-      removed_count += 1
-      const parent_id = event.event_parent_id
-      if (parent_id) {
-        const count = children.get(parent_id)! - 1
-        children.set(parent_id, count)
-        const parent = this._events.get(parent_id)
-        if (count === 0 && parent && is_event_complete(parent)) leaves.push(parent_id)
+    // Take the snapshot outside WASM: the completion predicate may itself
+    // dispatch, resize memory or trim another bus. One-based indices keep
+    // zero available for events with no parent in this history.
+    const entries = Array.from(this._events.entries())
+    const snapshot = new Uint32Array(entries.length)
+    let positions: Map<string, number> | undefined
+    for (const [i, [, event]] of entries.entries()) {
+      let parent = 0
+      if (event.event_parent_id) {
+        positions ??= new Map(entries.map(([id], index) => [id, index + 1]))
+        parent = positions.get(event.event_parent_id) ?? 0
       }
+      snapshot[i] = (parent << 1) | Number(is_event_complete(event))
     }
-    return removed_count
+    const addr = core.abxbus_history(snapshot.length)
+    new Uint32Array(core.memory.buffer, addr, snapshot.length).set(snapshot)
+    const count = core.abxbus_trim_history(max_history_size)
+    snapshot.set(new Uint32Array(core.memory.buffer, addr, count))
+    for (let i = 0; i < count; i++) {
+      const [id, event] = entries[snapshot[i]]
+      this._events.delete(id)
+      on_remove?.(event)
+    }
+    return count
   }
 
   private eventIsChildOf(event: BaseEvent, ancestor: BaseEvent): boolean {

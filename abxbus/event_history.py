@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from itertools import islice
 from typing import Any, Generic, Literal, TypeVar, overload
 
+from . import _core
 from .base_event import BaseEvent, UUIDStr
 from .helpers import monotonic_datetime
 
@@ -322,68 +321,13 @@ class EventHistory(dict[UUIDStr, BaseEventT], Generic[BaseEventT]):
         if self.max_history_size is None:
             return 0
 
-        if self.max_history_size == 0:
-            completed_event_ids = [event_id for event_id, event in self.items() if event.event_status == 'completed']
-            removed_count = 0
-            for event_id in completed_event_ids:
-                event = self.get(event_id)
-                if event is None:
-                    continue
-                del self[event_id]
-                if on_remove:
-                    on_remove(event)
-                removed_count += 1
-            return removed_count
-
-        if not self.max_history_drop or len(self) <= self.max_history_size:
+        if self.max_history_size != 0 and (not self.max_history_drop or len(self) <= self.max_history_size):
             return 0
 
-        # Most insertions displace one leaf. Verify the live parent links
-        # before allocating child counts and an ordered queue of all leaves.
-        if len(self) == self.max_history_size + 1:
-            oldest_id = next(iter(self))
-            oldest = self[oldest_id]
-            if (
-                oldest.event_status == 'completed'
-                and oldest_id not in self._retained
-                and not any(event.event_parent_id == oldest_id for event in self.values())
-            ):
-                del self[oldest_id]
-                if on_remove:
-                    on_remove(oldest)
-                return 1
-
-        # An event's ancestry remains queryable until its last retained child
-        # is evicted. Pending/running work can temporarily exceed the limit;
-        # completing it makes its leaves eligible for the next trim.
-        children: dict[str, int] = {}
-        for event in self.values():
-            if event.event_parent_id:
-                children[event.event_parent_id] = children.get(event.event_parent_id, 0) + 1
-        # Only collect as many leaves as can be removed. If there are
-        # fewer, exhaust the scan before considering released parents.
-        eligible = (
-            event_id
-            for event_id, event in self.items()
-            if event.event_status == 'completed' and not children.get(event_id) and event_id not in self._retained
-        )
-        leaves = deque(islice(eligible, len(self) - self.max_history_size))
-        removed_count = 0
-        while leaves and len(self) > self.max_history_size:
-            event_id = leaves.popleft()
+        # Release the native snapshot before callbacks can emit again.
+        removed = _core.history_removals(self, self._retained, self.max_history_size)
+        for event_id in removed:
             event = self.pop(event_id)
             if on_remove:
                 on_remove(event)
-            removed_count += 1
-            parent_id = event.event_parent_id
-            if parent_id:
-                children[parent_id] -= 1
-                parent = self.get(parent_id)
-                if (
-                    children[parent_id] == 0
-                    and parent is not None
-                    and parent.event_status == 'completed'
-                    and parent_id not in self._retained
-                ):
-                    leaves.append(parent_id)
-        return removed_count
+        return len(removed)

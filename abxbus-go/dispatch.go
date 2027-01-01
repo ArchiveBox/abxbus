@@ -3,6 +3,7 @@ package abxbus
 import (
 	"context"
 	_ "embed"
+	"encoding/binary"
 	"math"
 	"runtime"
 	"sync"
@@ -239,14 +240,43 @@ func (l *LockManager) eventCall(name, id string, args ...uint64) uint64 {
 	if name == "abxbus_untrack_ttl" && lockCall("abxbus_has_deadlines", l.id) == 0 {
 		return 0
 	}
-	addr := lockCall("abxbus_event_id", uint64(len(id)))
-	if !dispatchMemory.WriteString(uint32(addr), id) {
-		panic("invalid event id buffer")
-	}
+	transferEventID(id)
 	var params [3]uint64
 	params[0] = l.id
 	copy(params[1:], args)
 	return lockCall(name, params[:]...)
+}
+
+func transferEventID(id string) {
+	addr := lockCall("abxbus_event_id", uint64(len(id)))
+	if !dispatchMemory.WriteString(uint32(addr), id) {
+		panic("invalid event id buffer")
+	}
+}
+
+func historyRemovals(snapshot []uint32, limit int) []uint32 {
+	// Callbacks can invoke WASM again. Transfer indices only while the
+	// memory is exclusively borrowed; never hold it while removing events.
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	addr := uint32(lockCall("abxbus_history", uint64(len(snapshot))))
+	data, ok := dispatchMemory.Read(addr, uint32(4*len(snapshot)))
+	if !ok {
+		panic("invalid event history buffer")
+	}
+	for i, value := range snapshot {
+		binary.LittleEndian.PutUint32(data[4*i:], value)
+	}
+	n := lockCall("abxbus_trim_history", uint64(limit))
+	// Rust may have grown linear memory while selecting leaves.
+	data, ok = dispatchMemory.Read(addr, uint32(4*n))
+	if !ok {
+		panic("invalid history removal buffer")
+	}
+	for i := range snapshot[:n] {
+		snapshot[i] = binary.LittleEndian.Uint32(data[4*i:])
+	}
+	return snapshot[:n]
 }
 
 func (l *LockManager) popDue(now float64) (string, bool) {

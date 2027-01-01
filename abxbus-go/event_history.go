@@ -272,38 +272,40 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 			}
 		}
 	}
-	removed := 0
-	// Retain every child's ancestry until the last retained child is evicted.
-	children := make(map[string]int)
-	if max > 0 {
-		for _, event := range h.events {
-			if event.EventParentID != nil {
-				children[*event.EventParentID]++
+	// Translate live parent IDs to one-based indices only for this trim.
+	// Rust owns the dependency order; a zero index means no retained parent.
+	snapshot := make([]uint32, len(h.order))
+	var positions map[string]uint32
+	for i, id := range h.order {
+		event := h.events[id]
+		if max > 0 && event.EventParentID != nil {
+			if positions == nil {
+				positions = make(map[string]uint32, len(h.order))
+				for index, key := range h.order {
+					positions[key] = uint32(index + 1)
+				}
 			}
+			snapshot[i] = positions[*event.EventParentID] << 1
+		}
+		if is_event_complete(event) {
+			snapshot[i] |= 1
 		}
 	}
-	for overage > 0 {
-		removed_any := false
-		for i := 0; i < len(h.order) && overage > 0; i++ {
-			eid := h.order[i]
-			e := h.events[eid]
-			if e == nil || !is_event_complete(e) || children[eid] > 0 {
-				continue
-			}
-			h.removeLocked(eid)
-			if max > 0 && e.EventParentID != nil {
-				children[*e.EventParentID]--
-			}
-			h.order = append(h.order[:i], h.order[i+1:]...)
-			i--
-			overage--
-			removed++
-			removed_any = true
-		}
-		if removed_any {
-			continue
-		}
-		break
+	removed := historyRemovals(snapshot, max)
+	if len(removed) == 0 {
+		return 0
 	}
-	return removed
+	for _, index := range removed {
+		h.removeLocked(h.order[index])
+	}
+	// Compact once instead of copying the tail after every eviction.
+	kept := h.order[:0]
+	for _, id := range h.order {
+		if _, ok := h.events[id]; ok {
+			kept = append(kept, id)
+		}
+	}
+	clear(h.order[len(kept):])
+	h.order = kept
+	return len(removed)
 }

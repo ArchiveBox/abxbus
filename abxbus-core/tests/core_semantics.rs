@@ -8,6 +8,50 @@ use abxbus_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[test]
+fn history_releases_parents_only_after_the_last_child() {
+    use abxbus_core::abxbus::dispatch::history_removals;
+    // 0 has two children; 3 is an unrelated leaf. 4 and 5 form a cycle.
+    let parents = [None, Some(0), Some(0), None, Some(5), Some(4)];
+    let trim = |blocked: Option<usize>| history_removals(&parents, 1, |i| Some(i) != blocked);
+    assert_eq!(trim(None), [1, 2, 3, 0]);
+    assert_eq!(trim(Some(2)), [1, 3]);
+    assert_eq!(trim(Some(0)), [1, 2, 3]);
+    assert_eq!(history_removals(&parents, 5, |_| true), [1]);
+    assert_eq!(history_removals(&parents, 0, |i| i != 2), [0, 1, 3, 4, 5]);
+}
+
+#[test]
+fn canonical_utc_requires_a_valid_calendar_date() {
+    use abxbus_core::abxbus::dispatch::canonical_utc;
+    for date in ["1991-01-01", "2000-02-29", "2024-02-29", "2499-12-31"] {
+        assert!(canonical_utc(
+            format!("{date}T23:59:59.999999999Z").as_bytes()
+        ));
+    }
+    for date in [
+        "1990-12-31",
+        "2500-01-01",
+        "2100-02-29",
+        "2025-02-29",
+        "2024-04-31",
+        "2024-00-00",
+    ] {
+        assert!(!canonical_utc(
+            format!("{date}T00:00:00.000000000Z").as_bytes()
+        ));
+    }
+    for time in [
+        "24:00:00.000000000Z",
+        "00:60:00.123456789Z",
+        "00:00:00.00000000Z",
+        "01:02:03.12345678XZ",
+        "12:00:00.123456789+01:00",
+    ] {
+        assert!(!canonical_utc(format!("2024-12-31T{time}").as_bytes()));
+    }
+}
+
 fn attach(core: &Arc<Core>, name: &str) -> (Arc<Session>, String) {
     let host = core.connect();
     let Reply::BusRegistered { bus_id } = host

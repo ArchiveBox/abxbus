@@ -1439,12 +1439,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             resolved_started_at = monotonic_datetime()
         else:
             resolved_started_at = monotonic_datetime(started_at)
-        if self.event_started_at is None or resolved_started_at < self.event_started_at:
-            self.event_started_at = resolved_started_at
-        if self.event_status == EventStatus.PENDING:
-            self.event_status = EventStatus.STARTED
-        self.event_completed_at = None
-        self._event_is_complete_flag = False
+        _core.mark_started(self, resolved_started_at, EventStatus.STARTED)
 
     def _create_pending_handler_results(
         self,
@@ -1899,9 +1894,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
 
     def _get_handler_lock(self) -> 'ReentrantLock | None':
         return self._lock_for_event_handler
-
-    def _set_handler_lock(self, lock: 'ReentrantLock | None') -> None:
-        self._lock_for_event_handler = lock
 
     def _get_dispatch_context(self) -> contextvars.Context | None:
         return self._event_dispatch_context

@@ -15,6 +15,7 @@ import {
 } from './LockManager.js'
 import {
   EventHandler,
+  getCallSites,
   EventHandlerAbortedError,
   EventHandlerCancelledError,
   EventHandlerTimeoutError,
@@ -902,9 +903,9 @@ export class EventBus {
       ...options,
     })
     if (this.event_handler_detect_file_paths) {
-      // optionally perform (expensive) file path detection for the handler using Error().stack introspection
-      // makes logs much more useful for debugging, but is expensive to do if not needed
-      handler_entry._detectHandlerFilePath()
+      // Capture from on() so Node only has to materialize three frames.
+      // The stack-string path still captures inside _detectHandlerFilePath.
+      handler_entry._detectHandlerFilePath(getCallSites?.(3)[2])
     }
 
     this._session?.register(handler_entry)

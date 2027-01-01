@@ -9,7 +9,7 @@ import { core } from './core.js'
 
 const HANDLER_ID_NAMESPACE = uuidv5('abxbus-handler', uuidv5.DNS)
 const BOUND_FUNCTION_PREFIX = 'bound '
-const getCallSites = typeof process === 'undefined' ? undefined : process.getBuiltinModule?.('node:util')?.getCallSites
+export const getCallSites = typeof process === 'undefined' ? undefined : process.getBuiltinModule?.('node:util')?.getCallSites
 
 const normalizeCallableName = (name: string | undefined): string => {
   if (!name) {
@@ -203,7 +203,7 @@ export class EventHandler {
       handler_timeout: params.handler_timeout,
       handler_slow_timeout: params.handler_slow_timeout,
       handler_result_ttl: params.handler_result_ttl,
-      handler_registered_at: monotonicDatetime(params.handler_registered_at),
+      handler_registered_at: params.handler_registered_at ?? monotonicDatetime(),
       event_pattern: normalizeEventPattern(params.event_pattern),
       eventbus_name: params.eventbus_name,
       eventbus_id: params.eventbus_id,
@@ -233,10 +233,7 @@ export class EventHandler {
 
   // autodetect the path/to/source/file.ts:lineno where the handler is defined for better logs
   // optional (controlled by EventBus.event_handler_detect_file_paths) because it can slow down performance to introspect stack traces and find file paths
-  _detectHandlerFilePath(): void {
-    // Node can return the fourth frame without formatting an entire stack.
-    // Use the runtime's source map settings so TS loaders keep their locations.
-    const site = getCallSites?.(4)[3]
+  _detectHandlerFilePath(site = getCallSites?.(4)[3]): void {
     let normalized = site?.scriptName
     let line_number: string | number | undefined = site?.lineNumber
     if (!normalized) {

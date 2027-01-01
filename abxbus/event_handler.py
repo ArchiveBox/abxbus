@@ -407,11 +407,8 @@ class EventHandler(BaseModel):
             'eventbus_name': eventbus_name,
             'eventbus_id': eventbus_id,
         }
-        try:
-            derived_name = cls.get_callable_handler_name(handler)
-            handler_params['handler_name'] = derived_name.strip() or 'function'
-        except Exception:
-            handler_params['handler_name'] = 'function'
+        # The before validator derives the callable name once, including
+        # bound methods and functions with a user-assigned __name__.
         if id is not None:
             handler_params['id'] = id
         if handler_timeout is not None:

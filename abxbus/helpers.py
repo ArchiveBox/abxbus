@@ -28,6 +28,8 @@ _MONOTONIC_DATETIME_LENGTH = 30  # YYYY-MM-DDTHH:MM:SS.fffffffffZ
 def monotonic_datetime(isostring: str | None = None) -> str:
     """Return canonical UTC ISO datetime with exactly 9 fractional digits."""
     if isostring is not None:
+        if _core.canonical_utc(isostring):
+            return isostring
         match = _MONOTONIC_DATETIME_REGEX.fullmatch(isostring)
         if match is None:
             raise ValueError(f'Invalid ISO datetime: {isostring!r}')

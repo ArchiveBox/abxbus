@@ -1,11 +1,7 @@
-import { core } from './core.js'
+import { core, transferEventID } from './core.js'
 
 const MONOTONIC_DATETIME_REGEX = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/
 const MONOTONIC_DATETIME_LENGTH = 30 // YYYY-MM-DDTHH:MM:SS.fffffffffZ
-// Dates through the 28th exist in every month. Validate the common UTC
-// representation without allocating a match array or parsing it into a Date.
-// Month boundaries, offsets, and rollover still need calendar normalization.
-const CANONICAL_UTC = /^(?:199[1-9]|2[0-4]\d\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|1\d|2[0-8])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{9}Z$/
 const NS_PER_MS = 1_000_000n
 const NS_PER_SECOND = 1_000_000_000n
 
@@ -41,7 +37,10 @@ export function monotonicDatetime(isostring?: string): string {
     if (typeof isostring !== 'string') {
       throw new Error(`monotonicDatetime(isostring?) requires string | undefined, got ${typeof isostring}`)
     }
-    if (isostring.length === MONOTONIC_DATETIME_LENGTH && CANONICAL_UTC.test(isostring)) return isostring
+    if (isostring.length === MONOTONIC_DATETIME_LENGTH) {
+      transferEventID(isostring)
+      if (core.abxbus_canonical_utc()) return isostring
+    }
     const match = MONOTONIC_DATETIME_REGEX.exec(isostring)
     if (!match) {
       throw new Error(`Invalid ISO datetime: ${isostring}`)
@@ -51,17 +50,6 @@ export function monotonicDatetime(isostring?: string): string {
       throw new Error(`Invalid ISO datetime: ${isostring}`)
     }
     assertYearRange(parsed, 'monotonicDatetime(isostring)')
-    // Generated handler timestamps are already in UTC at nanosecond precision.
-    // Date still validates the input; rebuild it if the calendar rolled over
-    // (e.g. February 30 or 24:00) or an offset needs converting.
-    if (
-      match[8] === 'Z' &&
-      match[7]?.length === 9 &&
-      parsed.getUTCDate() === Number(match[3]) &&
-      parsed.getUTCHours() === Number(match[4])
-    ) {
-      return isostring
-    }
     const base = parsed.toISOString().slice(0, 19)
     const fraction = (match[7] ?? '').padEnd(9, '0')
     const normalized = `${base}.${fraction}Z`

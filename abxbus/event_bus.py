@@ -1075,7 +1075,7 @@ class EventBus:
         # Check for duplicate handler names. Keep this bounded so large handler
         # registrations (e.g. perf scenarios with tens of thousands of handlers)
         # do not degrade into O(n^2) registration time.
-        existing_handler_ids = self.handlers_by_key.get(event_key, [])
+        existing_handler_ids = self.handlers_by_key.get(event_key)
         if (
             self.warn_on_duplicate_handler_names
             and existing_handler_ids
@@ -1118,7 +1118,8 @@ class EventBus:
                 handler_entry.handler_name,
                 handler_entry.id[-4:],
             )
-        self._notify_handler_change(handler_entry, registered=True)
+        if self.middlewares:
+            self._notify_handler_change(handler_entry, registered=True)
         return handler_entry
 
     @overload
@@ -1220,11 +1221,12 @@ class EventBus:
         should_skip_handler_execution = event._should_skip_handler_execution()  # pyright: ignore[reportPrivateUsage]
 
         # Add this EventBus label to the event_path if not already there
-        already_in_event_path = self.label in event.event_path
+        label = self.label
+        already_in_event_path = label in event.event_path
         if not already_in_event_path:
             # preserve identity of the original object instead of creating a new one, so that the original object remains awaitable to get the result
             # NOT: event = event.model_copy(update={'event_path': event.event_path + [self.name]})
-            event.event_path.append(self.label)
+            event.event_path.append(label)
         else:
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -1235,13 +1237,11 @@ class EventBus:
                 )
 
         assert event.event_path, 'Missing event.event_path: list[str] (with at least one bus label recorded in it)'
-        assert all(
-            '#' in entry
-            and entry.rsplit('#', 1)[0].isidentifier()
-            and entry.rsplit('#', 1)[1].isalnum()
-            and len(entry.rsplit('#', 1)[1]) == 4
-            for entry in event.event_path
-        ), f'Event.event_path must be a list of EventBus labels BusName#abcd, got: {event.event_path}'
+        for entry in event.event_path:
+            name, separator, suffix = entry.rpartition('#')
+            assert separator and name.isidentifier() and suffix.isalnum() and len(suffix) == 4, (
+                f'Event.event_path must be a list of EventBus labels BusName#abcd, got: {event.event_path}'
+            )
 
         self._trim_event_history_if_needed(include_ttl=False)
 

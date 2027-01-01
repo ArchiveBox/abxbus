@@ -47,6 +47,44 @@ pub fn matches_pattern(pattern: &[u8], kind: &[u8]) -> bool {
     pattern == b"*" || pattern == kind
 }
 
+// Parent indices refer to a single ordered snapshot of live objects. IDs and
+// retention can change between trims, so never persist this graph on the bus.
+pub fn history_removals(
+    parents: &[Option<usize>],
+    limit: usize,
+    eligible: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let n = parents.len();
+    if n <= limit {
+        return Vec::new();
+    }
+    // Disabled history keeps only in-flight events, regardless of ancestry.
+    if limit == 0 {
+        return (0..n).filter(|&i| eligible(i)).collect();
+    }
+    let mut children = vec![0usize; n];
+    for parent in parents.iter().flatten() {
+        children[*parent] += 1;
+    }
+    // A parent freed by eviction goes behind all existing leaves. Cycles
+    // never become leaves and cannot cause an infinite reclamation loop.
+    let mut leaves: Vec<_> = (0..n)
+        .filter(|&i| children[i] == 0 && eligible(i))
+        .take(n - limit)
+        .collect();
+    let mut cursor = 0;
+    while cursor < leaves.len() && leaves.len() < n - limit {
+        if let Some(parent) = parents[leaves[cursor]] {
+            children[parent] -= 1;
+            if children[parent] == 0 && eligible(parent) {
+                leaves.push(parent);
+            }
+        }
+        cursor += 1;
+    }
+    leaves
+}
+
 // The three levels are nullable, but a negative override explicitly
 // disables expiry. Resolve inheritance before interpreting that value.
 // Infinity is the identity for min() when selecting the next deadline.
@@ -143,6 +181,46 @@ pub extern "C" fn abxbus_monotonic_ns(epoch_ns: u64) -> u64 {
             Err(observed) => last = observed,
         }
     }
+}
+
+// Exact output shape of now_iso. A valid canonical timestamp can pass
+// through unchanged; offsets, rollover and other precisions still need
+// the host parser and its original normalization/error semantics.
+pub fn canonical_utc(value: &[u8]) -> bool {
+    let Ok(s): Result<&[u8; 30], _> = value.try_into() else {
+        return false;
+    };
+    if [s[4], s[7], s[10], s[13], s[16], s[19], s[29]] != *b"--T::.Z"
+        || !s[20..29].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let pair = |i: usize| {
+        let a = s[i].wrapping_sub(b'0');
+        let b = s[i + 1].wrapping_sub(b'0');
+        if a > 9 || b > 9 {
+            100
+        } else {
+            u32::from(a * 10 + b)
+        }
+    };
+    let year = pair(0) * 100 + pair(2);
+    if pair(2) == 100
+        || !(1991..2500).contains(&year)
+        || pair(11) >= 24
+        || pair(14) >= 60
+        || pair(17) >= 60
+    {
+        return false;
+    }
+    let days = match pair(5) {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    (1..=days).contains(&pair(8))
 }
 
 // Resolve overrides before touching a lock. Native hosts pass lazy lock

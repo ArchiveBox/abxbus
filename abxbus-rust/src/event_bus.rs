@@ -2763,59 +2763,31 @@ impl EventBus {
             return;
         }
         let events = self.runtime.events.lock().clone();
-        let mut children: HashMap<String, usize> = HashMap::new();
-        for event in events.values() {
-            if let Some(parent_id) = &event.inner.lock().event_parent_id {
-                *children.entry(parent_id.clone()).or_default() += 1;
-            }
-        }
-        let mut selected = HashSet::new();
-        let mut leaves: VecDeque<String> = order
+        let positions: HashMap<_, _> = order.iter().enumerate().map(|(i, id)| (id, i)).collect();
+        let parents: Vec<_> = order
             .iter()
-            .filter(|id| {
-                !children.contains_key(*id)
-                    && events.get(*id).is_some_and(|event| {
-                        event.inner.lock().event_status == EventStatus::Completed
-                    })
+            .map(|id| {
+                let event = events.get(id)?.inner.lock();
+                positions.get(event.event_parent_id.as_ref()?).copied()
             })
-            .filter(|id| selected.insert(*id))
-            // At most this many leaves can be removed. If there are fewer,
-            // exhaust the scan before considering newly released parents.
-            .take(order.len() - target)
-            .cloned()
             .collect();
-        let mut removed = HashSet::new();
-        while order.len() - removed.len() > target {
-            let Some(oldest) = leaves.pop_front() else {
-                break;
-            };
-            if !removed.insert(oldest.clone()) {
-                continue;
-            }
-            self.remove_history_entry(&oldest);
-            if let Some(parent_id) = events
-                .get(&oldest)
-                .and_then(|event| event.inner.lock().event_parent_id.clone())
-            {
-                if let Some(count) = children.get_mut(&parent_id) {
-                    *count -= 1;
-                    if *count == 0
-                        && events.get(&parent_id).is_some_and(|parent| {
-                            parent.inner.lock().event_status == EventStatus::Completed
-                        })
-                    {
-                        leaves.push_back(parent_id);
-                    }
-                }
-            }
+        let leaves = crate::dispatch::history_removals(&parents, target, |i| {
+            events
+                .get(&order[i])
+                .is_some_and(|event| event.inner.lock().event_status == EventStatus::Completed)
+        });
+        if leaves.is_empty() {
+            return;
         }
-        let mut history_order = self.runtime.history_order.lock();
-        if removed.len() == 1 {
-            let removed_id = removed.iter().next().unwrap();
-            history_order.retain(|id| id != removed_id);
-        } else {
-            history_order.retain(|id| !removed.contains(id));
+        let mut removed = HashSet::with_capacity(leaves.len());
+        for i in leaves {
+            self.remove_history_entry(&order[i]);
+            removed.insert(&order[i]);
         }
+        self.runtime
+            .history_order
+            .lock()
+            .retain(|id| !removed.contains(id));
     }
 
     fn context_for_event(&self, event: &Arc<BaseEvent>) -> Option<dcontext::ContextSnapshot> {
