@@ -9,6 +9,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_history: (size: number) => number
   abxbus_trim_history: (limit: number) => number
   abxbus_should_warn: (slow: number, timeout: number) => number
+  abxbus_event_timeout: (event: number, bus: number) => number
   abxbus_handler_timeout: (handler: number, default_timeout: number, event: number) => number
   abxbus_event_lock: (event: number, defaultMode: number) => 0 | 1 | 2
   abxbus_parallel_handlers: (event: number, defaultMode: number) => number

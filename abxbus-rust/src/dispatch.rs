@@ -431,6 +431,12 @@ impl IdleCheck {
     }
 }
 
+// Zero explicitly disables a deadline. Select the winning setting before
+// filtering it so an outer default cannot silently turn it back on.
+pub fn event_timeout(event: Option<f64>, bus: Option<f64>) -> Option<f64> {
+    event.or(bus).filter(|seconds| *seconds > 0.0)
+}
+
 // Select the override before discarding a disabled timeout: zero suppresses
 // the handler default but cannot extend the enclosing event's deadline.
 pub fn handler_timeout(
@@ -438,7 +444,7 @@ pub fn handler_timeout(
     default: Option<f64>,
     event: Option<f64>,
 ) -> Option<f64> {
-    let handler = handler.or(default).filter(|seconds| *seconds > 0.0);
+    let handler = event_timeout(handler, default);
     let event = event.filter(|seconds| *seconds > 0.0);
     match (handler, event) {
         (Some(a), Some(b)) => Some(a.min(b)),

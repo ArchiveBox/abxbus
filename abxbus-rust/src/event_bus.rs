@@ -3431,12 +3431,8 @@ impl EventBus {
         Self::validate_event_execution_timeout_fields(&event);
         event.mark_started();
         let started_at = Instant::now();
-        let event_timeout = event
-            .inner
-            .lock()
-            .event_timeout
-            .or(self.event_timeout)
-            .filter(|t| *t > 0.0);
+        let event_timeout =
+            crate::dispatch::event_timeout(event.inner.lock().event_timeout, self.event_timeout);
         let event_deadline = event_timeout.and_then(|limit| {
             started_at
                 .checked_add(Duration::from_secs_f64(limit))

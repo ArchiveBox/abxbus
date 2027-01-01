@@ -961,6 +961,12 @@ mod _core {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (timeout, event, bus))]
+    fn event_timeout(timeout: Option<f64>, event: Option<f64>, bus: Option<f64>) -> Option<f64> {
+        abxbus::dispatch::event_timeout(timeout.or(event), bus)
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (handler, default, event, timeout_override))]
     fn handler_timeout(
         handler: Option<f64>,

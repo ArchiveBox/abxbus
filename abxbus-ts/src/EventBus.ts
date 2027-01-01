@@ -1255,7 +1255,7 @@ export class EventBus {
       await this._onEventChange(scoped_event, 'pending')
       event._markStarted()
       pending_entries = event._createPendingHandlerResults(this)
-      const resolved_event_timeout = event.event_timeout ?? this.event_timeout
+      const resolved_event_timeout = core.abxbus_event_timeout(event.event_timeout ?? -1, this.event_timeout ?? 0) || null
       const resolved_event_slow_timeout = event.event_slow_timeout ?? this.event_slow_timeout
       if (this.middlewares.length > 0) {
         for (const entry of pending_entries) {

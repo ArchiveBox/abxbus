@@ -36,6 +36,11 @@ pub extern "C" fn abxbus_update_result(current: u32, status: u32, fields: u32) -
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_event_timeout(event: f64, bus: f64) -> f64 {
+    dispatch::event_timeout((event >= 0.).then_some(event), Some(bus)).unwrap_or_default()
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_handler_timeout(handler: f64, default: f64, event: f64) -> f64 {
     // Negative values cannot be supplied by callers and encode an absent
     // override without confusing it with an explicit zero.

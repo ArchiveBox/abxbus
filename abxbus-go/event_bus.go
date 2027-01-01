@@ -1147,10 +1147,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 	if event.EventResultTTL != nil && *event.EventResultTTL < -1 {
 		panic("event_result_ttl must be >= -1 or nil")
 	}
-	resolved_event_timeout := event.EventTimeout
-	if resolved_event_timeout == nil {
-		resolved_event_timeout = b.EventTimeout
-	}
+	resolved_event_timeout := eventTimeout(event.EventTimeout, b.EventTimeout)
 	resolved_event_slow_timeout := event.EventSlowTimeout
 	if resolved_event_slow_timeout == nil {
 		resolved_event_slow_timeout = b.EventSlowTimeout
@@ -1173,7 +1170,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 		}
 		return &EventTimeoutError{Message: fmt.Sprintf("%s.on(%s) timed out after %.3fs", b.Name, event.EventType, *resolved_event_timeout), TimeoutSeconds: *resolved_event_timeout}
 	}, func(ctx2 context.Context) error {
-		return event.runHandlers(ctx2, b, handlers, pending_entries, signalFirstHandlerStarted)
+		return event.runHandlers(ctx2, b, handlers, pending_entries, signalFirstHandlerStarted, resolved_event_timeout)
 	})
 	if slow_timer != nil {
 		slow_timer.Stop()
@@ -1210,7 +1207,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 	return nil
 }
 
-func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*EventHandler, results []*EventResult, signalFirstHandlerStarted func()) error {
+func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*EventHandler, results []*EventResult, signalFirstHandlerStarted func(), timeout *float64) error {
 	if len(handlers) == 0 {
 		return nil
 	}
@@ -1226,7 +1223,7 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	if action >= 0 {
 		for action >= 0 {
 			i := action
-			if err := runSingleHandler(ctx, bus, e, handlers[i], results[i], signalFirstHandlerStarted, false); err != nil {
+			if err := runSingleHandler(ctx, bus, e, handlers[i], results[i], signalFirstHandlerStarted, false, timeout); err != nil {
 				return err
 			}
 			action = finishDispatch(id, first, results[i])
@@ -1267,7 +1264,7 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 			signalFirstHandlerStarted()
 		}
 		go func() {
-			outcomes <- outcome{result, runSingleHandler(runCtx, bus, e, h, result, signalFirstHandlerStarted, action == dispatchRace)}
+			outcomes <- outcome{result, runSingleHandler(runCtx, bus, e, h, result, signalFirstHandlerStarted, action == dispatchRace, timeout)}
 		}()
 	}
 	var firstError error
@@ -1316,7 +1313,7 @@ func (e *BaseEvent) cancelRemainingHandlers(bus *EventBus, results []*EventResul
 	}
 }
 
-func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, handler *EventHandler, result *EventResult, signalFirstHandlerStarted func(), started bool) error {
+func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, handler *EventHandler, result *EventResult, signalFirstHandlerStarted func(), started bool, eventTimeout *float64) error {
 	if !started {
 		if !result.markStarted() {
 			signalFirstHandlerStarted()
@@ -1329,10 +1326,6 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 	ctx2 := ctx
 	if event.dispatchCtx != nil {
 		ctx2 = mergeHandlerContext(ctx, event.dispatchCtx)
-	}
-	eventTimeout := event.EventTimeout
-	if eventTimeout == nil {
-		eventTimeout = bus.EventTimeout
 	}
 	resolved_handler_timeout := handlerTimeout(handler.HandlerTimeout, event.EventHandlerTimeout, eventTimeout)
 	result.mu.Lock()

@@ -1471,15 +1471,10 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         if not applicable_handlers:
             return
 
-        resolved_event_timeout = (
-            timeout if timeout is not None else (self.event_timeout if self.event_timeout is not None else eventbus.event_timeout)
-        )
-        if resolved_event_timeout is not None and resolved_event_timeout <= 0:
-            resolved_event_timeout = None
         pending_results = self._create_pending_handler_results(
             applicable_handlers,
             eventbus=eventbus,
-            timeout=resolved_event_timeout,
+            timeout=timeout,
         )
         # A finder may filter on handler metadata that was absent at emit.
         eventbus._runloop.notify_find_waiters(self, self.event_type)  # pyright: ignore[reportPrivateUsage]

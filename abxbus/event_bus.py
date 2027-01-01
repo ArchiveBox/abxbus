@@ -2181,11 +2181,7 @@ class EventBus:
         for handler in applicable_handlers.values():
             _core.validate_timeouts(handler, True)
         slow_timeout = self._resolve_event_slow_timeout(event, self)
-        resolved_event_timeout = timeout if timeout is not None else event.event_timeout
-        if resolved_event_timeout is None:
-            resolved_event_timeout = self.event_timeout
-        if resolved_event_timeout is not None and resolved_event_timeout <= 0:
-            resolved_event_timeout = None
+        resolved_event_timeout = _core.event_timeout(timeout, event.event_timeout, self.event_timeout)
 
         await self.on_event_change(event, EventStatus.PENDING)
 

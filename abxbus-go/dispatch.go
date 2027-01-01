@@ -206,15 +206,26 @@ func ttlDeadline(completed, ttl float64) float64 {
 	return math.Float64frombits(result)
 }
 
-func handlerTimeout(handler, defaultTimeout, event *float64) *float64 {
-	seconds := func(value *float64) uint64 {
-		if value == nil {
-			return math.Float64bits(-1)
-		}
-		return math.Float64bits(*value)
+func timeoutSeconds(value *float64) uint64 {
+	if value == nil {
+		return math.Float64bits(-1)
 	}
+	return math.Float64bits(*value)
+}
+
+func eventTimeout(event, bus *float64) *float64 {
 	wasmMemory.Lock()
-	result := lockCall("abxbus_handler_timeout", seconds(handler), seconds(defaultTimeout), seconds(event))
+	result := lockCall("abxbus_event_timeout", timeoutSeconds(event), timeoutSeconds(bus))
+	wasmMemory.Unlock()
+	if result == 0 {
+		return nil
+	}
+	return ptr(math.Float64frombits(result))
+}
+
+func handlerTimeout(handler, defaultTimeout, event *float64) *float64 {
+	wasmMemory.Lock()
+	result := lockCall("abxbus_handler_timeout", timeoutSeconds(handler), timeoutSeconds(defaultTimeout), timeoutSeconds(event))
 	wasmMemory.Unlock()
 	if result == 0 {
 		return nil

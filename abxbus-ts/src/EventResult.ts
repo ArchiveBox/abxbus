@@ -180,7 +180,7 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
       core.abxbus_handler_timeout(
         this.handler.handler_timeout ?? -1,
         original.event_handler_timeout ?? 0,
-        original.event_timeout ?? this.bus.event_timeout ?? 0
+        core.abxbus_event_timeout(original.event_timeout ?? -1, this.bus.event_timeout ?? 0)
       ) || null
     )
   }
