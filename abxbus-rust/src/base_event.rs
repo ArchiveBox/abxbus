@@ -69,6 +69,9 @@ pub struct BaseEvent {
     pub inner: Mutex<BaseEventData>,
     pub completed: Event,
     pub(crate) result_ready: Event,
+    // Only an awaited child inherits the emitting invocation's deadline.
+    // It is local to the core clock and never belongs in public event JSON.
+    pub(crate) parent_deadline: std::sync::OnceLock<(std::time::Instant, f64)>,
     // Only an IPC caller that needs the state at the first result installs
     // a listener. The event must not retain a snapshot once waiters leave.
     first_snapshot: std::sync::OnceLock<Mutex<std::sync::Weak<std::sync::OnceLock<Value>>>>,
@@ -372,6 +375,7 @@ impl BaseEvent {
             }),
             completed: Event::new(),
             result_ready: Event::new(),
+            parent_deadline: Default::default(),
             first_snapshot: Default::default(),
             handle: Default::default(),
             integer_fields: Default::default(),
@@ -880,6 +884,7 @@ impl BaseEvent {
             inner: Mutex::new(data),
             completed: Event::new(),
             result_ready: Event::new(),
+            parent_deadline: Default::default(),
             first_snapshot: Default::default(),
             handle: Default::default(),
             integer_fields: Default::default(),
@@ -1254,6 +1259,7 @@ impl BaseEvent {
             inner: Mutex::new(parsed),
             completed: Event::new(),
             result_ready: Event::new(),
+            parent_deadline: Default::default(),
             first_snapshot: Default::default(),
             handle: Default::default(),
             integer_fields: Default::default(),

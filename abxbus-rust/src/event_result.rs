@@ -37,6 +37,8 @@ pub struct EventResult {
     // A callback may itself propagate another handler's timeout. Only a
     // deadline won by this invocation should trigger timeout diagnostics.
     pub(crate) handler_timeout_expired: bool,
+    // Different buses on the same event may have different deadlines.
+    pub(crate) event_deadline: Option<(std::time::Instant, f64)>,
     // JSON alone cannot distinguish an untyped native integer from a
     // JavaScript number. Keep that distinction out of public event JSON.
     #[doc(hidden)]
@@ -132,6 +134,7 @@ impl<'de> Deserialize<'de> for EventResult {
                 queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
                 interrupted: None,
                 handler_timeout_expired: false,
+                event_deadline: None,
                 result_type: None,
             });
         }
@@ -157,6 +160,7 @@ impl EventResult {
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
             handler_timeout_expired: false,
+            event_deadline: None,
             result_type: None,
         }
     }
@@ -571,6 +575,7 @@ impl EventResult {
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
             handler_timeout_expired: false,
+            event_deadline: None,
             result_type: None,
         })
     }

@@ -2349,20 +2349,24 @@ impl EventBus {
         // Never nest child and parent guards. Completion can be walking
         // the same tree in reverse on another runtime thread.
         let child_id = event.inner.lock().event_id.clone();
-        let linked = parent
+        let deadline = parent
             .inner
             .lock()
             .event_results
             .get(handler_id)
-            .is_some_and(|result| result.event_children.contains(&child_id));
+            .filter(|result| result.event_children.contains(&child_id))
+            .map(|result| result.event_deadline);
         let mut child = event.inner.lock();
         if crate::dispatch::abxbus_blocks_parent_completion(
             child.event_id == parent_id,
             child.event_parent_id.as_deref() == Some(parent_id),
             child.event_emitted_by_handler_id.as_deref() == Some(handler_id),
-            linked,
+            deadline.is_some(),
         ) {
             child.event_blocks_parent_completion = true;
+            if let Some(Some(limit)) = deadline {
+                let _ = event.parent_deadline.set(limit);
+            }
         }
     }
 
@@ -3427,10 +3431,17 @@ impl EventBus {
         Self::validate_event_execution_timeout_fields(&event);
         event.mark_started();
         let started_at = Instant::now();
-        let mut event_timeout = event.inner.lock().event_timeout.or(self.event_timeout);
-        if event_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            event_timeout = None;
-        }
+        let event_timeout = event
+            .inner
+            .lock()
+            .event_timeout
+            .or(self.event_timeout)
+            .filter(|t| *t > 0.0);
+        let event_deadline = event_timeout.and_then(|limit| {
+            started_at
+                .checked_add(Duration::from_secs_f64(limit))
+                .map(|end| (end, limit))
+        });
         let (event_type_for_slow_warning, event_slow_timeout) = {
             let inner = event.inner.lock();
             (
@@ -3500,7 +3511,7 @@ impl EventBus {
                         .run_handler(
                             event.clone(),
                             &handlers[index],
-                            started_at,
+                            event_deadline,
                             event_timeout,
                             first.then_some(&handlers[index + 1..]),
                         )
@@ -3525,7 +3536,7 @@ impl EventBus {
                             .run_handler(
                                 event.clone(),
                                 handler,
-                                started_at,
+                                event_deadline,
                                 event_timeout,
                                 first_mode_handlers,
                             )
@@ -3550,8 +3561,8 @@ impl EventBus {
             }
         }
 
-        if let Some(timeout) = event_timeout {
-            if started_at.elapsed() > Duration::from_secs_f64(timeout) {
+        if let Some((end, timeout)) = event_deadline {
+            if Instant::now() >= end {
                 self.cancel_children(&event, &format!("parent event timed out after {timeout}s"));
             }
         }
@@ -3639,27 +3650,31 @@ impl EventBus {
                     if !child.inner.lock().event_blocks_parent_completion {
                         continue;
                     }
-                    self.cancel_children(&child, reason);
-                    for child_result in child.inner.lock().event_results.values_mut() {
-                        if child_result.status == EventResultStatus::Pending {
-                            child_result.status = EventResultStatus::Error;
-                            child_result.error = Some(format!(
-                                "EventHandlerCancelledError: Cancelled pending handler due to parent error: {reason}"
-                            ));
-                            child_result.completed_at = Some(now_iso());
-                        } else if child_result.status == EventResultStatus::Started {
-                            child_result.interrupt();
-                            child_result.status = EventResultStatus::Error;
-                            child_result.error = Some(format!(
-                                "EventHandlerAbortedError: Aborted running handler due to parent error: {reason}"
-                            ));
-                            child_result.completed_at = Some(now_iso());
-                        }
-                    }
-                    child.mark_completed();
+                    self.cancel_child(&child, reason);
                 }
             }
         }
+    }
+
+    // An awaited child can be polled before the parent's timer wakes. Use
+    // exactly the same error and notifications whichever driver wins.
+    fn cancel_child(&self, child: &Arc<BaseEvent>, reason: &str) {
+        self.cancel_children(child, reason);
+        for result in child.inner.lock().event_results.values_mut() {
+            let message = match result.status {
+                EventResultStatus::Pending => {
+                    "EventHandlerCancelledError: Cancelled pending handler"
+                }
+                EventResultStatus::Started => "EventHandlerAbortedError: Aborted running handler",
+                _ => continue,
+            };
+            result.interrupt();
+            result.release_queue_jump_pauses();
+            result.status = EventResultStatus::Error;
+            result.error = Some(format!("{message} due to parent error: {reason}"));
+            result.completed_at = Some(now_iso());
+        }
+        child.mark_completed();
     }
 
     fn create_pending_handler_results(
@@ -3886,7 +3901,7 @@ impl EventBus {
         &self,
         event: Arc<BaseEvent>,
         handler: &EventHandler,
-        event_started_at: Instant,
+        event_deadline: Option<(Instant, f64)>,
         event_timeout: Option<f64>,
         first_mode_handlers: Option<&[EventHandler]>,
     ) -> bool {
@@ -3895,8 +3910,27 @@ impl EventBus {
         // disabled event deadline must not re-enable the bus default here.
         let result_timeout =
             Self::result_timeout_for_handler(event_handler_timeout, handler, event_timeout);
+        // A timer wakeup and a child outcome may both be ready after a
+        // worker stall. A queue jump must never reset an ancestor's budget
+        // or start the next serial sibling after that budget was exhausted.
+        let deadline = event_deadline
+            .into_iter()
+            .chain(event.parent_deadline.get().copied())
+            .min_by_key(|(end, _)| *end);
+        let parent_expired = || {
+            if let Some(&(end, seconds)) = event.parent_deadline.get() {
+                if event_deadline.is_none_or(|(own, _)| end <= own) && Instant::now() >= end {
+                    self.cancel_child(&event, &format!("parent event timed out after {seconds}s"));
+                    return true;
+                }
+            }
+            false
+        };
+        if parent_expired() {
+            return true;
+        }
         let remaining =
-            event_timeout.map(|limit| (limit - event_started_at.elapsed().as_secs_f64()).max(0.0));
+            deadline.map(|(end, _)| end.saturating_duration_since(Instant::now()).as_secs_f64());
         let handler_timeout_won_on_timeout =
             result_timeout.is_some_and(|limit| remaining.is_none_or(|left| limit < left));
         // An exhausted event deadline is an immediate timeout, not disabled.
@@ -3947,6 +3981,7 @@ impl EventBus {
             }
             result.status = EventResultStatus::Started;
             result.handler_timeout_expired = false;
+            result.event_deadline = deadline;
             result.started_at = Some(now_iso());
         }
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
@@ -4086,6 +4121,9 @@ impl EventBus {
         // Validation can call user code. Commit under the event lock *after*
         // validation so a late response cannot undo cancellation or lose children.
         let timed_out = matches!(&call_result, Err(e) if e == "timeout");
+        if parent_expired() {
+            return true;
+        }
         let event_timed_out = timed_out && !handler_timeout_won_on_timeout;
         let outcome = match call_result {
             Ok(Ok(value)) => event.validate_result_value(value),
