@@ -62,6 +62,7 @@ pub extern "C" fn abxbus_bypass_event_lock(
 #[derive(Default)]
 struct LockManager {
     runloop: dispatch::Runloop,
+    deadlines: dispatch::TTLDeadlines,
     in_flight: BTreeMap<Vec<u8>, u64>,
     sequence: u64,
     ttl: dispatch::TTLBackfillPolicy,
@@ -337,6 +338,43 @@ pub extern "C" fn abxbus_active_count(id: u32) -> usize {
 #[no_mangle]
 pub extern "C" fn abxbus_active_clear(id: u32) {
     MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().in_flight.clear())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_track_ttl(id: u32, deadline: f64) {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        EVENT_ID.with_borrow(|key| {
+            entries
+                .get_mut(&id)
+                .unwrap()
+                .deadlines
+                .schedule(key, deadline)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_untrack_ttl(id: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        EVENT_ID.with_borrow(|key| entries.get_mut(&id).unwrap().deadlines.cancel(key))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_clear_ttl(id: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().deadlines.clear())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_pop_due(id: u32, now: f64) -> i32 {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let Some(key) = entries.get_mut(&id).unwrap().deadlines.pop_due(now) else {
+            return -1;
+        };
+        let len = key.len();
+        EVENT_ID.replace(key);
+        len as i32
+    })
 }
 
 #[no_mangle]

@@ -13,6 +13,7 @@ type EventHistory struct {
 	bus            *EventBus
 	MaxHistorySize *int
 	MaxHistoryDrop bool
+	deadlines      *LockManager
 	events         map[string]*BaseEvent
 	order          []string
 	mu             sync.RWMutex
@@ -209,7 +210,7 @@ func (h *EventHistory) RemoveEvent(event_id string) bool {
 	if _, ok := h.events[event_id]; !ok {
 		return false
 	}
-	delete(h.events, event_id)
+	h.removeLocked(event_id)
 	for i := len(h.order) - 1; i >= 0; i-- {
 		if h.order[i] == event_id {
 			h.order = append(h.order[:i], h.order[i+1:]...)
@@ -217,6 +218,15 @@ func (h *EventHistory) RemoveEvent(event_id string) bool {
 		}
 	}
 	return true
+}
+
+// AddEvent can trim before the bus sees the evicted ID. Cancel its deadline
+// here instead of scanning all remaining deadlines after every trim.
+func (h *EventHistory) removeLocked(id string) {
+	delete(h.events, id)
+	if h.deadlines != nil {
+		h.deadlines.eventCall("abxbus_untrack_ttl", id)
+	}
 }
 
 func (h *EventHistory) TrimEventHistory(is_event_complete func(event *BaseEvent) bool) int {
@@ -250,7 +260,7 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 					}
 				}
 				if !hasChild {
-					delete(h.events, oldest)
+					h.removeLocked(oldest)
 					h.order[0] = ""
 					h.order = h.order[1:]
 					return 1
@@ -276,7 +286,7 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 			if e == nil || !is_event_complete(e) || children[eid] > 0 {
 				continue
 			}
-			delete(h.events, eid)
+			h.removeLocked(eid)
 			if max > 0 && e.EventParentID != nil {
 				children[*e.EventParentID]--
 			}

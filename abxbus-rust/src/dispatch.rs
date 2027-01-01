@@ -3,7 +3,7 @@
 //! A first-result *wait* never changes which handlers may run.
 
 use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // A queued wakeup can arrive after destroy. A single state transition
@@ -40,6 +40,51 @@ impl Runloop {
     }
     pub fn destroyed(&self) -> bool {
         *self == Self::Destroyed
+    }
+}
+
+// Updating a TTL must remove its previous deadline even when it is years
+// away. Keep both indexes under one owner so rescheduling and expiry are
+// atomic, and break equal deadlines in registration order.
+#[derive(Default)]
+pub struct TTLDeadlines {
+    by_id: HashMap<Vec<u8>, (u64, u64)>,
+    queue: BTreeMap<(u64, u64), Vec<u8>>,
+    sequence: u64,
+}
+
+impl TTLDeadlines {
+    pub fn cancel(&mut self, id: &[u8]) {
+        if let Some(key) = self.by_id.remove(id) {
+            self.queue.remove(&key);
+        }
+    }
+
+    pub fn schedule(&mut self, id: &[u8], deadline: f64) {
+        // Nonnegative epoch timestamps have the same ordering as their
+        // IEEE bit patterns. Negative deadlines are already due.
+        let time = deadline.max(0.0).to_bits();
+        if self.by_id.get(id).is_some_and(|key| key.0 == time) {
+            return;
+        }
+        self.cancel(id);
+        self.sequence += 1;
+        let key = (time, self.sequence);
+        self.by_id.insert(id.to_vec(), key);
+        self.queue.insert(key, id.to_vec());
+    }
+
+    pub fn pop_due(&mut self, now: f64) -> Option<Vec<u8>> {
+        if f64::from_bits(self.queue.first_key_value()?.0 .0) > now {
+            return None;
+        }
+        let (_, id) = self.queue.pop_first()?;
+        self.by_id.remove(&id);
+        Some(id)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 

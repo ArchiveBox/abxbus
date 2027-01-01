@@ -46,6 +46,17 @@ export function monotonicDatetime(isostring?: string): string {
       throw new Error(`Invalid ISO datetime: ${isostring}`)
     }
     assertYearRange(parsed, 'monotonicDatetime(isostring)')
+    // Generated handler timestamps are already in UTC at nanosecond precision.
+    // Date still validates the input; rebuild it if the calendar rolled over
+    // (e.g. February 30 or 24:00) or an offset needs converting.
+    if (
+      match[8] === 'Z' &&
+      match[7]?.length === 9 &&
+      parsed.getUTCDate() === Number(match[3]) &&
+      parsed.getUTCHours() === Number(match[4])
+    ) {
+      return isostring
+    }
     const base = parsed.toISOString().slice(0, 19)
     const fraction = (match[7] ?? '').padEnd(9, '0')
     const normalized = `${base}.${fraction}Z`

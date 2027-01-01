@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"runtime"
@@ -65,11 +66,6 @@ type findWaiter struct {
 	EventPattern string
 	Matches      func(event *BaseEvent) bool
 	Resolve      func(event *BaseEvent)
-}
-
-type ttlDeadlineEntry struct {
-	expiresAt float64
-	eventID   string
 }
 
 type EventBusJSON struct {
@@ -143,8 +139,6 @@ type EventBus struct {
 	locks             *LockManager
 	findWaiters       []*findWaiter
 	middlewares       []EventBusMiddleware
-	ttlDeadlineQueue  []ttlDeadlineEntry
-	ttlDeadlinesByID  map[string]float64
 
 	mu sync.Mutex
 }
@@ -239,8 +233,6 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		pendingEventQueue:           newPendingEventQueue(),
 		findWaiters:                 []*findWaiter{},
 		middlewares:                 append([]EventBusMiddleware{}, options.Middlewares...),
-		ttlDeadlineQueue:            []ttlDeadlineEntry{},
-		ttlDeadlinesByID:            map[string]float64{},
 	}
 	if bus.EventConcurrency == "" {
 		bus.EventConcurrency = EventConcurrencyBusSerial
@@ -252,6 +244,7 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		bus.EventHandlerCompletion = EventHandlerCompletionAll
 	}
 	bus.locks = NewLockManager(bus)
+	bus.EventHistory.deadlines = bus.locks
 	if path := os.Getenv("ABXBUS_CORE_SOCKET"); named && path != "" {
 		bus.session = connectSession(bus, path, options.ID)
 		bus.EventHistory.bus = bus
@@ -736,23 +729,7 @@ func (b *EventBus) resolveEventResultTTL(event *BaseEvent, result *EventResult) 
 }
 
 func (b *EventBus) untrackEventTTLDeadline(eventID string) {
-	b.mu.Lock()
-	delete(b.ttlDeadlinesByID, eventID)
-	b.mu.Unlock()
-}
-
-func (b *EventBus) pruneMissingTTLDeadlines() {
-	b.mu.Lock()
-	eventIDs := make([]string, 0, len(b.ttlDeadlinesByID))
-	for eventID := range b.ttlDeadlinesByID {
-		eventIDs = append(eventIDs, eventID)
-	}
-	b.mu.Unlock()
-	for _, eventID := range eventIDs {
-		if !b.EventHistory.Has(eventID) {
-			b.untrackEventTTLDeadline(eventID)
-		}
-	}
+	b.locks.eventCall("abxbus_untrack_ttl", eventID)
 }
 
 func (b *EventBus) earliestTTLDeadline(event *BaseEvent) *float64 {
@@ -823,18 +800,7 @@ func (b *EventBus) trackEventTTLDeadline(event *BaseEvent) {
 		b.untrackEventTTLDeadline(eventID)
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if current, ok := b.ttlDeadlinesByID[eventID]; ok && current == *deadline {
-		return
-	}
-	b.ttlDeadlinesByID[eventID] = *deadline
-	index := sort.Search(len(b.ttlDeadlineQueue), func(i int) bool {
-		return b.ttlDeadlineQueue[i].expiresAt > *deadline
-	})
-	b.ttlDeadlineQueue = append(b.ttlDeadlineQueue, ttlDeadlineEntry{})
-	copy(b.ttlDeadlineQueue[index+1:], b.ttlDeadlineQueue[index:])
-	b.ttlDeadlineQueue[index] = ttlDeadlineEntry{expiresAt: *deadline, eventID: eventID}
+	b.locks.eventCall("abxbus_track_ttl", eventID, math.Float64bits(*deadline))
 }
 
 func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
@@ -869,9 +835,7 @@ func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
 
 func (b *EventBus) trimEventHistory(includeTTL bool) {
 	if b.EventHistory.MaxHistorySize != nil && (*b.EventHistory.MaxHistorySize == 0 || b.EventHistory.MaxHistoryDrop) {
-		if b.EventHistory.TrimEventHistory(nil) > 0 {
-			b.pruneMissingTTLDeadlines()
-		}
+		b.EventHistory.TrimEventHistory(nil)
 	}
 	if !includeTTL {
 		return
@@ -883,26 +847,16 @@ func (b *EventBus) trimEventHistory(includeTTL bool) {
 	b.retrackCompletedHistoryTTLDeadlines()
 	now := float64(time.Now().UnixNano()) / float64(time.Second)
 	for {
-		b.mu.Lock()
-		if len(b.ttlDeadlineQueue) == 0 || b.ttlDeadlineQueue[0].expiresAt > now {
-			b.mu.Unlock()
+		id, due := b.locks.popDue(now)
+		if !due {
 			break
 		}
-		entry := b.ttlDeadlineQueue[0]
-		b.ttlDeadlineQueue = b.ttlDeadlineQueue[1:]
-		current, ok := b.ttlDeadlinesByID[entry.eventID]
-		b.mu.Unlock()
-		if !ok || current != entry.expiresAt {
-			continue
-		}
-		event := b.EventHistory.GetEvent(entry.eventID)
+		event := b.EventHistory.GetEvent(id)
 		if event == nil {
-			b.untrackEventTTLDeadline(entry.eventID)
 			continue
 		}
 		ageSeconds, ok := b.completedEventAgeSeconds(event)
 		if !ok {
-			b.untrackEventTTLDeadline(entry.eventID)
 			continue
 		}
 		event.mu.Lock()
@@ -1124,9 +1078,7 @@ func completeEventAcrossBuses(event *BaseEvent) {
 			bus.untrackEventTTLDeadline(event.EventID)
 		} else {
 			bus.trackEventTTLDeadline(event)
-			if bus.EventHistory.TrimEventHistory(nil) > 0 {
-				bus.pruneMissingTTLDeadlines()
-			}
+			bus.EventHistory.TrimEventHistory(nil)
 		}
 	}
 	event.signalCompleted()
@@ -1960,6 +1912,7 @@ func EventBusFromJSON(data []byte) (*EventBus, error) {
 		bus.handlersByKey = parsed.HandlersByKey
 	}
 	bus.EventHistory = NewEventHistory(maxHistorySize, parsed.MaxHistoryDrop)
+	bus.EventHistory.deadlines = bus.locks
 
 	addHistoryEvent := func(eventID string, event *BaseEvent) {
 		if event.EventID == "" {
@@ -2451,8 +2404,7 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 			b.handlers = map[string]*EventHandler{}
 			b.handlersByKey = map[string][]string{}
 			b.EventHistory.Clear()
-			b.ttlDeadlineQueue = []ttlDeadlineEntry{}
-			b.ttlDeadlinesByID = map[string]float64{}
+			dispatchCall("abxbus_clear_ttl", b.locks.id)
 		}
 		b.mu.Unlock()
 		for _, waiter := range waiters {
@@ -2467,8 +2419,7 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 		b.handlers = map[string]*EventHandler{}
 		b.handlersByKey = map[string][]string{}
 		b.EventHistory.Clear()
-		b.ttlDeadlineQueue = []ttlDeadlineEntry{}
-		b.ttlDeadlinesByID = map[string]float64{}
+		dispatchCall("abxbus_clear_ttl", b.locks.id)
 	}
 	b.pendingEventQueue.clear()
 	b.mu.Unlock()

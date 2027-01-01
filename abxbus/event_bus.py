@@ -1,5 +1,4 @@
 import asyncio
-import bisect
 import contextvars
 import inspect
 import json
@@ -212,8 +211,6 @@ class EventBus:
     find_waiters: set[_FindWaiter]
     _lock_for_event_bus_serial: ReentrantLock
     locks: LockManagerProtocol
-    _ttl_deadline_queue: list[tuple[float, str]]
-    _ttl_deadlines_by_event_id: dict[str, float]
     _ttl_backfill_policy: _core.TTLBackfillPolicy
     _history_changes_since_trim: int
 
@@ -333,8 +330,6 @@ class EventBus:
         self.locks = LockManager()
         self._parallel_event_tasks = set()
         self._pending_middleware_tasks = set()
-        self._ttl_deadline_queue = []
-        self._ttl_deadlines_by_event_id = {}
         self._ttl_backfill_policy = _core.TTLBackfillPolicy()
         self._history_changes_since_trim = 0
         try:
@@ -679,8 +674,7 @@ class EventBus:
         bus.handlers.clear()
         bus.handlers_by_key = defaultdict(list)
         bus.event_history.clear()
-        bus._ttl_deadline_queue.clear()
-        bus._ttl_deadlines_by_event_id.clear()
+        bus._runloop.clear_ttl()
 
         raw_handlers = cls._normalize_json_object_required(
             payload.get('handlers', {}),
@@ -2243,7 +2237,7 @@ class EventBus:
         )
 
     def _untrack_event_ttl_deadline(self, event_id: str) -> None:
-        self._ttl_deadlines_by_event_id.pop(event_id, None)
+        self._runloop.untrack_ttl(event_id)
 
     def _resolve_event_result_ttl(self, event: BaseEvent[Any], result: EventResult[Any]) -> float | None:
         handler_ttl = result.handler.handler_result_ttl
@@ -2277,10 +2271,7 @@ class EventBus:
         if deadline is None:
             self._untrack_event_ttl_deadline(event_id)
             return
-        if self._ttl_deadlines_by_event_id.get(event_id) == deadline:
-            return
-        self._ttl_deadlines_by_event_id[event_id] = deadline
-        bisect.insort(self._ttl_deadline_queue, (deadline, event_id))
+        self._runloop.track_ttl(event_id, deadline)
 
     def _retrack_completed_history_ttl_deadlines(self) -> None:
         if not self._ttl_backfill_policy.changed(self.event_ttl, self.event_result_ttl):
@@ -2333,17 +2324,12 @@ class EventBus:
         # TTL edits observable without storing serialized TTL state on the event.
         self._retrack_completed_history_ttl_deadlines()
         now = datetime.now(UTC).timestamp()
-        while self._ttl_deadline_queue and self._ttl_deadline_queue[0][0] <= now:
-            expires_at, event_id = self._ttl_deadline_queue.pop(0)
-            if self._ttl_deadlines_by_event_id.get(event_id) != expires_at:
-                continue
+        while (event_id := self._runloop.pop_due(now)) is not None:
             event = self.event_history.get(event_id)
             if event is None:
-                self._untrack_event_ttl_deadline(event_id)
                 continue
             age_seconds = self._completed_event_age_seconds(event)
             if age_seconds is None:
-                self._untrack_event_ttl_deadline(event_id)
                 continue
 
             for result_id, result in list(event.event_results.items()):

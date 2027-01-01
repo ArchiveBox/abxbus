@@ -205,6 +205,21 @@ func (l *LockManager) eventCall(name, id string, args ...uint64) uint64 {
 	return lockCall(name, params[:]...)
 }
 
+func (l *LockManager) popDue(now float64) (string, bool) {
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	size := int32(lockCall("abxbus_pop_due", l.id, math.Float64bits(now)))
+	if size < 0 {
+		return "", false
+	}
+	addr := lockCall("abxbus_event_id", uint64(size))
+	key, ok := dispatchMemory.Read(uint32(addr), uint32(size))
+	if !ok {
+		panic("invalid event id buffer")
+	}
+	return string(key), true
+}
+
 func finishDispatch(id uint64, first bool, completed *EventResult) int32 {
 	included := false
 	if first {

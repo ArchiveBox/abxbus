@@ -13,6 +13,10 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   memory: WebAssembly.Memory
   abxbus_event_id: (size: number) => number
   abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
+  abxbus_track_ttl: (id: number, deadline: number) => void
+  abxbus_untrack_ttl: (id: number) => void
+  abxbus_clear_ttl: (id: number) => void
+  abxbus_pop_due: (id: number, now: number) => number
   abxbus_event_active: (id: number) => number
   abxbus_event_finished: (id: number) => number
   abxbus_active_count: (id: number) => number
@@ -62,6 +66,19 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
+export function transferEventID(value: string): void {
+  const length = value.length * 3
+  const addr = core.abxbus_event_id(length)
+  const { written } = encoder.encodeInto(value, new Uint8Array(core.memory.buffer, addr, length))
+  core.abxbus_event_id(written)
+}
+
+export function readEventID(size: number): string | null {
+  if (size < 0) return null
+  const addr = core.abxbus_event_id(size)
+  return decoder.decode(new Uint8Array(core.memory.buffer, addr, size))
+}
+
 // The public Set is a view of the Rust claims. The owner stays reachable
 // while a caller retains the view, including after dropping the EventBus.
 export class InFlightEventIDs extends Set<string> {
@@ -70,10 +87,7 @@ export class InFlightEventIDs extends Set<string> {
   }
 
   private transfer(value: string): number {
-    const length = value.length * 3
-    const addr = core.abxbus_event_id(length)
-    const { written } = encoder.encodeInto(value, new Uint8Array(core.memory.buffer, addr, length))
-    core.abxbus_event_id(written)
+    transferEventID(value)
     return this.owner.id
   }
   claim(value: string): boolean {

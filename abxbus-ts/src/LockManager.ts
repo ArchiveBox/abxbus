@@ -1,5 +1,5 @@
 import type { BaseEvent } from './BaseEvent.js'
-import { core, InFlightEventIDs } from './core.js'
+import { core, InFlightEventIDs, transferEventID, readEventID } from './core.js'
 import type { EventResult } from './EventResult.js'
 import { createAsyncLocalStorage, type AsyncLocalStorageLike } from './async_context.js'
 
@@ -199,6 +199,20 @@ export class LockManager {
     return this.owner.id
   }
   readonly _inFlight = new InFlightEventIDs(this.owner)
+
+  _trackTTL(event_id: string, deadline: number | null): void {
+    transferEventID(event_id)
+    if (deadline === null) core.abxbus_untrack_ttl(this.id)
+    else core.abxbus_track_ttl(this.id, deadline)
+  }
+
+  _popDue(now: number): string | null {
+    return readEventID(core.abxbus_pop_due(this.id, now))
+  }
+
+  _clearTTL(): void {
+    core.abxbus_clear_ttl(this.id)
+  }
   private resumed?: Deferred<void>
   private readonly results = new Map<number, EventResult>()
 

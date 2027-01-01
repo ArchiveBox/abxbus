@@ -227,8 +227,6 @@ export class EventBus {
   locks: LockManager
   find_waiters: Set<EphemeralFindEventHandler> // set of EphemeralFindEventHandler objects that are waiting for a matching future event
   middlewares: EventBusMiddleware[]
-  private ttl_deadline_queue: Array<[number, string]>
-  private ttl_deadlines_by_event_id: Map<string, number>
   private get destroyed(): boolean {
     return this.locks._destroyed
   }
@@ -276,8 +274,6 @@ export class EventBus {
     this.locks = new LockManager(this)
     this.in_flight_event_ids = this.locks._inFlight
     this.middlewares = EventBus.normalizeMiddlewares(options.middlewares)
-    this.ttl_deadline_queue = []
-    this.ttl_deadlines_by_event_id = new Map()
     // Deno exposes process but denies ambient environment access. Only
     // the native Node host loads this addon.
     const path =
@@ -492,7 +488,7 @@ export class EventBus {
   }
 
   private _untrackEventTTLDeadline(event_id: string): void {
-    this.ttl_deadlines_by_event_id.delete(event_id)
+    this.locks._trackTTL(event_id, null)
   }
 
   private _earliestTTLDeadline(event: BaseEvent): number | null {
@@ -524,27 +520,7 @@ export class EventBus {
   }
 
   private _trackEventTTLDeadline(event: BaseEvent): void {
-    const deadline = this._earliestTTLDeadline(event)
-    const event_id = event.event_id
-    if (deadline === null) {
-      this._untrackEventTTLDeadline(event_id)
-      return
-    }
-    if (this.ttl_deadlines_by_event_id.get(event_id) === deadline) {
-      return
-    }
-    this.ttl_deadlines_by_event_id.set(event_id, deadline)
-    let lo = 0
-    let hi = this.ttl_deadline_queue.length
-    while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2)
-      if (this.ttl_deadline_queue[mid]![0] <= deadline) {
-        lo = mid + 1
-      } else {
-        hi = mid
-      }
-    }
-    this.ttl_deadline_queue.splice(lo, 0, [deadline, event_id])
+    this.locks._trackTTL(event.event_id, this._earliestTTLDeadline(event))
   }
 
   private _trackCompletedEventTTLDeadlinesAcrossBuses(event: BaseEvent): void {
@@ -588,21 +564,13 @@ export class EventBus {
       }
     }
     const now = Date.now()
-    while (this.ttl_deadline_queue.length > 0 && this.ttl_deadline_queue[0]![0] <= now) {
-      const [expires_at, event_id] = this.ttl_deadline_queue.shift()!
-      if (this.ttl_deadlines_by_event_id.get(event_id) !== expires_at) {
-        continue
-      }
+    for (;;) {
+      const event_id = this.locks._popDue(now)
+      if (event_id === null) break
       const event = this.event_history.get(event_id)
-      if (!event) {
-        this._untrackEventTTLDeadline(event_id)
-        continue
-      }
+      if (!event) continue
       const age_seconds = this._completedEventAgeSeconds(event)
-      if (age_seconds === null) {
-        this._untrackEventTTLDeadline(event_id)
-        continue
-      }
+      if (age_seconds === null) continue
 
       for (const [result_id, result] of Array.from(event.event_results.entries())) {
         if (result.eventbus_id !== this.id) {
@@ -910,8 +878,7 @@ export class EventBus {
         this.handlers.clear()
         this.handlers_by_key.clear()
         this.event_history.clear()
-        this.ttl_deadline_queue.length = 0
-        this.ttl_deadlines_by_event_id.clear()
+        this.locks._clearTTL()
         this.middlewares.length = 0
       }
       return Promise.resolve()
@@ -936,8 +903,7 @@ export class EventBus {
       this.handlers.clear()
       this.handlers_by_key.clear()
       this.event_history.clear()
-      this.ttl_deadline_queue.length = 0
-      this.ttl_deadlines_by_event_id.clear()
+      this.locks._clearTTL()
       this.middlewares.length = 0
     }
     finish()
@@ -977,9 +943,11 @@ export class EventBus {
     const ids = this.handlers_by_key.get(handler_entry.event_pattern)
     if (ids) ids.push(handler_entry.id)
     else this.handlers_by_key.set(handler_entry.event_pattern, [handler_entry.id])
-    this.scheduleMicrotask(() => {
-      void this._onBusHandlersChange(handler_entry, true)
-    })
+    if (this.middlewares.length) {
+      this.scheduleMicrotask(() => {
+        void this._onBusHandlersChange(handler_entry, true)
+      })
+    }
     return handler_entry
   }
 
@@ -999,9 +967,11 @@ export class EventBus {
         this._session?.unregister(handler_id)
         this.handlers.delete(handler_id)
         this._removeIndexedHandler(entry.event_pattern, handler_id)
-        this.scheduleMicrotask(() => {
-          void this._onBusHandlersChange(entry, false)
-        })
+        if (this.middlewares.length) {
+          this.scheduleMicrotask(() => {
+            void this._onBusHandlersChange(entry, false)
+          })
+        }
       }
     }
   }

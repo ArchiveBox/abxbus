@@ -5,7 +5,9 @@ pub fn uuid_v7_string() -> String {
 }
 
 pub fn handler_id_namespace() -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"abxbus-handler")
+    // UUIDv5(DNS, "abxbus-handler") is a protocol constant, independent of
+    // the bus or handler. Only hash the variable seed during registration.
+    Uuid::from_u128(0x98dc1aae_798a_597c_8b2e_2c0511f4a81a)
 }
 
 pub fn compute_handler_id(

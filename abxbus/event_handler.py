@@ -121,7 +121,8 @@ HANDLER_ID_NAMESPACE: UUID = uuid5(NAMESPACE_DNS, 'abxbus-handler')
 
 def _format_handler_source_path(path: str, line_no: int | None = None) -> str:
     normalized = _core.handler_source_path(path) or str(Path(path).expanduser().resolve())
-    home = os.path.expanduser('~')
+    home = os.environ.get('HOME') if os.name == 'posix' else None
+    home = (home.rstrip('/') if home else None) or os.path.expanduser('~')
     if normalized == home:
         display = '~'
     elif normalized.startswith(home + os.sep):
@@ -136,11 +137,11 @@ def _defined_class_method_name(target: Callable[..., Any]) -> str | None:
     if not isinstance(qualname, str):
         return None
 
-    parts = qualname.split('.')
-    if len(parts) < 2 or parts[-2] == '<locals>':
+    owner, _, method_name = qualname.rpartition('.')
+    if not owner or owner.endswith('<locals>'):
         return None
 
-    class_name, method_name = parts[-2], parts[-1]
+    class_name = owner.rpartition('.')[2]
     if class_name.isidentifier() and method_name.isidentifier():
         return f'{class_name}.{method_name}'
     return None
@@ -149,7 +150,8 @@ def _defined_class_method_name(target: Callable[..., Any]) -> str | None:
 def _get_callable_handler_file_path(handler: Callable[..., Any]) -> str | None:
     """Best-effort source location for a handler callable."""
     target: Any = handler.__func__ if inspect.ismethod(handler) else handler
-    target = inspect.unwrap(target)
+    if hasattr(target, '__wrapped__'):
+        target = inspect.unwrap(target)
 
     code_obj = getattr(target, '__code__', None)
     if code_obj is not None:
@@ -393,7 +395,9 @@ class EventHandler(BaseModel):
         if handler_result_ttl is not None:
             handler_params['handler_result_ttl'] = handler_result_ttl
 
-        return cls(**handler_params)
+        # Validate the parameter mapping directly. Expanding and repacking it
+        # through BaseModel.__init__ creates an extra dict for every handler.
+        return cls.model_validate(handler_params)
 
 
 __all__ = [

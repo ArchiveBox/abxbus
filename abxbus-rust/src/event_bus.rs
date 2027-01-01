@@ -131,12 +131,6 @@ impl FindRegistration {
     }
 }
 
-#[derive(Clone)]
-struct TTLDeadlineEntry {
-    expires_at: f64,
-    event_id: String,
-}
-
 struct BusRuntime {
     queue: Mutex<PendingEventQueue<Arc<BaseEvent>>>,
     queue_notify: Event,
@@ -155,8 +149,7 @@ struct BusRuntime {
     history_order: Mutex<VecDeque<String>>,
     max_history_size: Option<usize>,
     max_history_drop: bool,
-    ttl_deadline_queue: Mutex<VecDeque<TTLDeadlineEntry>>,
-    ttl_deadlines_by_event_id: Mutex<HashMap<String, f64>>,
+    ttl_deadlines: Mutex<crate::dispatch::TTLDeadlines>,
     find_waiters: Mutex<Vec<FindWaiter>>,
     next_waiter_id: Mutex<u64>,
 }
@@ -741,8 +734,7 @@ impl EventBus {
                 history_order: Mutex::new(VecDeque::new()),
                 max_history_size: options.max_history_size,
                 max_history_drop: options.max_history_drop,
-                ttl_deadline_queue: Mutex::new(VecDeque::new()),
-                ttl_deadlines_by_event_id: Mutex::new(HashMap::new()),
+                ttl_deadlines: Mutex::default(),
                 find_waiters: Mutex::new(Vec::new()),
                 next_waiter_id: Mutex::new(0),
             }),
@@ -932,8 +924,7 @@ impl EventBus {
         if clear {
             self.runtime.events.lock().clear();
             self.runtime.history_order.lock().clear();
-            self.runtime.ttl_deadline_queue.lock().clear();
-            self.runtime.ttl_deadlines_by_event_id.lock().clear();
+            self.runtime.ttl_deadlines.lock().clear();
             self.handlers.lock().clear();
         }
     }
@@ -1549,8 +1540,7 @@ impl EventBus {
         bus.runtime.event_contexts.lock().clear();
         bus.runtime.event_context_count.store(0, Ordering::SeqCst);
         bus.runtime.history_order.lock().clear();
-        bus.runtime.ttl_deadline_queue.lock().clear();
-        bus.runtime.ttl_deadlines_by_event_id.lock().clear();
+        bus.runtime.ttl_deadlines.lock().clear();
         if let Some(Value::Object(raw_event_history)) = payload.get("event_history") {
             for (event_id_hint, event_value) in raw_event_history {
                 let event = BaseEvent::from_json_value(event_value.clone());
@@ -2385,9 +2375,9 @@ impl EventBus {
 
     fn untrack_event_ttl_deadline(&self, event_id: &str) {
         self.runtime
-            .ttl_deadlines_by_event_id
+            .ttl_deadlines
             .lock()
-            .remove(event_id);
+            .cancel(event_id.as_bytes());
     }
 
     fn earliest_ttl_deadline(&self, event: &Arc<BaseEvent>) -> Option<f64> {
@@ -2419,28 +2409,10 @@ impl EventBus {
             self.untrack_event_ttl_deadline(&event_id);
             return;
         };
-        {
-            let mut deadlines = self.runtime.ttl_deadlines_by_event_id.lock();
-            if deadlines
-                .get(&event_id)
-                .is_some_and(|current| *current == deadline)
-            {
-                return;
-            }
-            deadlines.insert(event_id.clone(), deadline);
-        }
-        let mut queue = self.runtime.ttl_deadline_queue.lock();
-        let index = queue
-            .iter()
-            .position(|entry| entry.expires_at > deadline)
-            .unwrap_or(queue.len());
-        queue.insert(
-            index,
-            TTLDeadlineEntry {
-                expires_at: deadline,
-                event_id,
-            },
-        );
+        self.runtime
+            .ttl_deadlines
+            .lock()
+            .schedule(event_id.as_bytes(), deadline);
     }
 
     fn track_completed_event_ttl_deadlines_across_buses(&self, event: &Arc<BaseEvent>) {
@@ -2522,31 +2494,15 @@ impl EventBus {
         self.retrack_completed_history_ttl_deadlines();
         let now = Self::now_epoch_seconds();
         loop {
-            let Some(entry) = ({
-                let mut queue = self.runtime.ttl_deadline_queue.lock();
-                if queue.front().is_none_or(|entry| entry.expires_at > now) {
-                    None
-                } else {
-                    queue.pop_front()
-                }
-            }) else {
+            // Drop the queue lock before reading history or rescheduling the event.
+            let Some(id) = self.runtime.ttl_deadlines.lock().pop_due(now) else {
                 break;
             };
-            if self
-                .runtime
-                .ttl_deadlines_by_event_id
-                .lock()
-                .get(&entry.event_id)
-                .is_none_or(|current| *current != entry.expires_at)
-            {
-                continue;
-            }
-            let Some(event) = self.runtime.events.lock().get(&entry.event_id).cloned() else {
-                self.untrack_event_ttl_deadline(&entry.event_id);
+            let id = String::from_utf8(id).unwrap();
+            let Some(event) = self.runtime.events.lock().get(&id).cloned() else {
                 continue;
             };
             let Some(age_seconds) = Self::completed_event_age_seconds(&event) else {
-                self.untrack_event_ttl_deadline(&entry.event_id);
                 continue;
             };
             let mut inner = event.inner.lock();

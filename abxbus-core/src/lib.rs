@@ -30,6 +30,7 @@ mod _core {
     #[pyclass]
     struct Runloop {
         state: abxbus::dispatch::Runloop,
+        deadlines: abxbus::dispatch::TTLDeadlines,
         #[pyo3(get)]
         in_flight: Py<PySet>,
         #[pyo3(get)]
@@ -42,11 +43,26 @@ mod _core {
         fn new(py: Python<'_>) -> PyResult<Self> {
             Ok(Self {
                 state: Default::default(),
+                deadlines: Default::default(),
                 in_flight: PySet::empty(py)?.unbind(),
                 processing: PySet::empty(py)?.unbind(),
             })
         }
 
+        fn track_ttl(&mut self, id: &str, deadline: f64) {
+            self.deadlines.schedule(id.as_bytes(), deadline);
+        }
+        fn untrack_ttl(&mut self, id: &str) {
+            self.deadlines.cancel(id.as_bytes());
+        }
+        fn pop_due(&mut self, now: f64) -> Option<String> {
+            self.deadlines
+                .pop_due(now)
+                .map(|id| String::from_utf8(id).unwrap())
+        }
+        fn clear_ttl(&mut self) {
+            self.deadlines.clear();
+        }
         fn start(&mut self) -> bool {
             self.state.start()
         }
@@ -221,12 +237,60 @@ mod _core {
         Ok(stamp)
     }
 
+    #[cfg(target_os = "macos")]
+    fn full_path(path: &str) -> Option<String> {
+        // realpath walks every directory for every registration. Ask Darwin
+        // for the current resolved path in one lookup, still following symlinks.
+        let path = std::ffi::CString::new(path).ok()?;
+        let mut attrs = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT as u16,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_FULLPATH,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut buf = [0u8; 12 + libc::PATH_MAX as usize];
+        // SAFETY: the path is NUL-terminated and both output and attribute
+        // buffers are live and sized for the duration of getattrlist.
+        let status = unsafe {
+            libc::getattrlist(
+                path.as_ptr(),
+                std::ptr::addr_of_mut!(attrs).cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // attrreference_t offsets are relative to the reference itself,
+        // immediately after the leading u32 buffer length.
+        let used = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+        let offset = u32::from_ne_bytes(buf[4..8].try_into().ok()?) as usize + 4;
+        let len = u32::from_ne_bytes(buf[8..12].try_into().ok()?) as usize;
+        let value = buf.get(..used)?.get(offset..offset + len)?;
+        Some(
+            std::ffi::CStr::from_bytes_with_nul(value)
+                .ok()?
+                .to_str()
+                .ok()?
+                .to_owned(),
+        )
+    }
+
     #[pyfunction]
     fn handler_source_path(path: &str) -> Option<String> {
         // Use the OS resolver for real source files. Generated code and
         // missing files still need Python's non-strict path semantics.
         #[cfg(unix)]
         if path.starts_with('/') {
+            #[cfg(target_os = "macos")]
+            if let Some(resolved) = full_path(path) {
+                return Some(resolved);
+            }
             return std::fs::canonicalize(path)
                 .ok()?
                 .into_os_string()

@@ -9,6 +9,7 @@ import { core } from './core.js'
 
 const HANDLER_ID_NAMESPACE = uuidv5('abxbus-handler', uuidv5.DNS)
 const BOUND_FUNCTION_PREFIX = 'bound '
+const getCallSites = typeof process === 'undefined' ? undefined : process.getBuiltinModule?.('node:util')?.getCallSites
 
 const normalizeCallableName = (name: string | undefined): string => {
   if (!name) {
@@ -233,25 +234,28 @@ export class EventHandler {
   // autodetect the path/to/source/file.ts:lineno where the handler is defined for better logs
   // optional (controlled by EventBus.event_handler_detect_file_paths) because it can slow down performance to introspect stack traces and find file paths
   _detectHandlerFilePath(): void {
-    const line = new Error().stack
-      ?.split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean)[4]
-    if (!line) return
-    const resolved_path =
-      line.trim().match(/\(([^)]+)\)$/)?.[1] ??
-      line.trim().match(/^\s*at\s+(.+)$/)?.[1] ??
-      line.trim().match(/^[^@]+@(.+)$/)?.[1] ??
-      line.trim()
-    const match = resolved_path.match(/^(.*?):(\d+)(?::\d+)?$/)
-    let normalized = match ? match[1] : resolved_path
-    const line_number = match?.[2]
+    // Node can return the fourth frame without formatting an entire stack.
+    // Use the runtime's source map settings so TS loaders keep their locations.
+    const site = getCallSites?.(4)[3]
+    let normalized = site?.scriptName
+    let line_number: string | number | undefined = site?.lineNumber
+    if (!normalized) {
+      const line = new Error().stack
+        ?.split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)[4]
+      if (!line) return
+      const resolved_path = line.match(/\(([^)]+)\)$/)?.[1] ?? line.match(/^\s*at\s+(.+)$/)?.[1] ?? line.match(/^[^@]+@(.+)$/)?.[1] ?? line
+      const match = resolved_path.match(/^(.*?):(\d+)(?::\d+)?$/)
+      normalized = match ? match[1] : resolved_path
+      line_number = match?.[2]
+    }
     if (normalized.startsWith('file://')) {
       let path = normalized.slice('file://'.length)
       if (path.startsWith('localhost/')) path = path.slice('localhost'.length)
       if (!path.startsWith('/')) path = `/${path}`
       try {
-        normalized = decodeURIComponent(path)
+        normalized = path.includes('%') ? decodeURIComponent(path) : path
       } catch {
         normalized = path
       }
