@@ -119,7 +119,7 @@ def shared_bus(path: Path, name: str) -> EventBus:
             os.environ['ABXBUS_CORE_SOCKET'] = previous
 
 
-async def test_python_typescript_go_tachyon():
+async def test_python_typescript_go_rust_tachyon():
     with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         path = Path(tmp) / 'abxbus'
         go = Path(tmp) / 'handler'
@@ -148,6 +148,10 @@ async def test_python_typescript_go_tachyon():
             )
         )
         assert ts.stdout.readline().strip() == bus['bus_id']
+        rust = stack.enter_context(
+            process(TARGET / 'examples/handler', env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path)})
+        )
+        assert rust.stdout.readline().strip() == bus['bus_id']
         worker = stack.enter_context(
             process(go, env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(LIBRARY)})
         )
@@ -157,14 +161,14 @@ async def test_python_typescript_go_tachyon():
         event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency='parallel')
         completed = await emitter.emit(event).wait(timeout=10)
         assert completed is event
-        assert sorted(await completed.event_results_list()) == [8, 14]
+        assert sorted(await completed.event_results_list()) == [8, 14, 21]
         response = emit('wait_event_completed', event_id=event.event_id, options={'timeout': 10})
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert completed.event_id == event.event_id
-        assert sorted(await completed.event_results_list()) == [8, 14]
-        assert sorted(emit('event_results_list', event_id=event.event_id)['results']) == [8, 14]
+        assert sorted(await completed.event_results_list()) == [8, 14, 21]
+        assert sorted(emit('event_results_list', event_id=event.event_id)['results']) == [8, 14, 21]
         await emitter.destroy()
-        for child in (ts, worker):
+        for child in (ts, worker, rust):
             assert child.wait(timeout=10) == 0
 
 

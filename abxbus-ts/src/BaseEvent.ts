@@ -1156,7 +1156,9 @@ export class BaseEvent {
       result !== null &&
       !(result instanceof Error) &&
       !(result instanceof BaseEvent) &&
-      event_result.error === undefined
+      // Preserve explicit null on the wire, but both null and undefined
+      // represent an absent error in a successful handler outcome.
+      event_result.error == null
     )
   }
 
@@ -1533,7 +1535,7 @@ export class BaseEvent {
     const raise_if_any = options.raise_if_any ?? true
     const raise_if_none = options.raise_if_none ?? false
     const all_results = order === 'registration' ? this._orderedEventResultsByRegistration() : this._orderedEventResults()
-    const error_results = all_results.filter((event_result) => event_result.error !== undefined || event_result.result instanceof Error)
+    const error_results = all_results.filter((event_result) => event_result.error != null || event_result.result instanceof Error)
     const included_results = all_results.filter((event_result) => BaseEvent._includeEventResult(include, event_result))
 
     if (error_results.length > 0 && raise_if_any) {
@@ -1809,8 +1811,7 @@ export class BaseEvent {
   get event_errors(): unknown[] {
     return (
       Array.from(this.event_results.values())
-        // filter for events that have completed + have non-undefined error values
-        .filter((event_result) => event_result.error !== undefined && event_result.completed_at !== null)
+        .filter((event_result) => event_result.error != null && event_result.completed_at !== null)
         // sort by completion time
         .sort((event_result_a, event_result_b) => compareIsoDatetime(event_result_a.completed_at, event_result_b.completed_at))
         // assemble array of flat error values
@@ -1820,7 +1821,7 @@ export class BaseEvent {
 
   _firstProcessingError(): unknown | undefined {
     return Array.from(this.event_results.values())
-      .filter((event_result) => event_result.error !== undefined && event_result.completed_at !== null)
+      .filter((event_result) => event_result.error != null && event_result.completed_at !== null)
       .sort((event_result_a, event_result_b) => compareIsoDatetime(event_result_a.completed_at, event_result_b.completed_at))
       .map((event_result) => event_result.error)
       .at(0)

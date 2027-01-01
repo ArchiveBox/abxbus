@@ -22,7 +22,7 @@ try {
   assert(await bus.waitUntilIdle(5))
   const parent = await bus.find(PyTsIntResultEvent, {event_id})
   assert.equal(parent.label, 'parent')
-  assert.deepEqual((await parent.eventResultsList()).sort((a,b) => a-b), [8,14])
+  assert.deepEqual((await parent.eventResultsList()).sort((a,b) => a-b), [8,14,21])
 } finally {
   await bus.destroy()
 }

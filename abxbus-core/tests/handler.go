@@ -49,7 +49,7 @@ func main() {
 			panic(fmt.Sprintf("missing event: %v", err))
 		}
 		results, err := event.EventResultsList()
-		if err != nil || len(results) != 2 {
+		if err != nil || len(results) != 3 {
 			panic(fmt.Sprintf("missing results: %v, %v", results, err))
 		}
 	case <-time.After(15 * time.Second):

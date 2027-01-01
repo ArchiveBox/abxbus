@@ -4,7 +4,7 @@ pub use abxbus;
 mod ffi;
 #[cfg(all(unix, feature = "node"))]
 mod node;
-pub mod protocol;
+pub use abxbus::protocol;
 mod session;
 #[cfg(all(unix, feature = "tachyon"))]
 pub mod tachyon;
@@ -235,6 +235,13 @@ mod _core {
 /// socket between an embedded Rust host and the scheduler.
 pub trait Transport: Send + Sync {
     fn request(&self, operation: HostToCoreMessage) -> Result<CoreToHostMessage, String>;
+}
+
+#[cfg(all(unix, feature = "tachyon"))]
+impl Transport for tachyon::TachyonTransport {
+    fn request(&self, operation: HostToCoreMessage) -> Result<CoreToHostMessage, String> {
+        self.request_sync(operation)
+    }
 }
 
 impl<S: EventStore + 'static> Transport for Arc<Session<S>> {

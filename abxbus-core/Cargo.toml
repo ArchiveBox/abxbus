@@ -16,11 +16,16 @@ required-features = ["tachyon"]
 name = "tachyon"
 required-features = ["tachyon"]
 
+[[example]]
+name = "handler"
+path = "examples/handler.rs"
+required-features = ["tachyon"]
+
 [features]
 default = []
 node = ["tachyon", "dep:napi", "dep:napi-derive"]
 python = ["dep:pyo3"]
-tachyon = ["dep:tachyon-ipc", "dep:rmp-serde"]
+tachyon = ["abxbus/tachyon"]
 
 [dependencies]
 napi = { version = "3.18", optional = true, features = ["serde-json-ordered", "napi8"] }
@@ -34,10 +39,6 @@ futures = { version = "0.3.32", features = ["thread-pool"] }
 parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-
-[target.'cfg(unix)'.dependencies]
-rmp-serde = { version = "1.3", optional = true }
-tachyon-ipc = { version = "=0.5.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

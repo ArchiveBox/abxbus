@@ -274,7 +274,15 @@ export class EventBus {
     this.ttl_deadlines_by_event_id = new Map()
     this.ttl_backfill_policy_signature = this._ttlBackfillPolicySignature()
     this.destroyed = false
-    const path = arguments[0] && typeof process !== 'undefined' && process.env?.ABXBUS_CORE_SOCKET
+    // Deno exposes process but denies ambient environment access. Only
+    // the native Node host loads this addon.
+    const path =
+      arguments[0] &&
+      typeof process !== 'undefined' &&
+      !('Deno' in globalThis) &&
+      !('Bun' in globalThis) &&
+      process.versions?.node &&
+      process.env?.ABXBUS_CORE_SOCKET
     if (path) {
       this._session = new Session(this, path, process.env.ABXBUS_CORE_LIBRARY ?? 'abxbus_core.node', options.id)
     }

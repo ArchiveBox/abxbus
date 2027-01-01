@@ -68,7 +68,7 @@ impl EventStore for InMemoryStore {
         {
             return Err("bus id already registered".into());
         }
-        let bus = EventBus::new_with_options(Some(name.clone()), options.clone());
+        let bus = EventBus::new_embedded(Some(name.clone()), options.clone());
         buses.insert(
             name,
             RegisteredBus {

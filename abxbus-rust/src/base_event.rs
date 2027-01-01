@@ -403,6 +403,12 @@ impl BaseEvent {
         if options.timeout.is_some_and(|timeout| timeout < 0.0) {
             return Err("timeout must be >= 0 or None".to_string());
         }
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(bus) = self.event_bus() {
+            if let Some(host) = &bus.transport {
+                return host.wait(self, true, options).await;
+            }
+        }
         let deadline = options
             .timeout
             .filter(|t| *t > 0.0)
@@ -485,6 +491,12 @@ impl BaseEvent {
         self.ensure_attached_or_completed()?;
         if options.timeout.is_some_and(|timeout| timeout < 0.0) {
             return Err("timeout must be >= 0 or None".to_string());
+        }
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(bus) = self.event_bus() {
+            if let Some(host) = &bus.transport {
+                return host.wait(self, false, options).await;
+            }
         }
         let completed = self
             .wait_for_result(options.first_result, options.timeout)

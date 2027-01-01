@@ -15,10 +15,13 @@ dependencies = [
  "libc",
  "parking_lot",
  "paste",
+ "pollster",
  "regex",
+ "rmp-serde",
  "serde",
  "serde_json",
  "sha2",
+ "tachyon-ipc",
  "uuid",
 ]
 
@@ -35,10 +38,8 @@ dependencies = [
  "napi-derive",
  "parking_lot",
  "pyo3",
- "rmp-serde",
  "serde",
  "serde_json",
- "tachyon-ipc",
  "tempfile",
 ]
 
@@ -716,6 +717,12 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "portable-atomic"

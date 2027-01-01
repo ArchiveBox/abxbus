@@ -9,6 +9,9 @@ use std::{
 };
 
 use event_listener::Event;
+#[cfg(all(unix, feature = "tachyon"))]
+#[path = "shared.rs"]
+mod shared;
 use futures::executor::block_on;
 use futures_timer::Delay;
 use indexmap::IndexMap;
@@ -265,6 +268,8 @@ impl SlowWarningScheduler {
 
 #[derive(Clone)]
 pub struct EventBus {
+    #[cfg(all(unix, feature = "tachyon"))]
+    pub(crate) transport: Option<Arc<crate::tachyon::TachyonTransport>>,
     pub name: String,
     pub id: String,
     id_ref: Arc<str>,
@@ -618,7 +623,27 @@ impl EventBus {
     }
 
     pub fn new_with_options(name: Option<String>, options: EventBusOptions) -> Arc<Self> {
-        Self::new_with_options_and_loop(name, options, false, true)
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let (Some(name), Some(path)) = (&name, std::env::var_os("ABXBUS_CORE_SOCKET")) {
+            if !path.is_empty() {
+                return Self::connect(name.clone(), options, path.as_ref());
+            }
+        }
+        Self::new_embedded(name, options)
+    }
+
+    // The daemon owns the actual runner. It must never recursively attach
+    // to a socket inherited from the launching process.
+    #[doc(hidden)]
+    pub fn new_embedded(name: Option<String>, options: EventBusOptions) -> Arc<Self> {
+        Self::new_with_options_and_loop(
+            name,
+            options,
+            false,
+            true,
+            #[cfg(all(unix, feature = "tachyon"))]
+            None,
+        )
     }
 
     fn new_with_options_and_loop(
@@ -626,6 +651,9 @@ impl EventBus {
         options: EventBusOptions,
         start_loop: bool,
         enforce_unique_name: bool,
+        #[cfg(all(unix, feature = "tachyon"))] transport: Option<
+            Arc<crate::tachyon::TachyonTransport>,
+        >,
     ) -> Arc<Self> {
         if let Some(timeout) = options.event_timeout {
             assert!(
@@ -683,6 +711,8 @@ impl EventBus {
             requested_name
         };
         let bus = Arc::new(Self {
+            #[cfg(all(unix, feature = "tachyon"))]
+            transport,
             name: resolved_name,
             id_ref: Arc::from(id.as_str()),
             id,
@@ -901,6 +931,10 @@ impl EventBus {
     }
 
     pub fn destroy_with_options(&self, options: DestroyOptions) {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            let _ = host.request_sync(crate::protocol::HostToCoreMessage::CloseSession);
+        }
         *self.runtime.destroyed.lock() = true;
         *self.runtime.terminal_destroyed.lock() = true;
         *self.runtime.loop_started.lock() = false;
@@ -952,6 +986,20 @@ impl EventBus {
     // the process-wide event_for_event_id lookup.
     #[doc(hidden)]
     pub fn event_by_id(&self, event_id: &str) -> Option<Arc<BaseEvent>> {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            let crate::protocol::CoreToHostMessage::EventSnapshot { event } = host
+                .request_sync(crate::protocol::HostToCoreMessage::GetEvent {
+                    event_id: event_id.into(),
+                })
+                .ok()?
+            else {
+                return None;
+            };
+            let event = BaseEvent::from_json_value(event);
+            event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+            return Some(event);
+        }
         self.runtime.events.lock().get(event_id).cloned()
     }
 
@@ -975,6 +1023,14 @@ impl EventBus {
     }
 
     pub fn event_history_ids(&self) -> Vec<String> {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if self.transport.is_some() {
+            return pollster::block_on(self.shared_filter("*", FilterOptions::default()))
+                .into_iter()
+                .rev()
+                .map(|event| event.inner.lock().event_id.clone())
+                .collect();
+        }
         self.runtime.history_order.lock().iter().cloned().collect()
     }
 
@@ -1422,7 +1478,14 @@ impl EventBus {
             options.event_result_ttl,
         )
         .expect("event_result_ttl must be finite and >= -1 or None");
-        let bus = Self::new_with_options_and_loop(name, options, false, false);
+        let bus = Self::new_with_options_and_loop(
+            name,
+            options,
+            false,
+            false,
+            #[cfg(all(unix, feature = "tachyon"))]
+            None,
+        );
 
         let mut handlers_by_id = HashMap::new();
         if let Some(Value::Object(raw_handlers)) = payload.get("handlers") {
@@ -1637,6 +1700,12 @@ impl EventBus {
         );
         let mut handlers = self.handlers.lock();
         let entries = handlers.entry(pattern.to_string()).or_default();
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            if !entries.contains_key(&entry.id) {
+                host.register(&entry).expect("register_handler");
+            }
+        }
         entries.insert(entry.id.clone(), entry.clone());
         entry
     }
@@ -1645,6 +1714,19 @@ impl EventBus {
         self.raise_if_terminal_destroyed();
         let mut handlers = self.handlers.lock();
         if let Some(list) = handlers.get_mut(pattern) {
+            #[cfg(all(unix, feature = "tachyon"))]
+            if let Some(host) = &self.transport {
+                for id in list
+                    .keys()
+                    .filter(|id| handler_id.is_none_or(|wanted| *id == wanted))
+                {
+                    host.request_sync(crate::protocol::HostToCoreMessage::UnregisterHandler {
+                        bus_id: self.id.clone(),
+                        handler_id: id.clone(),
+                    })
+                    .expect("unregister_handler");
+                }
+            }
             if let Some(handler_id) = handler_id {
                 list.shift_remove(handler_id);
             } else {
@@ -1783,6 +1865,12 @@ impl EventBus {
             return event;
         }
         Self::validate_event_execution_timeout_fields(&event);
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            host.emit(self, &event, track_child, queue_jump)
+                .expect("emit_event");
+            return event;
+        }
         let current_handler_context = Self::current_handler_context();
         let emitted_from_active_handler =
             current_handler_context
@@ -2673,6 +2761,25 @@ impl EventBus {
         options: FindOptions,
     ) -> Option<Arc<BaseEvent>> {
         self.raise_if_terminal_destroyed();
+        #[cfg(all(unix, feature = "tachyon"))]
+        if self.transport.is_some() {
+            return self
+                .shared_filter(
+                    pattern,
+                    FilterOptions {
+                        past: options.past,
+                        past_window: options.past_window,
+                        future: options.future,
+                        child_of: options.child_of,
+                        where_filter: options.where_filter,
+                        where_predicate: options.where_predicate,
+                        limit: Some(1),
+                    },
+                )
+                .await
+                .into_iter()
+                .next();
+        }
         let child_of_event_id = options
             .child_of
             .as_ref()
@@ -2733,6 +2840,10 @@ impl EventBus {
         options: FilterOptions,
     ) -> Vec<Arc<BaseEvent>> {
         self.raise_if_terminal_destroyed();
+        #[cfg(all(unix, feature = "tachyon"))]
+        if self.transport.is_some() {
+            return self.shared_filter(pattern, options).await;
+        }
         if !options.past && options.future.is_none() {
             return Vec::new();
         }
@@ -2976,6 +3087,17 @@ impl EventBus {
 
     pub async fn wait_until_idle(&self, timeout: Option<f64>) -> bool {
         self.raise_if_terminal_destroyed();
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            return matches!(
+                host.request_async(crate::protocol::HostToCoreMessage::WaitBusIdle {
+                    bus_id: self.id.clone(),
+                    timeout,
+                })
+                .await,
+                Ok(crate::protocol::CoreToHostMessage::BusIdle { idle: true })
+            );
+        }
         let mut deadline = timeout.map(|seconds| Delay::new(Duration::from_secs_f64(seconds)));
         loop {
             // A handler can finish between checking the queue and sleeping.

@@ -8,7 +8,12 @@ pub mod id;
 pub mod jsonl_bridge;
 pub mod jsonschema;
 pub mod lock_manager;
+#[doc(hidden)]
+pub mod protocol;
 pub mod retry;
+#[cfg(all(unix, feature = "tachyon"))]
+#[doc(hidden)]
+pub mod tachyon;
 pub mod typed;
 pub mod types;
 
