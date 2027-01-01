@@ -374,6 +374,25 @@ pub extern "C" fn abxbus_next_match(id: u32, after: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_claim_queue_head(id: u32, queue: u32, expected: u32) -> u32 {
+    // A handler can pause the runner or jump the head while the host
+    // awaits a permit. Check both again before committing the claim.
+    // No callback may run between testing ownership and removing the item.
+    if expected == 0 || abxbus_is_paused(id) != 0 || abxbus_queue_get(queue, 0) != expected {
+        return 0;
+    }
+    let claimed = abxbus_claim_event(id, false, false);
+    abxbus_queue_remove(queue, 0);
+    // A duplicate queue entry for an active event still consumes the
+    // reference, but must not start the same event twice.
+    if claimed == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_claim_event(id: u32, reentrant: bool, running: bool) -> u32 {
     MANAGERS.with_borrow_mut(|(_, entries)| {
         let bus = entries.get_mut(&id).unwrap();

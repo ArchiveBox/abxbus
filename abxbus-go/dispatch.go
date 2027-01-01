@@ -92,6 +92,25 @@ func (q *pendingEventQueue) pop() *BaseEvent {
 	return event
 }
 
+func (q *pendingEventQueue) claimHead(manager *LockManager) *BaseEvent {
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	token := lockCall("abxbus_queue_get", q.id, 0)
+	event := q.events[uint32(token)]
+	if event == nil {
+		return nil
+	}
+	transferEventID(event.EventID)
+	claim := lockCall("abxbus_claim_queue_head", manager.id, q.id, token)
+	if claim != 0 {
+		delete(q.events, uint32(token))
+	}
+	if claim == 1 {
+		return event
+	}
+	return nil
+}
+
 func (l *LockManager) matchWaiters(kind string, waiters map[uint64]*findWaiter, event *BaseEvent) {
 	var token uint64
 	for {

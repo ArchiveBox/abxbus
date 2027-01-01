@@ -1582,12 +1582,8 @@ func (b *EventBus) runloop(ctx context.Context) {
 			b.locks.notifyIdleListeners()
 			return
 		}
-		if b.locks.isPaused() {
-			b.mu.Unlock()
-			continue
-		}
-		next_event := b.pendingEventQueue.pop()
-		if b.locks.eventCall("abxbus_claim_event", next_event.EventID) == 0 {
+		next_event := b.pendingEventQueue.claimHead(b.locks)
+		if next_event == nil {
 			b.mu.Unlock()
 			continue
 		}

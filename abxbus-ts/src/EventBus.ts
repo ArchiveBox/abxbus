@@ -1316,15 +1316,10 @@ export class EventBus {
           await event_lock.acquire()
           pre_acquired_lock = event_lock
         }
-        const queue_head = this.pending_event_queue[0]
-        const queue_head_original = queue_head?._event_original ?? queue_head
         if (
-          queue_head_original === original_event &&
-          !this.locks._isPaused() &&
           !this._hasProcessedEvent(original_event) &&
-          this.locks._inFlight.claim(original_event.event_id)
+          this.queue.claimHead(original_event, original_event.event_id, this.locks._inFlight)
         ) {
-          this.queue.remove(0)
           await this._processEvent(original_event, {
             bypass_event_locks: true,
             pre_acquired_lock,
@@ -1484,19 +1479,7 @@ export class EventBus {
           await event_lock.acquire()
           pre_acquired_lock = event_lock
         }
-        // Queue head may have changed while waiting for the lock
-        // (e.g. now() processing the head immediately). Revalidate
-        // before mutating the queue to avoid removing the wrong event.
-        const current_head = this.queue.get(0)
-        const current_head_original = current_head?._event_original ?? current_head
-        if (current_head_original !== original_event) {
-          if (pre_acquired_lock) {
-            pre_acquired_lock.release()
-          }
-          continue
-        }
-        this.queue.remove(0)
-        if (!this.locks._inFlight.claim(original_event.event_id)) {
+        if (!this.queue.claimHead(next_event, original_event.event_id, this.locks._inFlight)) {
           if (pre_acquired_lock) {
             pre_acquired_lock.release()
           }
