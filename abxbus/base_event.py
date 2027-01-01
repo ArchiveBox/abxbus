@@ -3,10 +3,9 @@ import contextvars
 import inspect
 import logging
 import os
-from collections.abc import Callable, Coroutine, Generator
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from enum import StrEnum
-from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Literal, Self, TypeAlias, cast
 from uuid import UUID
 
@@ -37,7 +36,6 @@ from abxbus.event_handler import (
     NormalizedEventHandlerCallable,
 )
 from abxbus.helpers import (  # pyright: ignore[reportPrivateUsage]
-    _run_with_slow_monitor,  # pyright: ignore[reportPrivateUsage]
     cancel_and_await,
     extract_basemodel_generic_arg,
     monotonic_datetime,
@@ -548,30 +546,11 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
             self._event_results_changed_signal.set()
         return self
 
-    def _create_slow_handler_warning_timer(
+    def _slow_handler_monitor(
         self,
         event: 'BaseEvent[T_EventResultType]',
         eventbus: 'EventBus',
-        handler_slow_timeout: float | None,
-    ) -> Callable[[], Coroutine[Any, Any, None]] | None:
-        should_warn_for_slow_handler = (
-            handler_slow_timeout is not None
-            and handler_slow_timeout > 0
-            and (self.timeout is None or self.timeout <= 0 or self.timeout > handler_slow_timeout)
-        )
-        if not should_warn_for_slow_handler:
-            return None
-        return partial(self._slow_handler_monitor, event=event, eventbus=eventbus, handler_slow_timeout=handler_slow_timeout)
-
-    async def _slow_handler_monitor(
-        self,
-        *,
-        event: 'BaseEvent[T_EventResultType]',
-        eventbus: 'EventBus',
-        handler_slow_timeout: float | None,
     ) -> None:
-        assert handler_slow_timeout is not None
-        await asyncio.sleep(handler_slow_timeout)
         if self.status != 'started':
             return
         started_at = self.started_at or event.event_started_at or event.event_created_at
@@ -720,7 +699,6 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         self.result_type = event.event_result_type
 
         dispatch_context = event._get_dispatch_context()  # pyright: ignore[reportPrivateUsage]
-        slow_handler_monitor: Callable[[], Coroutine[Any, Any, None]] | None = None
         try:
             async with eventbus.locks._run_with_handler_lock(eventbus, event, self):  # pyright: ignore[reportPrivateUsage]
                 if self.status in ('error', 'completed'):
@@ -732,16 +710,18 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
                     await eventbus.on_event_change(event, EventStatus.STARTED)
 
                 with eventbus._run_with_handler_dispatch_context(event, self.handler_id):  # pyright: ignore[reportPrivateUsage]
-                    slow_handler_monitor = self._create_slow_handler_warning_timer(event, eventbus, handler_slow_timeout)
-                    async with _run_with_slow_monitor(
-                        slow_handler_monitor,
-                        task_name=f'{eventbus}.slow_handler_monitor({event}, {self.handler.label})',
-                    ):
-                        handler_return_value = await self._call_handler(
-                            event,
-                            handler,
-                            dispatch_context,
+                    # A warning needs a wakeup, not a sleeping task and a
+                    # cancellation round-trip for every successful callback.
+                    warning = None
+                    if handler_slow_timeout is not None and _core.should_warn(handler_slow_timeout, self.timeout):
+                        warning = asyncio.get_running_loop().call_later(
+                            handler_slow_timeout, self._slow_handler_monitor, event, eventbus
                         )
+                    try:
+                        handler_return_value = await self._call_handler(event, handler, dispatch_context)
+                    finally:
+                        if warning is not None:
+                            warning.cancel()
                     self.update(result=handler_return_value)
                 return self.result
 

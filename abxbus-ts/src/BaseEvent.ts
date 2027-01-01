@@ -1029,10 +1029,13 @@ export class BaseEvent {
     event_slow_timeout: number | null = this.event_slow_timeout ?? null,
     bus_name?: string
   ): ReturnType<typeof setTimeout> | null {
-    const event_warn_ms = event_slow_timeout === null || event_slow_timeout <= 0 ? null : event_slow_timeout * 1000
-    if (event_warn_ms === null) {
+    if (
+      event_slow_timeout === null ||
+      !core.abxbus_should_warn(event_slow_timeout, this.event_timeout ?? this.event_bus?.event_timeout ?? 0)
+    ) {
       return null
     }
+    const event_warn_ms = event_slow_timeout * 1000
     const name = bus_name ?? this.event_bus?.name ?? 'EventBus'
     return setTimeout(() => {
       if (this.event_status === 'completed') {

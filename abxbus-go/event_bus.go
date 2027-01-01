@@ -1337,7 +1337,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 		resolved_event_slow_timeout = b.EventSlowTimeout
 	}
 	var slow_timer *time.Timer
-	if resolved_event_slow_timeout != nil && *resolved_event_slow_timeout > 0 {
+	if shouldWarn(resolved_event_slow_timeout, resolved_event_timeout) {
 		slow_timer = time.AfterFunc(time.Duration(*resolved_event_slow_timeout*float64(time.Second)), func() {
 			if event.status() != "completed" {
 				SlowWarningLogger(fmt.Sprintf("[abxbus] Slow event processing: %s.on(%s) still running", b.Name, event.EventType))
@@ -1553,7 +1553,7 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 		resolved_handler_slow_timeout = bus.EventHandlerSlowTimeout
 	}
 	var handler_slow_timer *time.Timer
-	if resolved_handler_slow_timeout != nil && *resolved_handler_slow_timeout > 0 && (resolved_handler_timeout == nil || *resolved_handler_timeout > *resolved_handler_slow_timeout) {
+	if shouldWarn(resolved_handler_slow_timeout, resolved_handler_timeout) {
 		handler_slow_timer = time.AfterFunc(time.Duration(*resolved_handler_slow_timeout*float64(time.Second)), func() {
 			status, _, _, _ := result.snapshot()
 			if status == EventResultStarted {

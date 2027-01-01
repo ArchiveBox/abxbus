@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     base_event::{now_iso, BaseEvent, BaseEventData},
-    dispatch::{Dispatch, HandlerDispatch, PendingEventQueue},
+    dispatch::{should_warn, Dispatch, HandlerDispatch, PendingEventQueue},
     event_handler::{
         validate_optional_seconds_nonnegative, EventHandler, EventHandlerCallable,
         EventHandlerOptions,
@@ -3114,9 +3114,7 @@ impl EventBus {
             )
         };
         if let Some(event_slow_timeout) = event_slow_timeout {
-            if event_slow_timeout > 0.0
-                && event_timeout.is_none_or(|timeout| event_slow_timeout < timeout)
-            {
+            if should_warn(event_slow_timeout, event_timeout.unwrap_or_default()) {
                 let event_for_warning = Arc::downgrade(&event);
                 let bus_name_for_warning = self.name.clone();
                 Self::slow_warning_scheduler().schedule(
@@ -3741,27 +3739,11 @@ impl EventBus {
                     .or(self.event_handler_slow_timeout),
             )
         };
-        let mut slow_timeout = if handler.handler_slow_timeout.is_some() {
-            handler.handler_slow_timeout
-        } else {
-            event_handler_slow_timeout
-        };
-        if slow_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            slow_timeout = None;
-        }
-        if let Some(slow_timeout) = slow_timeout {
-            if call_timeout.is_some_and(|timeout| timeout <= slow_timeout) {
-                return self
-                    .run_handler_call(
-                        event,
-                        handler,
-                        call_timeout,
-                        handler_timeout_won_on_timeout,
-                        context_snapshot,
-                        inline_call,
-                    )
-                    .await;
-            }
+        if let Some(slow_timeout) = handler
+            .handler_slow_timeout
+            .or(event_handler_slow_timeout)
+            .filter(|slow| should_warn(*slow, call_timeout.unwrap_or_default()))
+        {
             // A diagnostic timer must not retain an evicted event and its results.
             let event_for_warning = Arc::downgrade(&event);
             let handler_id_for_warning = handler.id.clone();

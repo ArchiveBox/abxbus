@@ -17,6 +17,12 @@ mod _core {
     use pyo3::class::gc::{PyTraverseError, PyVisit};
     use pyo3::prelude::*;
 
+    #[pyfunction]
+    #[pyo3(signature = (slow, timeout))]
+    fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {
+        abxbus::dispatch::should_warn(slow.unwrap_or_default(), timeout.unwrap_or_default())
+    }
+
     #[pyclass]
     #[derive(Default)]
     struct PendingEventQueue(abxbus::dispatch::PendingEventQueue<Py<PyAny>>);

@@ -3,6 +3,7 @@ package abxbus
 import (
 	"context"
 	_ "embed"
+	"math"
 	"runtime"
 	"sync"
 
@@ -154,6 +155,17 @@ func flag(value bool) uint64 {
 		return 1
 	}
 	return 0
+}
+
+func shouldWarn(slow, timeout *float64) bool {
+	if slow == nil {
+		return false
+	}
+	var deadline float64
+	if timeout != nil {
+		deadline = *timeout
+	}
+	return dispatchCall("abxbus_should_warn", math.Float64bits(*slow), math.Float64bits(deadline)) != 0
 }
 
 func dispatchCall(name string, args ...uint64) int32 {

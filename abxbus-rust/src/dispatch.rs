@@ -4,6 +4,18 @@
 
 use std::collections::{HashSet, VecDeque};
 
+// A warning at or beyond the hard deadline cannot fire while the call
+// is still running. Zero disables a deadline in every runtime.
+pub fn should_warn(slow: f64, timeout: f64) -> bool {
+    slow > 0.0 && (timeout <= 0.0 || slow < timeout)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn abxbus_should_warn(slow: f64, timeout: f64) -> u32 {
+    should_warn(slow, timeout) as u32
+}
+
 // Native callers store the actual event reference. WASM callers supply an
 // opaque reference into their runtime's object table. Only this queue has
 // ordering information; a queue jump consumes the same entry as a normal pop.

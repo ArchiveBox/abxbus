@@ -7,12 +7,11 @@ import logging
 import warnings
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Coroutine, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from typing import Any, Literal, TypeVar, overload
 from uuid import UUID
 
@@ -20,6 +19,7 @@ from uuid_extensions import uuid7str
 
 uuid7str: Callable[[], str] = uuid7str
 
+from abxbus import _core
 from abxbus.base_event import (
     ABXBUS_LOGGING_LEVEL,
     BaseEvent,
@@ -47,7 +47,6 @@ from abxbus.event_history import EventHistory
 from abxbus.helpers import (
     CleanShutdownQueue,
     QueueShutDown,
-    _run_with_slow_monitor,  # pyright: ignore[reportPrivateUsage]
     log_filtered_traceback,
 )
 from abxbus.lock_manager import LockManager, LockManagerProtocol, ReentrantLock
@@ -1011,8 +1010,7 @@ class EventBus:
             return timeout_override
         return min(resolved_timeout, timeout_override)
 
-    async def _slow_event_warning_monitor(self, event: BaseEvent[Any], event_slow_timeout: float) -> None:
-        await asyncio.sleep(event_slow_timeout)
+    def _slow_event_warning_monitor(self, event: BaseEvent[Any]) -> None:
         if event.event_status == EventStatus.COMPLETED:
             return
         running_handler_count = sum(1 for result in event.event_results.values() if result.status == 'started')
@@ -2139,15 +2137,6 @@ class EventBus:
             logger.debug('✅ %s.step(%s) COMPLETE', self, event)
         return event
 
-    def _create_slow_event_warning_timer(
-        self,
-        event: BaseEvent[Any],
-    ) -> Callable[[], Coroutine[Any, Any, None]] | None:
-        event_slow_timeout = self._resolve_event_slow_timeout(event, self)
-        if event_slow_timeout is None or event_slow_timeout <= 0:
-            return None
-        return partial(self._slow_event_warning_monitor, event, event_slow_timeout)
-
     async def _mark_event_complete_if_ready(self, event: BaseEvent[Any]) -> None:
         was_complete = event.event_status == EventStatus.COMPLETED
         event._mark_completed(current_bus=self)  # pyright: ignore[reportPrivateUsage]
@@ -2386,7 +2375,7 @@ class EventBus:
         applicable_handlers = self._get_handlers_for_event(event)
         for handler in applicable_handlers.values():
             self._validate_handler_execution_timeout_fields(handler)
-        slow_event_monitor_factory = self._create_slow_event_warning_timer(event)
+        slow_timeout = self._resolve_event_slow_timeout(event, self)
         resolved_event_timeout = timeout if timeout is not None else event.event_timeout
         if resolved_event_timeout is None:
             resolved_event_timeout = self.event_timeout
@@ -2399,15 +2388,18 @@ class EventBus:
         timeout_scope = asyncio.timeout(resolved_event_timeout)
         try:
             async with timeout_scope:
-                async with _run_with_slow_monitor(
-                    slow_event_monitor_factory,
-                    task_name=f'{self}.slow_event_monitor({event})',
-                ):
+                warning = None
+                if slow_timeout is not None and _core.should_warn(slow_timeout, resolved_event_timeout):
+                    warning = asyncio.get_running_loop().call_later(slow_timeout, self._slow_event_warning_monitor, event)
+                try:
                     await event._run_handlers(  # pyright: ignore[reportPrivateUsage]
                         eventbus=self,
                         handlers=applicable_handlers,
                         timeout=resolved_event_timeout,
                     )
+                finally:
+                    if warning is not None:
+                        warning.cancel()
         except TimeoutError:
             if not timeout_scope.expired():
                 raise

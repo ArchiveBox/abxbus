@@ -3,6 +3,7 @@ import { v7 as uuidv7 } from 'uuid'
 import { z } from 'zod'
 
 import { BaseEvent } from './BaseEvent.js'
+import { core } from './core.js'
 import type { EventBus } from './EventBus.js'
 import { EventHandler, EventHandlerCancelledError, EventHandlerResultSchemaError, EventHandlerTimeoutError } from './EventHandler.js'
 import { withResolvers, type HandlerLock } from './LockManager.js'
@@ -217,11 +218,10 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
   // Create a slow-handler warning timer that logs if the handler runs too long.
   _createSlowHandlerWarningTimer(effective_timeout: number | null): ReturnType<typeof setTimeout> | null {
     const handler_warn_timeout = this.handler_slow_timeout
-    const warn_ms = handler_warn_timeout === null || handler_warn_timeout <= 0 ? null : handler_warn_timeout * 1000
-    const should_warn = warn_ms !== null && (effective_timeout === null || effective_timeout <= 0 || effective_timeout * 1000 > warn_ms)
-    if (!should_warn || warn_ms === null) {
+    if (handler_warn_timeout === null || !core.abxbus_should_warn(handler_warn_timeout, effective_timeout ?? 0)) {
       return null
     }
+    const warn_ms = handler_warn_timeout * 1000
     const event = this.event._event_original ?? this.event
     const bus_name = this.handler.eventbus_name
     const started_at_ms = performance.now()

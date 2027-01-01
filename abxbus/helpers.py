@@ -6,7 +6,6 @@ import time
 import traceback
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar, cast
@@ -94,28 +93,6 @@ async def cancel_and_await(task: asyncio.Task[Any] | None, timeout: float | None
         pass
     except Exception:
         pass
-
-
-@asynccontextmanager
-async def _run_with_slow_monitor(
-    monitor_factory: Callable[[], Coroutine[Any, Any, Any]] | None,
-    *,
-    task_name: str | None = None,
-):
-    """Run an optional slow-monitor task scoped to the surrounding execution.
-
-    The monitor is started on enter and always cancelled on exit.
-    """
-    task: asyncio.Task[Any] | None = None
-    if monitor_factory is not None:
-        if task_name is None:
-            task = asyncio.create_task(monitor_factory())
-        else:
-            task = asyncio.create_task(monitor_factory(), name=task_name)
-    try:
-        yield task
-    finally:
-        await cancel_and_await(task)
 
 
 class QueueShutDown(Exception):
@@ -305,7 +282,6 @@ def log_filtered_traceback(exc: BaseException) -> str:
 __all__ = [
     'run_with_timeout',
     'cancel_and_await',
-    '_run_with_slow_monitor',
     'log_filtered_traceback',
     'CleanShutdownQueue',
     'QueueShutDown',

@@ -4,6 +4,7 @@ import { wasm } from './dispatch_wasm.js'
 // does not depend on I/O. Only Rust may read or mutate the module memory.
 const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
+  abxbus_should_warn: (slow: number, timeout: number) => number
   abxbus_queue_new: () => number
   abxbus_queue_free: (id: number) => void
   abxbus_queue_clear: (id: number) => void
