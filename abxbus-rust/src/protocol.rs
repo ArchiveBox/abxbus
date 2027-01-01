@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 // Dropping a child from history must also release references from live
 // parents. Result IDs alone cannot identify an expired child.
@@ -22,8 +22,6 @@ pub struct EventCompletion {
     pub event_status: crate::types::EventStatus,
     pub event_started_at: Option<String>,
     pub event_completed_at: Option<String>,
-    pub event_path: Vec<String>,
-    pub event_pending_bus_count: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -300,6 +298,8 @@ pub enum CoreToHostMessage {
     },
     EventEmitted {
         invocation_ready: bool,
+        event_path: Vec<String>,
+        event_pending_bus_count: usize,
         // An event supplied already complete has no handler delivery. Return
         // only its settled lifecycle, never a replacement for its live results.
         #[serde(skip_serializing_if = "Option::is_none")]

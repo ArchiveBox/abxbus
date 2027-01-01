@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#define ABXBUS_PROTOCOL_VERSION 2
 
 #ifdef __cplusplus
 extern "C" {

@@ -448,23 +448,23 @@ class Session:
         if source is not None and not source.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
             # Forward the daemon's original event. Only the original emitter
             # owns a completion subscription and its matching release.
-            snapshot = source.request(
+            reply = source.request(
                 'forward_event', handle=self.handle, event_id=event.event_id, event_timeout=event.event_timeout
-            )['event']
-            event.event_path = snapshot['event_path']
-            event.event_pending_bus_count = snapshot['event_pending_bus_count']
+            )
+            event.event_path = reply['event_path']
+            event.event_pending_bus_count = reply['event_pending_bus_count']
             return
         invocation = self.active_invocation()
         if invocation is not None and event.event_parent_id is not None:
             reply = self.request('emit_child', invocation_id=invocation, event=event)
-            event.event_emitted_by_handler_id = reply['event_emitted_by_handler_id']
-            self.transport.bind_event(reply['handle'], event)
         else:
             reply = self.request('emit_event', bus_id=self.bus.id, event=event)
-            self.transport.bind_event(reply['handle'], event)
+        self.transport.bind_event(reply['handle'], event)
+        event.event_parent_id = reply['event_parent_id']
+        event.event_emitted_by_handler_id = reply['event_emitted_by_handler_id']
+        event.event_path = reply['event_path']
+        event.event_pending_bus_count = reply['event_pending_bus_count']
         if settled := reply.get('event'):
-            event.event_path = settled['event_path']
-            event.event_pending_bus_count = settled['event_pending_bus_count']
             event.event_started_at = settled['event_started_at']
             event.event_completed_at = settled['event_completed_at']
             event.event_status = EventStatus(settled['event_status'])
@@ -473,9 +473,6 @@ class Session:
                 signal.set()
             self.request('release_event', event_id=event.event_id)
             return
-        if self.bus.label not in event.event_path:
-            event.event_path.append(self.bus.label)
-        event.event_pending_bus_count += 1
         event._session = self  # pyright: ignore[reportPrivateUsage]
         # Unawaited events must still receive their terminal state and
         # release their reference in the session, even after history eviction.

@@ -39,7 +39,7 @@ func openSession(path string) *session {
 	purego.RegisterLibFunc(&s.request, lib, "abxbus_request_async")
 	purego.RegisterLibFunc(&s.length, lib, "abxbus_reply_len")
 	purego.RegisterLibFunc(&s.release, lib, "abxbus_release")
-	s.client = connect(1, path)
+	s.client = connect(2, path)
 	if s.client == 0 {
 		panic("abxbus_connect failed")
 	}

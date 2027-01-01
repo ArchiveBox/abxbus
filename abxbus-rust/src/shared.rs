@@ -490,26 +490,25 @@ impl TachyonTransport {
             if let Some(source) = event.event_bus().and_then(|b| b.transport.clone()) {
                 // The existing event already has an owner and a completion
                 // subscriber. Forward by reference, not by re-emitting JSON.
-                let Reply::EventSnapshot {
-                    event: payload,
+                let Reply::EventEmitted {
+                    event: settled,
+                    event_path,
+                    event_pending_bus_count,
                     pruned_results,
+                    ..
                 } = accepted(source.request_sync(Request::ForwardEvent {
                     handle: bus.handle().to_owned(),
                     event_id,
                     event_timeout: event.inner.lock().event_timeout,
                 })?)?
                 else {
-                    return Err("expected event_snapshot".into());
+                    return Err("expected event_emitted".into());
                 };
                 prune(pruned_results);
-                let snapshot = BaseEvent::try_from_json_value(payload)?;
-                let snapshot = snapshot.inner.lock();
                 let mut inner = event.inner.lock();
-                if inner.event_status != EventStatus::Completed
-                    || snapshot.event_status == EventStatus::Completed
-                {
-                    inner.event_path.clone_from(&snapshot.event_path);
-                    inner.event_pending_bus_count = snapshot.event_pending_bus_count;
+                if inner.event_status != EventStatus::Completed || settled.is_some() {
+                    inner.event_path = event_path;
+                    inner.event_pending_bus_count = event_pending_bus_count;
                 }
                 return Ok(());
             }
@@ -542,6 +541,8 @@ impl TachyonTransport {
         };
         let Reply::EventEmitted {
             event: settled,
+            event_path,
+            event_pending_bus_count,
             event_id,
             handle,
             pruned_results,
@@ -559,12 +560,12 @@ impl TachyonTransport {
             let mut inner = event.inner.lock();
             inner.event_parent_id = event_parent_id;
             inner.event_emitted_by_handler_id = event_emitted_by_handler_id;
+            inner.event_path = event_path;
+            inner.event_pending_bus_count = event_pending_bus_count;
             if let Some(data) = settled {
                 inner.event_status = data.event_status;
                 inner.event_started_at = data.event_started_at;
                 inner.event_completed_at = data.event_completed_at;
-                inner.event_path = data.event_path;
-                inner.event_pending_bus_count = data.event_pending_bus_count;
                 let completed = inner.event_status == EventStatus::Completed;
                 drop(inner);
                 if completed {
@@ -573,8 +574,6 @@ impl TachyonTransport {
                 self.request_sync(Request::ReleaseEvent { event_id })?;
                 return Ok(());
             }
-            inner.event_path.push(bus.label());
-            inner.event_pending_bus_count += 1;
         }
         let completion = if jump {
             Request::AwaitEvent {

@@ -35,24 +35,28 @@ type eventTtl struct {
 }
 
 type coreReply struct {
-	Status          string              `json:"status"`
-	Size            int                 `json:"size"`
-	MaxHistorySize  *int                `json:"max_history_size"`
-	MaxHistoryDrop  bool                `json:"max_history_drop"`
-	DispatchContext string              `json:"dispatch_context"`
-	EventTTL        *float64            `json:"event_ttl"`
-	EventResultTTL  *float64            `json:"event_result_ttl"`
-	Retained        map[string]eventTtl `json:"retained"`
-	Type            string              `json:"type"`
-	BusID           string              `json:"bus_id"`
-	HandlerID       string              `json:"handler_id"`
-	InvocationID    uint64              `json:"invocation_id"`
-	Event           *BaseEvent          `json:"event"`
-	Events          []*BaseEvent        `json:"events"`
-	EventIDs        []string            `json:"event_ids"`
-	Handle          string              `json:"handle"`
-	Handles         []string            `json:"handles"`
-	PrunedResults   map[string]struct {
+	Status                  string              `json:"status"`
+	Size                    int                 `json:"size"`
+	MaxHistorySize          *int                `json:"max_history_size"`
+	MaxHistoryDrop          bool                `json:"max_history_drop"`
+	DispatchContext         string              `json:"dispatch_context"`
+	EventTTL                *float64            `json:"event_ttl"`
+	EventResultTTL          *float64            `json:"event_result_ttl"`
+	Retained                map[string]eventTtl `json:"retained"`
+	Type                    string              `json:"type"`
+	BusID                   string              `json:"bus_id"`
+	HandlerID               string              `json:"handler_id"`
+	InvocationID            uint64              `json:"invocation_id"`
+	EventPath               []string            `json:"event_path"`
+	EventPendingBusCount    int                 `json:"event_pending_bus_count"`
+	EventParentID           *string             `json:"event_parent_id"`
+	EventEmittedByHandlerID *string             `json:"event_emitted_by_handler_id"`
+	Event                   *BaseEvent          `json:"event"`
+	Events                  []*BaseEvent        `json:"events"`
+	EventIDs                []string            `json:"event_ids"`
+	Handle                  string              `json:"handle"`
+	Handles                 []string            `json:"handles"`
+	PrunedResults           map[string]struct {
 		HandlerIDs    []string            `json:"handler_ids"`
 		EventChildren map[string][]string `json:"event_children"`
 	} `json:"pruned_results"`
@@ -437,11 +441,10 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 		// emitter's event before the last bus has finished.
 		reply := source.session.must(map[string]any{"type": "forward_event", "handle": s.handle, "event_id": event.EventID, "event_timeout": event.EventTimeout})
 		checkCapacity(reply)
-		snapshot := reply.Event
 		event.mu.Lock()
-		if event.EventStatus != "completed" || snapshot.EventStatus == "completed" {
-			event.EventPath = snapshot.EventPath
-			event.EventPendingBusCount = snapshot.EventPendingBusCount
+		if event.EventStatus != "completed" || reply.Event != nil {
+			event.EventPath = reply.EventPath
+			event.EventPendingBusCount = reply.EventPendingBusCount
 		}
 		event.mu.Unlock()
 		return
@@ -465,10 +468,12 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	}
 	event.mu.Lock()
 	event.Bus = bus
+	event.EventPath = reply.EventPath
+	event.EventPendingBusCount = reply.EventPendingBusCount
+	event.EventParentID = reply.EventParentID
+	event.EventEmittedByHandlerID = reply.EventEmittedByHandlerID
 	if settled := reply.Event; settled != nil {
 		// No handlers ran. Result pointers must remain the caller's own.
-		event.EventPath = settled.EventPath
-		event.EventPendingBusCount = settled.EventPendingBusCount
 		event.EventStartedAt = settled.EventStartedAt
 		event.EventCompletedAt = settled.EventCompletedAt
 		event.EventStatus = settled.EventStatus
@@ -481,8 +486,6 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 		s.must(map[string]any{"type": "release_event", "event_id": event.EventID})
 		return
 	}
-	event.EventPath = append(event.EventPath, bus.Label())
-	event.EventPendingBusCount++
 	event.mu.Unlock()
 	bindEvent(reply.Handle, event)
 	s.deliveries.Add(1)

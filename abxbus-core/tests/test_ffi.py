@@ -32,7 +32,7 @@ def connect(path: Path | None = None):
     lib.abxbus_request.restype = ctypes.c_void_p
     lib.abxbus_release.argtypes = lib.abxbus_disconnect.argtypes = [ctypes.c_void_p]
     lib.abxbus_release.restype = lib.abxbus_disconnect.restype = None
-    handle = lib.abxbus_connect(1, os.fsencode(path) if path else None)
+    handle = lib.abxbus_connect(2, os.fsencode(path) if path else None)
     assert handle
 
     def request(operation: str, **kwargs: object):
@@ -144,16 +144,28 @@ def test_embedded():
         assert bus == host('register_bus', name='Embedded')
         host('register_handler', bus_id=bus['bus_id'], event_pattern='PyTsIntResultEvent', handler_name='increment')
         event = PyTsIntResultEvent(value=7, label='parent')
-        emit('emit_event', bus_id=bus['bus_id'], event=event.model_dump(mode='json'))
+        accepted = emit('emit_event', bus_id=bus['bus_id'], event=event.model_dump(mode='json'))
         call = host('wait_invocation', timeout=5)
         received = PyTsIntResultEvent.model_validate(call['event'])
         assert received.event_id == event.event_id
+        # The outstanding invocation holds the bus open. The emitter
+        # must see the same admission state without another round trip.
+        assert accepted['event_path'] == received.event_path
+        assert accepted['event_pending_bus_count'] == received.event_pending_bus_count == 1
         host(
             'handler_outcome', invocation_id=call['invocation_id'], outcome={'status': 'completed', 'result': received.value + 1}
         )
         response = emit('await_event', event_id=event.event_id, options={'timeout': 5})
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert asyncio.run(completed.event_result()) == 8
+        target = host('register_bus', name='Target')
+        forwarded = emit('forward_event', handle=target['handle'], event_id=event.event_id)
+        assert forwarded['type'] == 'event_emitted'
+        assert forwarded['handle'] == accepted['handle']
+        assert forwarded['event_path'] == [*received.event_path, f'Target#{target["bus_id"][-4:]}']
+        assert forwarded['event_pending_bus_count'] == 0
+        assert forwarded['event']['event_status'] == 'completed'
+        assert emit('event_results_list', event_id=event.event_id)['results'] == [8]
 
 
 @contextmanager

@@ -268,32 +268,42 @@ impl State {
         );
         Ok(())
     }
+}
 
+impl<S: EventStore> Session<S> {
     fn emitted(
-        &mut self,
+        &self,
         event_id: String,
-        skipped: bool,
-        invocation_ready: bool,
+        skipped: Option<bool>,
         result: Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError>,
     ) -> Result<Reply, String> {
         let (event, pruned_results) = match result {
             Ok(pair) => pair,
             Err(error) => {
-                self.events.remove(&event_id);
+                // Only new emissions reserve a handle. Rejecting a forward
+                // must leave the original delivery and its waiter intact.
+                if skipped.is_some() {
+                    self.state.lock().events.remove(&event_id);
+                }
                 return emit_error(error);
             }
         };
         // Return lineage with the handle so the host sees the authoritative
         // parent immediately, even if the new event is still queued.
         let data = event.inner.lock();
+        // Forwarding has no new completion subscriber. Its caller needs
+        // only the accepted path and whether completion already won the race.
+        let settled = skipped.unwrap_or(data.event_status == abxbus::types::EventStatus::Completed);
         Ok(Reply::EventEmitted {
-            invocation_ready,
-            event: skipped.then(|| crate::protocol::EventCompletion {
+            invocation_ready: !self.rx.is_empty(),
+            // The initial poll can already have settled a delivery. Hosts
+            // cannot reconstruct the count by incrementing their input.
+            event_path: data.event_path.clone(),
+            event_pending_bus_count: data.event_pending_bus_count,
+            event: settled.then(|| crate::protocol::EventCompletion {
                 event_status: data.event_status,
                 event_started_at: data.event_started_at.clone(),
                 event_completed_at: data.event_completed_at.clone(),
-                event_path: data.event_path.clone(),
-                event_pending_bus_count: data.event_pending_bus_count,
             }),
             pruned_results,
             event_id,
@@ -907,9 +917,7 @@ impl<S: EventStore + 'static> Session<S> {
                 // needs its real completion snapshot, unlike a replay.
                 let skipped = event.should_skip_handler_execution();
                 let event = self.core.store.emit_event(&bus, event);
-                self.state
-                    .lock()
-                    .emitted(event_id, skipped, !self.rx.is_empty(), event)
+                self.emitted(event_id, Some(skipped), event)
             }
             Request::EmitChild {
                 dispatch_context,
@@ -940,9 +948,7 @@ impl<S: EventStore + 'static> Session<S> {
                     .core
                     .store
                     .emit_child(&bus, child, &parent, &handler_id);
-                self.state
-                    .lock()
-                    .emitted(event_id, skipped, !self.rx.is_empty(), child)
+                self.emitted(event_id, Some(skipped), child)
             }
             Request::ForwardEvent {
                 handle,
@@ -954,14 +960,11 @@ impl<S: EventStore + 'static> Session<S> {
                     duration(timeout)?;
                     event.inner.lock().event_timeout = Some(timeout);
                 }
-                let (event, pruned_results) = match self.core.store.forward_event(&handle, event) {
-                    Ok(pair) => pair,
-                    Err(error) => return emit_error(error),
-                };
-                Ok(Reply::EventSnapshot {
-                    pruned_results,
-                    event: event.to_invocation_json(),
-                })
+                self.emitted(
+                    event_id,
+                    None,
+                    self.core.store.forward_event(&handle, event),
+                )
             }
             Request::GetEvent { event_id } => Ok(Reply::EventSnapshot {
                 pruned_results: HashMap::new(),

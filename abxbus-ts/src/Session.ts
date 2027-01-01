@@ -25,6 +25,10 @@ type Reply = {
   handler_id: string
   invocation_id: number
   invocation_ready: boolean
+  event_path: string[]
+  event_pending_bus_count: number
+  event_parent_id: string | null
+  event_emitted_by_handler_id: string | null
   event: unknown
   events: unknown[]
   event_ids: string[]
@@ -462,9 +466,8 @@ export class Session {
         event_timeout: event.event_timeout,
       })
       this.accept(reply, event)
-      const snapshot = reply.event as Pick<BaseEvent, 'event_path' | 'event_pending_bus_count'>
-      event.event_path = snapshot.event_path
-      event.event_pending_bus_count = snapshot.event_pending_bus_count
+      event.event_path = reply.event_path
+      event.event_pending_bus_count = reply.event_pending_bus_count
       return
     }
     const invocation_id = this.activeInvocation()
@@ -475,6 +478,10 @@ export class Session {
         : this.transport.request({ type: 'emit_event', bus_id: this.bus.id, event: payload })
     this.accept(reply, event)
     Session.bind(reply.handle, event)
+    event.event_path = reply.event_path
+    event.event_pending_bus_count = reply.event_pending_bus_count
+    event.event_parent_id = reply.event_parent_id
+    event.event_emitted_by_handler_id = reply.event_emitted_by_handler_id
     if (reply.event) {
       // Keep the supplied results and timestamp precision intact on replay.
       Object.assign(event, reply.event)
@@ -486,8 +493,6 @@ export class Session {
     // timers; nextTick drains work already selected by the core after the
     // current Promise turn (including awaits of completed events).
     if (reply.invocation_ready) process.nextTick(() => this.receive())
-    event.event_path.push(this.bus.label)
-    event.event_pending_bus_count++
     // Release only after receiving the terminal snapshot. A first_result
     // request is not a completion subscription and cannot release the event.
     const completion = this.wait(event, false, {}).then(() => {
