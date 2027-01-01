@@ -2115,9 +2115,9 @@ func (b *EventBus) filterEventName(event_pattern string, where func(event *BaseE
 }
 
 func (b *EventBus) LogTree() string {
-	b.mu.Lock()
+	// Values synchronizes the snapshot itself. Shared history also needs
+	// the bus mutex to resolve the handlers on each returned event.
 	history := b.EventHistory.Values()
-	b.mu.Unlock()
 	lines := []string{}
 	for _, event := range history {
 		if event.EventParentID != nil {

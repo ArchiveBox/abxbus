@@ -132,11 +132,38 @@ mod _core {
             self.state.destroyed()
         }
 
-        fn enqueue(&self, id: &Bound<'_, PyAny>, queued: usize, parallel: bool) -> PyResult<bool> {
-            self.in_flight.bind(id.py()).add(id)?;
+        fn enqueue(
+            &self,
+            event: &Bound<'_, PyAny>,
+            queue: &Bound<'_, PyAny>,
+            history: &Bound<'_, PyAny>,
+            parallel: bool,
+        ) -> PyResult<bool> {
+            let py = event.py();
+            let id = event.getattr(pyo3::intern!(py, "event_id"))?;
+            // QueueFull must not leave a history entry or wake a finder.
+            // asyncio schedules its getters for a later turn, so ownership
+            // and history are visible before any consumer can take the item.
+            queue.call_method1(pyo3::intern!(py, "put_nowait"), (event,))?;
+            history.set_item(&id, event)?;
+            self.in_flight.bind(py).add(id)?;
+            // A late forward can unblock an active now() on another bus.
+            let changed = event.getattr(pyo3::intern!(py, "_event_results_changed_signal"))?;
+            if !changed.is_none() {
+                changed.call_method0(pyo3::intern!(py, "set"))?;
+            }
+            if !self.find_waiters.bind(py).is_empty() {
+                let kind = event.getattr(pyo3::intern!(py, "event_type"))?;
+                self.notify_find_waiters(event, kind.extract()?)?;
+            }
             // An idle consumer can launch the head itself. Only a child
             // behind other work needs a separate wakeup to avoid blocking.
-            Ok(parallel && (queued > 1 || !self.processing.bind(id.py()).is_empty()))
+            Ok(parallel
+                && (!self.processing.bind(py).is_empty()
+                    || queue
+                        .call_method0(pyo3::intern!(py, "qsize"))?
+                        .extract::<usize>()?
+                        > 1))
         }
         fn begin(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
             self.processing.bind(id.py()).add(id)
@@ -738,6 +765,41 @@ mod _core {
             _ => BusSerial,
         };
         abxbus::dispatch::event_lock(event.map(mode), mode(default), || global_lock, || bus_lock)
+    }
+
+    // Assignment validation is off for live models, so both emit and
+    // execution must check the current values, including subclass defaults.
+    #[pyfunction]
+    fn validate_timeouts(event: &Bound<'_, PyAny>, handler: bool) -> PyResult<()> {
+        let py = event.py();
+        let check = |key: &Bound<'_, pyo3::types::PyString>| -> PyResult<()> {
+            let value = event.getattr(key)?;
+            if !value.is_none() {
+                let seconds = if value.is_instance_of::<pyo3::types::PyString>() {
+                    py.get_type::<pyo3::types::PyFloat>()
+                        .call1((&value,))?
+                        .extract::<f64>()?
+                } else {
+                    value.extract::<f64>()?
+                };
+                if seconds.is_nan() || seconds < 0.0 {
+                    return Err(pyo3::exceptions::PyAssertionError::new_err(format!(
+                        "{key} must be >= 0 or None, got: {}",
+                        value.repr()?
+                    )));
+                }
+            }
+            Ok(())
+        };
+        if handler {
+            check(pyo3::intern!(py, "handler_timeout"))?;
+            check(pyo3::intern!(py, "handler_slow_timeout"))
+        } else {
+            check(pyo3::intern!(py, "event_timeout"))?;
+            check(pyo3::intern!(py, "event_slow_timeout"))?;
+            check(pyo3::intern!(py, "event_handler_timeout"))?;
+            check(pyo3::intern!(py, "event_handler_slow_timeout"))
+        }
     }
 
     #[pyfunction]

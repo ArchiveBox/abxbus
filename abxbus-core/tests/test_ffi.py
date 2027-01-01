@@ -155,6 +155,8 @@ def test_shared_dispatch(runtime: str):
         'eventbus_cross_runtime_features',
         'eventbus_dispatch_contextvars',
         'eventbus_locking',
+        'eventbus_debounce',
+        'eventbus_log_tree',
         'event_result',
     )
     if runtime == 'python':

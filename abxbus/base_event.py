@@ -1490,7 +1490,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             eventbus=eventbus,
             timeout=resolved_event_timeout,
         )
-        eventbus._resolve_find_waiters(self)  # pyright: ignore[reportPrivateUsage]
+        # A finder may filter on handler metadata that was absent at emit.
+        eventbus._runloop.notify_find_waiters(self, self.event_type)  # pyright: ignore[reportPrivateUsage]
         if eventbus.middlewares:
             for pending_result in pending_results.values():
                 await eventbus.on_event_result_change(self, pending_result, EventStatus.PENDING)

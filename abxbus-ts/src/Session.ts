@@ -36,8 +36,8 @@ type Transport = {
 
 // The protocol uses nullable error records; live JS results expose Error
 // instances and leave the error field undefined on success.
-function hydrate<T extends BaseEvent>(event: T): T {
-  for (const result of event.event_results.values()) {
+function hydrate<T extends BaseEvent>(event: T, original?: BaseEvent): T {
+  for (const [id, result] of event.event_results) {
     const value: unknown = result.result
     if (value && typeof value === 'object' && 'event_type' in value && 'event_id' in value) {
       result.result = BaseEvent.fromJSON(value) as typeof result.result
@@ -49,20 +49,27 @@ function hydrate<T extends BaseEvent>(event: T): T {
     }
     if (result.result === null) result.result = undefined
     const expired = error.type === 'EventHandlerAbortedError' && error.message === 'timeout'
+    // The wire carries Rust's first-result reason. JS exposes the option
+    // name in control errors, including when read back from history.
+    const message = error.message.replace(/^(Aborted|Cancelled): first result resolved$/, "$1: event_handler_completion='first' resolved")
     const cause = expired ? new EventHandlerTimeoutError('event timeout', { event_result: result }) : new Error(error.message)
     const params = { event_result: result, cause }
     switch (error.type) {
       case 'EventHandlerAbortedError':
-        result.error = new EventHandlerAbortedError(expired ? 'Aborted running handler due to event timeout' : error.message, params)
+        result.error = new EventHandlerAbortedError(expired ? 'Aborted running handler due to event timeout' : message, params)
         break
       case 'EventHandlerCancelledError':
-        result.error = new EventHandlerCancelledError(error.message, params)
+        result.error = new EventHandlerCancelledError(message, params)
         break
       case 'EventHandlerTimeoutError':
         result.error = new EventHandlerTimeoutError(error.message, params)
         break
       default:
-        result.error = cause
+        // An untyped wire error loses the JS subclass and original stack.
+        // Reuse only the matching error from this exact callback.
+        const local = original?.event_results.get(id)?.error
+        cause.name = error.type
+        result.error = local instanceof Error && local.message === error.message ? local : cause
     }
   }
   return event
@@ -135,8 +142,9 @@ export class Session {
   }
 
   historyEvents<T extends BaseEvent>(event_id: string | null = null): T[] {
-    return this.history(event_id, false).events.map((record) => {
-      const event = hydrate(BaseEvent.fromJSON(record))
+    const reply = this.history(event_id, false)
+    return reply.events.map((record, index) => {
+      const event = hydrate(BaseEvent.fromJSON(record), Session.handles.get(reply.handles[index]!)?.deref())
       event.event_bus = this.bus
       return event as T
     })
@@ -391,7 +399,7 @@ export class Session {
     const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
     if (event.event_status === 'completed') return event
     const model = event.constructor as unknown as { fromJSON(data: unknown): T }
-    const snapshot = hydrate(model.fromJSON(reply.event))
+    const snapshot = hydrate(model.fromJSON(reply.event), event)
     const record = reply.event as { event_results?: Record<string, { event_children?: string[] }> }
     if (Object.values(record.event_results ?? {}).some((result) => result.event_children?.length)) {
       for (const child of this.children(event.event_id) ?? []) {
@@ -415,15 +423,6 @@ export class Session {
         local.message === result.error.message
       ) {
         local.event_result = result
-        result.error = local
-      } else if (
-        local instanceof Error &&
-        result.error instanceof Error &&
-        local.message === result.error.message &&
-        result.error.constructor === Error
-      ) {
-        // An untyped wire error loses the JS subclass and original stack.
-        // Reuse only the matching error from this exact callback.
         result.error = local
       }
       if (result.error instanceof EventHandlerAbortedError && result.error.cause instanceof EventHandlerTimeoutError) {

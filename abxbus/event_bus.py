@@ -253,18 +253,6 @@ class EventBus:
         assert seconds >= 0, f'{field_name} must be >= 0 or None, got: {value!r}'
         return seconds
 
-    @classmethod
-    def _validate_event_execution_timeout_fields(cls, event: BaseEvent[Any]) -> None:
-        cls._validate_optional_timeout_seconds(event.event_timeout, 'event_timeout')
-        cls._validate_optional_timeout_seconds(event.event_slow_timeout, 'event_slow_timeout')
-        cls._validate_optional_timeout_seconds(event.event_handler_timeout, 'event_handler_timeout')
-        cls._validate_optional_timeout_seconds(event.event_handler_slow_timeout, 'event_handler_slow_timeout')
-
-    @classmethod
-    def _validate_handler_execution_timeout_fields(cls, handler: EventHandler) -> None:
-        cls._validate_optional_timeout_seconds(handler.handler_timeout, 'handler_timeout')
-        cls._validate_optional_timeout_seconds(handler.handler_slow_timeout, 'handler_slow_timeout')
-
     def __init__(
         self,
         name: PythonIdentifierStr | None = None,
@@ -867,10 +855,6 @@ class EventBus:
     def is_event_processing(self, event_id: str) -> bool:
         return event_id in self.processing_event_ids
 
-    def _resolve_find_waiters(self, event: BaseEvent[Any]) -> None:
-        if self.find_waiters:
-            self._runloop.notify_find_waiters(event, event.event_type)
-
     async def on_bus_handlers_change(self, handler: EventHandler, registered: bool) -> None:
         if not self.middlewares:
             return
@@ -1185,7 +1169,7 @@ class EventBus:
         assert event.event_id, 'Missing event.event_id: UUIDStr = uuid7str()'
         assert event.event_created_at, 'Missing event.event_created_at: str = monotonic_datetime()'
         assert event.event_type and event.event_type.isidentifier(), 'Missing event.event_type: str'
-        self._validate_event_execution_timeout_fields(event)
+        _core.validate_timeouts(event, False)
 
         if current_handler_context_is_stale():
             return event
@@ -1260,7 +1244,7 @@ class EventBus:
             return event
         if should_skip_handler_execution:
             self.event_history[event.event_id] = event
-            self._resolve_find_waiters(event)
+            self._runloop.notify_find_waiters(event, event.event_type)
             pending_bus_count_decrement = 0
             if not already_in_event_path:
                 event.event_pending_bus_count += 1
@@ -1272,18 +1256,9 @@ class EventBus:
         # Put event in queue synchronously using put_nowait
         if self.pending_event_queue:
             try:
-                self.pending_event_queue.put_nowait(event)
-                # A late forward can unblock an active now() on another bus.
-                if changed := event._event_results_changed_signal:  # pyright: ignore[reportPrivateUsage]
-                    changed.set()
-                # Only add to history after successfully queuing
-                self.event_history[event.event_id] = event
                 launch_parallel = self._runloop.enqueue(
-                    event.event_id, self.pending_event_queue.qsize(), self.locks.get_lock_for_event(self, event) is None
+                    event, self.pending_event_queue, self.event_history, self.locks.get_lock_for_event(self, event) is None
                 )
-                # Resolve future find waiters immediately on emit so callers
-                # don't wait for queue position or handler execution.
-                self._resolve_find_waiters(event)
                 if launch_parallel:
                     # Leave the entry visible to synchronous now() and serialization.
                     # If the idle consumer drains a burst first, these callbacks
@@ -2201,10 +2176,10 @@ class EventBus:
             emit: Queues an event for async processing (recommended)
         """
         # Get applicable handlers
-        self._validate_event_execution_timeout_fields(event)
+        _core.validate_timeouts(event, False)
         applicable_handlers = self._get_handlers_for_event(event)
         for handler in applicable_handlers.values():
-            self._validate_handler_execution_timeout_fields(handler)
+            _core.validate_timeouts(handler, True)
         slow_timeout = self._resolve_event_slow_timeout(event, self)
         resolved_event_timeout = timeout if timeout is not None else event.event_timeout
         if resolved_event_timeout is None:
