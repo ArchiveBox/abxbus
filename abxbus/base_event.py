@@ -1408,6 +1408,10 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     @property
     def event_children(self) -> list['BaseEvent[Any]']:
         """Get all child events dispatched from within this event's handlers"""
+        if self._session is not None and not self._session.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
+            # The parent can still be running, or a child can have completed
+            # since our last result. Resolve links on the owning bus.
+            return self._session.children(self)
         children: list[BaseEvent[Any]] = []
         for event_result in self.event_results.values():
             children.extend(event_result.event_children)

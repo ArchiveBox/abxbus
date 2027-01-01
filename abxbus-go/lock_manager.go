@@ -253,7 +253,7 @@ func (l *LockManager) hasAnyActiveHandlerResult() bool {
 	return l.getAnyActiveHandlerResult() != nil
 }
 
-func (l *LockManager) waitForIdle(timeout *float64) bool {
+func (l *LockManager) waitForIdle(timeout *float64, ready func() bool) bool {
 	var deadline <-chan time.Time
 	if timeout != nil && *timeout > 0 {
 		timer := time.NewTimer(time.Duration(*timeout * float64(time.Second)))
@@ -272,13 +272,13 @@ func (l *LockManager) waitForIdle(timeout *float64) bool {
 			}
 			changed = &wake
 		}
-		if l.bus.IsDestroyed() || l.bus.IsIdleAndQueueEmpty() {
+		if l.bus.IsDestroyed() || ready() {
 			return true
 		}
 		select {
 		case <-*changed:
 		case <-deadline:
-			return l.bus.IsDestroyed() || l.bus.IsIdleAndQueueEmpty()
+			return l.bus.IsDestroyed() || ready()
 		}
 	}
 }

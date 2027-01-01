@@ -46,6 +46,9 @@ func (h *EventHistory) history(id *string, idsOnly bool) coreReply {
 	reply := h.bus.session.must(map[string]any{"type": "event_history", "bus_id": h.bus.ID, "event_id": id, "ids_only": idsOnly})
 	for i, event := range reply.Events {
 		event.Bus = h.bus
+		if err := h.bus.session.resolveChildren(h.bus, event); err != nil {
+			panic(err)
+		}
 		if ref, ok := eventHandles.Load(reply.Handles[i]); ok {
 			if original := ref.(weak.Pointer[BaseEvent]).Value(); original != nil {
 				// Always read the current snapshot from Rust, including TTL

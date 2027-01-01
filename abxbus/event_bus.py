@@ -1826,9 +1826,14 @@ class EventBus:
 
         if self._session is not None:
             self._session.start()
-            reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=timeout)
-            if not reply['idle']:
-                raise TimeoutError(f'Timed out waiting for {self} to become idle')
+            async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
+                reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=timeout)
+                if not reply['idle']:
+                    raise TimeoutError(f'Timed out waiting for {self} to become idle')
+                # The daemon has settled, but terminal replies can still be
+                # queued on this loop. Cancelling a waiter must not cancel them.
+                if self._session.completions:
+                    await asyncio.wait(self._session.completions)
             return
         self._start()
         assert self._on_idle and self.pending_event_queue, 'EventBus._start() must be called before wait_until_idle() is reached'

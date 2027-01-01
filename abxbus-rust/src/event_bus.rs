@@ -135,6 +135,8 @@ struct BusRuntime {
     // Completion wakes before runner bookkeeping is cleared. Keep idle
     // notifications separate so now() can await that boundary without polling.
     idle_notify: Event,
+    #[cfg(all(unix, feature = "tachyon"))]
+    deliveries: AtomicUsize,
     destroyed: Mutex<bool>,
     terminal_destroyed: Mutex<bool>,
     loop_started: Mutex<bool>,
@@ -717,6 +719,8 @@ impl EventBus {
                 queue: Mutex::default(),
                 queue_notify: Event::new(),
                 idle_notify: Event::new(),
+                #[cfg(all(unix, feature = "tachyon"))]
+                deliveries: AtomicUsize::new(0),
                 destroyed: Mutex::new(false),
                 terminal_destroyed: Mutex::new(false),
                 loop_started: Mutex::new(false),
@@ -1001,6 +1005,18 @@ impl EventBus {
     }
 
     pub fn runtime_payload_for_test(&self) -> HashMap<String, Arc<BaseEvent>> {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            return host
+                .history(&self.id)
+                .into_iter()
+                .map(|(id, value)| {
+                    let event = BaseEvent::from_json_value(value);
+                    event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+                    (id, event)
+                })
+                .collect();
+        }
         self.runtime.events.lock().clone()
     }
 
@@ -1066,6 +1082,10 @@ impl EventBus {
         }
 
         let mut event_history = Map::new();
+        #[cfg(all(unix, feature = "tachyon"))]
+        if let Some(host) = &self.transport {
+            event_history.extend(host.history(&self.id));
+        }
         let events = self.runtime.events.lock().clone();
         for event_id in self.runtime.history_order.lock().iter() {
             if let Some(event) = events.get(event_id) {
@@ -3080,23 +3100,29 @@ impl EventBus {
 
     pub async fn wait_until_idle(&self, timeout: Option<f64>) -> bool {
         self.raise_if_terminal_destroyed();
+        let mut deadline = timeout.map(|seconds| Delay::new(Duration::from_secs_f64(seconds)));
         #[cfg(all(unix, feature = "tachyon"))]
         if let Some(host) = &self.transport {
-            return matches!(
+            if !matches!(
                 host.request_async(crate::protocol::HostToCoreMessage::WaitBusIdle {
                     bus_id: self.id.clone(),
                     timeout,
                 })
                 .await,
                 Ok(crate::protocol::CoreToHostMessage::BusIdle { idle: true })
-            );
+            ) {
+                return false;
+            }
         }
-        let mut deadline = timeout.map(|seconds| Delay::new(Duration::from_secs_f64(seconds)));
         loop {
             // A handler can finish between checking the queue and sleeping.
             // Subscribe first and keep one deadline across every wakeup.
             let changed = self.runtime.idle_notify.listen();
-            if self.is_idle_and_queue_empty() {
+            #[cfg(all(unix, feature = "tachyon"))]
+            let delivered = self.runtime.deliveries.load(Ordering::Acquire) == 0;
+            #[cfg(not(all(unix, feature = "tachyon")))]
+            let delivered = true;
+            if delivered && self.is_idle_and_queue_empty() {
                 return true;
             }
             if let Some(timer) = deadline.as_mut() {

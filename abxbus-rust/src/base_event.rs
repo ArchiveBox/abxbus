@@ -712,37 +712,42 @@ impl BaseEvent {
         Ok(value)
     }
 
-    fn sort_fallback_event_results(results: &mut [EventResult]) {
-        results.sort_by(|left, right| {
-            left.handler
-                .handler_registered_at
-                .cmp(&right.handler.handler_registered_at)
-                .then_with(|| left.started_at.cmp(&right.started_at))
-                .then_with(|| left.handler.id.cmp(&right.handler.id))
-        });
-    }
-
-    fn ordered_event_results_from_data(event: &BaseEventData) -> Vec<EventResult> {
+    fn ordered_event_results_from_data(event: &BaseEventData) -> Vec<&EventResult> {
         let mut results = Vec::with_capacity(event.event_results.len());
         for handler_id in &event.event_result_order {
             if let Some(event_result) = event.event_results.get(handler_id) {
-                results.push(event_result.clone());
+                results.push(event_result);
             }
         }
-        let mut missing_results: Vec<EventResult> = event
-            .event_results
-            .iter()
-            .filter(|(handler_id, _)| !event.event_result_order.contains(handler_id))
-            .map(|(_, event_result)| event_result.clone())
-            .collect();
-        Self::sort_fallback_event_results(&mut missing_results);
-        results.extend(missing_results);
+        // The runtime maintains a complete order. Only a partially restored
+        // event needs to find missing entries; never scan the whole order
+        // for each handler in a large fan-out.
+        if results.len() != event.event_results.len() {
+            let known: std::collections::HashSet<_> = event.event_result_order.iter().collect();
+            let ordered = results.len();
+            results.extend(
+                event
+                    .event_results
+                    .iter()
+                    .filter_map(|(id, result)| (!known.contains(id)).then_some(result)),
+            );
+            results[ordered..].sort_by(|left, right| {
+                left.handler
+                    .handler_registered_at
+                    .cmp(&right.handler.handler_registered_at)
+                    .then_with(|| left.started_at.cmp(&right.started_at))
+                    .then_with(|| left.handler.id.cmp(&right.handler.id))
+            });
+        }
         results
     }
 
     fn ordered_event_results(&self) -> Vec<EventResult> {
         let event = self.inner.lock();
         Self::ordered_event_results_from_data(&event)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     pub fn mark_started(&self) {
@@ -1102,15 +1107,11 @@ impl BaseEvent {
             .into_iter()
             .filter(|handler_id| parsed.event_results.contains_key(handler_id))
             .collect();
-        let mut missing_results: Vec<EventResult> = parsed
-            .event_results
-            .iter()
-            .filter(|(handler_id, _)| !parsed.event_result_order.contains(handler_id))
-            .map(|(_, result)| result.clone())
-            .collect();
-        Self::sort_fallback_event_results(&mut missing_results);
-        for result in missing_results {
-            parsed.event_result_order.push(result.handler.id);
+        if parsed.event_result_order.len() != parsed.event_results.len() {
+            parsed.event_result_order = Self::ordered_event_results_from_data(&parsed)
+                .into_iter()
+                .map(|result| result.handler.id.clone())
+                .collect();
         }
         Ok(Arc::new(Self {
             inner: Mutex::new(parsed),

@@ -1268,6 +1268,8 @@ export class BaseEvent {
 
   // get all direct children of this event
   get event_children(): BaseEvent[] {
+    const shared = this.event_bus?._session?.children(this.event_id)
+    if (shared) return shared
     const children: BaseEvent[] = []
     const seen = new Set<string>()
     for (const result of this.event_results.values()) {

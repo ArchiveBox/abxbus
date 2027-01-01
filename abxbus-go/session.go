@@ -12,13 +12,14 @@ import (
 )
 
 type session struct {
-	client   uintptr
-	request  func(uintptr, string, uintptr, uintptr)
-	callback uintptr
-	length   func(*byte) uintptr
-	release  func(*byte)
-	ctx      context.Context
-	cancel   context.CancelFunc
+	client     uintptr
+	request    func(uintptr, string, uintptr, uintptr)
+	callback   uintptr
+	length     func(*byte) uintptr
+	release    func(*byte)
+	ctx        context.Context
+	cancel     context.CancelFunc
+	deliveries atomic.Int64
 }
 
 type coreReply struct {
@@ -194,8 +195,14 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	event.EventPath = append(event.EventPath, bus.Label())
 	event.EventPendingBusCount++
 	bindEvent(reply.Handle, event)
+	s.deliveries.Add(1)
 	go func() {
 		_, err := s.wait(event, false, EventWaitOptions{})
+		// Rust owns idle detection. Its reply can precede the last FFI
+		// delivery, so wake local readers only after publishing the result.
+		if s.deliveries.Add(-1) == 0 {
+			bus.locks.notifyIdleListeners()
+		}
 		if err != nil {
 			event.mu.Lock()
 			event.deliveryErr = err
@@ -217,6 +224,9 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 		}
 	}
 	reply, err := s.call(operation)
+	if err == nil {
+		err = s.resolveChildren(event.Bus, reply.Event)
+	}
 	event.mu.Lock()
 	// A full completion may arrive before a prior first-result reply.
 	// Never regress the caller's object to that earlier snapshot.
@@ -235,6 +245,35 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 		event.signalCompleted()
 	}
 	return event, nil
+}
+
+func (s *session) resolveChildren(bus *EventBus, event *BaseEvent) error {
+	for _, result := range event.EventResults {
+		if len(result.EventChildIDs) == 0 {
+			continue
+		}
+		reply, err := s.call(map[string]any{"type": "event_children", "bus_id": bus.ID, "event_id": event.EventID})
+		if err != nil {
+			return err
+		}
+		for i, child := range reply.Events {
+			child.Bus = bus
+			if ref, ok := eventHandles.Load(reply.Handles[i]); ok {
+				if original := ref.(weak.Pointer[BaseEvent]).Value(); original != nil {
+					// Only the child's own delivery can publish to the live object.
+					// A parent snapshot might still see that child as pending.
+					child = original
+				}
+			}
+			if id := child.EventEmittedByHandlerID; id != nil {
+				if parent := event.EventResults[*id]; parent != nil {
+					parent.EventChildren = append(parent.EventChildren, child)
+				}
+			}
+		}
+		break
+	}
+	return nil
 }
 
 func (event *BaseEvent) applySnapshot(snapshot *BaseEvent) {

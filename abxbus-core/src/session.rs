@@ -237,6 +237,27 @@ impl<S: EventStore + 'static> Session<S> {
             .ok_or_else(|| "unknown bus".into())
     }
 
+    fn history(bus: &EventBus, mut event_ids: Vec<String>, ids_only: bool) -> Reply {
+        // History must not return the emitter's retained handle after eviction.
+        let mut events = Vec::new();
+        let mut handles = Vec::new();
+        event_ids.retain(|id| {
+            let Some(event) = bus.event_by_id(id) else {
+                return false;
+            };
+            if !ids_only {
+                handles.push(event.handle());
+                events.push(event.to_json_value());
+            }
+            true
+        });
+        Reply::EventHistory {
+            event_ids,
+            handles,
+            events,
+        }
+    }
+
     fn event(&self, id: &str) -> Result<Arc<BaseEvent>, String> {
         let state = self.state.lock();
         state
@@ -515,37 +536,34 @@ impl<S: EventStore + 'static> Session<S> {
                 event_id,
                 ids_only,
             } => {
-                // Unlike GetEvent, a history lookup must not find the
-                // emitter's retained reference after eviction on this bus.
                 let bus = self.bus(&bus_id)?;
-                let mut events = Vec::new();
-                let mut handles = Vec::new();
-                let mut event_ids = match event_id {
+                let ids = match event_id {
                     Some(id) => vec![id],
                     None if ids_only => {
                         return Ok(Reply::EventHistory {
                             event_ids: bus.event_history_ids(),
-                            handles,
-                            events,
+                            handles: Vec::new(),
+                            events: Vec::new(),
                         })
                     }
                     None => bus.event_history_ids(),
                 };
-                event_ids.retain(|id| {
-                    let Some(event) = bus.event_by_id(id) else {
-                        return false;
-                    };
-                    if !ids_only {
-                        handles.push(event.handle());
-                        events.push(event.to_json_value());
+                Ok(Self::history(&bus, ids, ids_only))
+            }
+            Request::EventChildren { bus_id, event_id } => {
+                let bus = self.bus(&bus_id)?;
+                // Drop the parent guard before fetching children: concurrent
+                // completion can walk the same tree in the opposite direction.
+                let mut ids = Vec::new();
+                if let Ok(parent) = self.event(&event_id) {
+                    let data = parent.inner.lock();
+                    for id in &data.event_result_order {
+                        if let Some(result) = data.event_results.get(id) {
+                            ids.extend(result.event_children.iter().cloned());
+                        }
                     }
-                    true
-                });
-                Ok(Reply::EventHistory {
-                    event_ids,
-                    handles,
-                    events,
-                })
+                }
+                Ok(Self::history(&bus, ids, false))
             }
             Request::EventResult { event_id, options } => Ok(Reply::EventResult {
                 result: self

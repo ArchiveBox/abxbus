@@ -161,8 +161,20 @@ def test_shared_dispatch(runtime: str):
             'pytest',
             'tests/test_eventbus_forwarding.py',
             'tests/test_event_handler_first.py',
+            'tests/test_eventbus_dispatch_parent_tracking.py',
             '-k',
-            ' or '.join(cases + first),
+            ' or '.join(
+                cases
+                + first
+                + [
+                    'basic_parent_tracking',
+                    'multi_level_parent_tracking',
+                    'test_event_children_tracking',
+                    'nested_event_children_tracking',
+                    'parent_completion_waits_for_awaited_children',
+                    'test_multiple_handlers_event_children',
+                ]
+            ),
         ]
     elif runtime == 'ts':
         args = [
@@ -170,9 +182,10 @@ def test_shared_dispatch(runtime: str):
             '--import',
             'tsx',
             '--test',
-            '--test-name-pattern=' + '|'.join(cases + first),
+            '--test-name-pattern=' + '|'.join(cases + first + ['event_children tracks', 'multiple parent handlers contribute']),
             'tests/EventBus_forwarding.test.ts',
             'tests/EventHandler_first.test.ts',
+            'tests/EventBus_dispatch_parent_tracking.test.ts',
         ]
     elif runtime == 'go':
         args = [
@@ -181,7 +194,7 @@ def test_shared_dispatch(runtime: str):
             '-count=1',
             '-v',
             '-run',
-            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL|TestEventParallelFirstRacesAndCancelsNonWinners|TestEventHandlerCompletionExplicitFirstCancelsParallelLosers',
+            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL|TestEventParallelFirstRacesAndCancelsNonWinners|TestEventHandlerCompletionExplicitFirstCancelsParallelLosers|TestEventChildrenTrackDirectAndNestedDescendants',
             './tests',
         ]
     else:
@@ -195,9 +208,13 @@ def test_shared_dispatch(runtime: str):
             'test_eventbus_forwarding',
             '--test',
             'test_event_handler_first',
+            '--test',
+            'test_eventbus_dispatch_parent_tracking',
             '--',
             *cases,
             *first,
+            'test_event_children_tracks',
+            'test_multiple_parent_handlers_contribute',
         ]
     with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
         assert daemon.stdout is not None

@@ -17,6 +17,7 @@ type Reply = {
 }
 
 type Transport = {
+  waitInvocation: (callback: (error: Error | null, reply: Reply) => void) => void
   request: (operation: object) => Reply
   requestAsync: (operation: object) => Promise<Reply>
 }
@@ -55,6 +56,7 @@ export class Session {
   private readonly transport: Transport
   private readonly invocation = createAsyncLocalStorage()
   private readonly calls = new Map<number, EventResult>()
+  private readonly completions = new Set<Promise<void>>()
   private listening = false
   private closed = false
 
@@ -97,6 +99,16 @@ export class Session {
     })
   }
 
+  children(event_id: string): BaseEvent[] | undefined {
+    if (this.closed) return undefined
+    const reply = this.transport.request({ type: 'event_children', bus_id: this.bus.id, event_id })
+    return reply.events.map((record) => {
+      const child = hydrate(BaseEvent.fromJSON(record))
+      child.event_bus = this.bus
+      return child
+    })
+  }
+
   register(handler: EventHandler): void {
     const {
       eventbus_id,
@@ -124,7 +136,9 @@ export class Session {
   private async listen(): Promise<void> {
     try {
       while (!this.closed) {
-        const call = await this.transport.requestAsync({ type: 'wait_invocation' })
+        const call = await new Promise<Reply>((resolve, reject) => {
+          this.transport.waitInvocation((error, reply) => (error ? reject(error) : resolve(reply)))
+        })
         if (call.type === 'cancel_handler') {
           const result = this.calls.get(call.invocation_id)
           if (result) this.abort(result, new Error('stale invocation'))
@@ -204,11 +218,14 @@ export class Session {
     event.event_pending_bus_count++
     // Release only after receiving the terminal snapshot. A first_result
     // request is not a completion subscription and cannot release the event.
-    event._completion = this.wait(event, false, {}).then(() => {
+    const completion = this.wait(event, false, {}).then(() => {
       if (!this.closed) this.transport.request({ type: 'release_event', event_id: event.event_id })
     })
+    event._completion = completion
+    this.completions.add(completion)
     // Retain a rejection for wait() even if the peer exits before it is called.
-    void event._completion.catch(() => undefined)
+    const delivered = () => this.completions.delete(completion)
+    void completion.then(delivered, delivered)
   }
 
   async wait<T extends BaseEvent>(event: T, immediate: boolean, options: EventWaitOptions): Promise<T> {
@@ -219,6 +236,13 @@ export class Session {
     if (event.event_status === 'completed') return event
     const model = event.constructor as unknown as { fromJSON(data: unknown): T }
     const snapshot = hydrate(model.fromJSON(reply.event))
+    const record = reply.event as { event_results?: Record<string, { event_children?: string[] }> }
+    if (Object.values(record.event_results ?? {}).some((result) => result.event_children?.length)) {
+      for (const child of this.children(event.event_id) ?? []) {
+        const id = child.event_emitted_by_handler_id
+        if (id) snapshot.event_results.get(id)?.event_children.push(child)
+      }
+    }
     event.event_path = snapshot.event_path
     event.event_started_at = snapshot.event_started_at
     event.event_completed_at = snapshot.event_completed_at
@@ -258,8 +282,18 @@ export class Session {
   }
 
   async waitUntilIdle(timeout: number | null): Promise<boolean> {
+    const start = performance.now()
     const reply = await this.transport.requestAsync({ type: 'wait_bus_idle', bus_id: this.bus.id, timeout })
-    return reply.idle
+    if (!reply.idle || !this.completions.size) return reply.idle
+    // Idle is decided by Rust. Drain only outstanding JS deliveries, using
+    // what remains of the original timeout rather than restarting the clock.
+    const delivered = Promise.all(this.completions).then(() => true)
+    if (!timeout || timeout <= 0) return delivered
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), Math.max(0, timeout * 1000 - (performance.now() - start)))
+    })
+    return Promise.race([delivered, expired]).finally(() => clearTimeout(timer))
   }
 
   close(clear: boolean): void {

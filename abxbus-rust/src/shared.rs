@@ -185,6 +185,22 @@ impl TachyonTransport {
         })
     }
 
+    pub(super) fn history(&self, bus_id: &str) -> impl Iterator<Item = (String, Value)> {
+        let Reply::EventHistory {
+            event_ids, events, ..
+        } = self
+            .request_sync(Request::EventHistory {
+                bus_id: bus_id.into(),
+                event_id: None,
+                ids_only: false,
+            })
+            .expect("event_history")
+        else {
+            unreachable!()
+        };
+        event_ids.into_iter().zip(events)
+    }
+
     pub(super) fn emit(
         self: &Arc<Self>,
         bus: &EventBus,
@@ -256,6 +272,10 @@ impl TachyonTransport {
         };
         // Subscribe before returning. The caller can discard the event or
         // issue a first-result wait without affecting the daemon's work.
+        // The daemon can become idle before the executor has applied the
+        // final reply to the caller's Arc. Count only outstanding deliveries.
+        let runtime = bus.runtime.clone();
+        runtime.deliveries.fetch_add(1, Ordering::Relaxed);
         let pending = self.request_async(completion);
         let host = self.clone();
         let event = Arc::downgrade(event);
@@ -263,6 +283,9 @@ impl TachyonTransport {
             let reply = pending.await;
             if let (Some(event), Ok(reply)) = (event.upgrade(), reply) {
                 let _ = Self::apply(&event, reply);
+            }
+            if runtime.deliveries.fetch_sub(1, Ordering::AcqRel) == 1 {
+                runtime.idle_notify.notify(usize::MAX);
             }
             let _ = host.request_async(Request::ReleaseEvent { event_id }).await;
         });

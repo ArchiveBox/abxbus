@@ -17,7 +17,13 @@ try {
   const emitted = bus.emit(new PyTsIntResultEvent({value: 12, label: 'child'}))
   assert.equal(await emitted.now({timeout: 5}), emitted)
   assert.equal(await emitted.eventResult(), 13)
+  // A passive subscription is not an outstanding Node operation. Await the
+  // actual cross-process event as well as the callback that handles it.
+  const incoming = bus.find(PyTsIntResultEvent, {past: false, future: 10, label: 'parent'})
   console.log(bus.id)
+  const incomingParent = await incoming
+  assert(incomingParent)
+  await incomingParent.wait({ timeout: 10 })
   const event_id = await received.promise
   assert(await bus.waitUntilIdle(5))
   const parent = await bus.find(PyTsIntResultEvent, {event_id})

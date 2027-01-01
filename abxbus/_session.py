@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from collections.abc import Iterator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic_core import to_json
 
@@ -115,9 +116,21 @@ class Session:
         bus.event_history = _EventHistory(self, bus.event_history)
 
     def hydrate(self, record: dict[str, Any]) -> BaseEvent[Any]:
-        event = BaseEvent[Any].model_validate(record)
+        model = next(
+            (
+                self.event_types[key]
+                for key in self.bus.handlers_by_key.get(record['event_type'], ())
+                if key in self.event_types and self.event_types[key] is not BaseEvent[Any]
+            ),
+            BaseEvent[Any],
+        )
+        event = model.model_validate(record)
         event._session = self  # pyright: ignore[reportPrivateUsage]
         return event
+
+    def children(self, event: BaseEvent[Any]) -> list[BaseEvent[Any]]:
+        reply = self.request('event_children', bus_id=self.bus.id, event_id=event.event_id)
+        return [self.hydrate(record) for record in reply['events']]
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
         return _decode(self.transport.request(to_json({'type': operation, **fields})))
@@ -158,7 +171,19 @@ class Session:
             options=handler.model_dump(exclude={'eventbus_id', 'eventbus_name', 'event_pattern', 'handler_name'}),
         )
         # Retain the actual Python class, which cannot cross the wire.
-        self.event_types[handler.id] = BaseEvent[Any] if isinstance(pattern, str) else pattern
+        model = BaseEvent[Any] if isinstance(pattern, str) else pattern
+        if isinstance(pattern, str) and handler.handler is not None:
+            # A string pattern does not carry a class. Only use a concrete
+            # local annotation for that exact type, never a remote import.
+            try:
+                parameter = next(iter(inspect.signature(handler.handler).parameters.values()), None)
+            except (TypeError, ValueError):
+                parameter = None
+            if parameter is not None:
+                annotation = parameter.annotation
+                if isinstance(annotation, type) and issubclass(annotation, BaseEvent) and annotation.__name__ == pattern:
+                    model = cast(type[BaseEvent[Any]], annotation)
+        self.event_types[handler.id] = model
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -264,7 +289,13 @@ class Session:
         # Completion and first-result waits can arrive in either order.
         if event.event_completed_at is not None:
             return
-        snapshot = type(event).model_validate(reply['event'])
+        record = reply['event']
+        snapshot = type(event).model_validate(record)
+        if any(result.get('event_children') for result in record.get('event_results', {}).values()):
+            for child in self.children(event):
+                key = child.event_emitted_by_handler_id
+                if key is not None and key in snapshot.event_results:
+                    snapshot.event_results[key].event_children.append(child)
         for field in BaseEvent.model_fields:
             if field != 'event_result_type':
                 setattr(event, field, getattr(snapshot, field))

@@ -80,6 +80,10 @@ pub enum HostToCoreMessage {
     GetEvent {
         event_id: String,
     },
+    EventChildren {
+        bus_id: String,
+        event_id: String,
+    },
     EventHistory {
         bus_id: String,
         event_id: Option<String>,

@@ -1835,9 +1835,23 @@ func (b *EventBus) WaitUntilIdle(timeout *float64) bool {
 		panic(err)
 	}
 	if b.session != nil {
-		return b.session.must(map[string]any{"type": "wait_bus_idle", "bus_id": b.ID, "timeout": timeout}).Idle
+		start := time.Now()
+		if !b.session.must(map[string]any{"type": "wait_bus_idle", "bus_id": b.ID, "timeout": timeout}).Idle {
+			return false
+		}
+		if b.session.deliveries.Load() == 0 {
+			return true
+		}
+		if timeout != nil && *timeout > 0 {
+			remaining := *timeout - time.Since(start).Seconds()
+			if remaining <= 0 {
+				return false
+			}
+			timeout = &remaining
+		}
+		return b.locks.waitForIdle(timeout, func() bool { return b.session.deliveries.Load() == 0 })
 	}
-	return b.locks.waitForIdle(timeout)
+	return b.locks.waitForIdle(timeout, b.IsIdleAndQueueEmpty)
 }
 
 func (b *EventBus) IsIdle() bool {
@@ -1859,6 +1873,9 @@ func (b *EventBus) IsIdle() bool {
 }
 
 func (b *EventBus) IsIdleAndQueueEmpty() bool {
+	if b.session != nil {
+		return b.session.deliveries.Load() == 0 && b.IsIdle()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.pendingEventQueue.events) == 0 && len(b.inFlightEventIDs) == 0 && b.IsIdle() && !b.runloopRunning
