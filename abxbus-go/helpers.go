@@ -28,6 +28,12 @@ func monotonicDatetime(isoString ...string) string {
 	epoch := monotonic_anchor.UnixNano() + time.Since(monotonic_anchor).Nanoseconds()
 	wasmMemory.Lock()
 	addr := lockCall("abxbus_now_iso", uint64(epoch))
+	return readTimestamp(addr)
+}
+
+// WASM owns the timestamp buffer until the next call. Copy it while the
+// caller still holds wasmMemory, including for handler transitions.
+func readTimestamp(addr uint64) string {
 	buf, ok := dispatchMemory.Read(uint32(addr), 30)
 	stamp := string(buf)
 	wasmMemory.Unlock()

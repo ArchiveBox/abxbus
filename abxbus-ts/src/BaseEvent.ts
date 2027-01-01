@@ -1171,12 +1171,12 @@ export class BaseEvent {
     return include(event_result.result, event_result)
   }
 
-  private _runHandlerWithLock(original: BaseEvent, entry: EventResult, event_timeout: number | null): Promise<void> {
+  private _runHandlerWithLock(original: BaseEvent, entry: EventResult, event_timeout: number | null, first = false): Promise<void> {
     if (!this.event_bus) {
       throw new Error('event has no bus attached')
     }
     return this.event_bus.locks._runWithHandlerLock(original, this.event_bus.event_handler_concurrency, (handler_lock) =>
-      entry._runHandler(handler_lock, event_timeout)
+      entry._runHandler(handler_lock, event_timeout, first)
     )
   }
 
@@ -1206,7 +1206,7 @@ export class BaseEvent {
         const first = Boolean(core.abxbus_dispatch_first(dispatch))
         while (action >= 0) {
           const entry = pending_results[action]
-          await this._runHandlerWithLock(original, entry, event_timeout)
+          await this._runHandlerWithLock(original, entry, event_timeout, first)
           action = core.abxbus_dispatch_finish(dispatch, first && BaseEvent._defaultResultInclude(entry.result, entry))
           if (action === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
@@ -1219,7 +1219,7 @@ export class BaseEvent {
         // No callback may touch a released dispatch, including after a sibling
         // rejects. Drain outstanding calls before propagating the first error.
         const calls = pending_results.map(async (entry) => {
-          await this._runHandlerWithLock(original, entry, event_timeout)
+          await this._runHandlerWithLock(original, entry, event_timeout, true)
           if (core.abxbus_dispatch_finish(dispatch, BaseEvent._defaultResultInclude(entry.result, entry)) === CANCEL) {
             original._markRemainingFirstModeResultCancelled(entry)
           }

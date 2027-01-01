@@ -50,6 +50,18 @@ pub fn matches_pattern(pattern: &[u8], kind: &[u8]) -> bool {
     pattern == b"*" || pattern == kind
 }
 
+// Automatic handler transitions cannot overwrite a result that was
+// cancelled or timed out while host code was still running. Explicit
+// EventResult.update calls are user edits and have separate semantics.
+pub fn handler_transition(current: EventResultStatus, next: EventResultStatus) -> bool {
+    use EventResultStatus::*;
+    match next {
+        Started => current == Pending,
+        Completed | Error => matches!(current, Pending | Started),
+        Pending => false,
+    }
+}
+
 pub struct ResultUpdate {
     pub status: EventResultStatus,
     pub start: bool,

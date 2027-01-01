@@ -3559,7 +3559,6 @@ impl EventBus {
                         if dispatch.finish(Self::included_result(&event, &handler.id))
                             == Dispatch::Cancel
                         {
-                            self.cancel_children(&event, "first result resolved");
                             break;
                         }
                     }
@@ -3648,14 +3647,23 @@ impl EventBus {
     }
 
     fn cancel_children(&self, event: &Arc<BaseEvent>, reason: &str) {
-        let results = event.inner.lock().event_results.clone();
-        for result in results.values() {
-            for child_id in &result.event_children {
-                let child = { self.runtime.events.lock().get(child_id).cloned() };
-                if let Some(child) = child {
-                    if !child.inner.lock().event_blocks_parent_completion {
-                        continue;
-                    }
+        // Drop the parent lock before descending. Only copy child IDs,
+        // not every handler and its potentially large return value.
+        let ids = event
+            .inner
+            .lock()
+            .event_results
+            .values()
+            .flat_map(|result| result.event_children.iter().cloned())
+            .collect::<Vec<_>>();
+        self.cancel_awaited_children(ids, reason);
+    }
+
+    fn cancel_awaited_children(&self, ids: Vec<String>, reason: &str) {
+        for id in ids {
+            let child = { self.runtime.events.lock().get(&id).cloned() };
+            if let Some(child) = child {
+                if child.inner.lock().event_blocks_parent_completion {
                     self.cancel_child(&child, reason);
                 }
             }
@@ -3754,27 +3762,6 @@ impl EventBus {
         BaseEvent::default_result_include(result.result.as_ref(), result)
     }
 
-    fn winning_handler_id(event: &BaseEventData) -> Option<String> {
-        event
-            .event_results
-            .iter()
-            .filter(|(_, result)| Self::is_winner(result))
-            .min_by(|left, right| {
-                left.1
-                    .completed_at
-                    .cmp(&right.1.completed_at)
-                    .then_with(|| left.1.started_at.cmp(&right.1.started_at))
-                    .then_with(|| {
-                        left.1
-                            .handler
-                            .handler_registered_at
-                            .cmp(&right.1.handler.handler_registered_at)
-                    })
-                    .then_with(|| left.0.cmp(&right.0))
-            })
-            .map(|(handler_id, _)| handler_id.clone())
-    }
-
     fn cancel_remaining_timeout_results(
         &self,
         event: &Arc<BaseEvent>,
@@ -3800,14 +3787,15 @@ impl EventBus {
         }
     }
 
-    fn cancel_first_mode_losers(inner: &mut BaseEventData, handlers: &[EventHandler]) {
-        let Some(winner_id) = Self::winning_handler_id(inner) else {
-            return;
-        };
-        let winner_completed_at = inner
-            .event_results
-            .get(&winner_id)
-            .and_then(|result| result.completed_at.clone());
+    fn cancel_first_mode_losers(
+        inner: &mut BaseEventData,
+        handlers: &[EventHandler],
+        winner_id: &str,
+    ) -> Vec<String> {
+        // The caller holds the event lock from committing this winner until
+        // every loser is terminal. Earlier successes on forwarded buses
+        // belong to separate dispatches and must never decide this race.
+        let mut children = Vec::new();
         for handler in handlers {
             if handler.id == winner_id {
                 continue;
@@ -3819,13 +3807,8 @@ impl EventBus {
                 result.error = Some(
                     "EventHandlerCancelledError: Cancelled: first result resolved".to_string(),
                 );
-            } else if result.status == EventResultStatus::Started
-                || (result.status == EventResultStatus::Completed
-                    && winner_completed_at
-                        .as_ref()
-                        .zip(result.completed_at.as_ref())
-                        .is_some_and(|(winner_at, result_at)| result_at >= winner_at))
-            {
+            } else if result.status == EventResultStatus::Started {
+                children.extend(result.event_children.iter().cloned());
                 result.error =
                     Some("EventHandlerAbortedError: Aborted: first result resolved".to_string());
             } else {
@@ -3840,6 +3823,7 @@ impl EventBus {
             }
             result.completed_at = Some(now_iso());
         }
+        children
     }
 
     fn handler_dispatched_ancestor(&self, event: &Arc<BaseEvent>, handler_id: &str) -> usize {
@@ -3974,7 +3958,7 @@ impl EventBus {
             let Some(result) = inner.event_results.get_mut(&handler.id) else {
                 return false;
             };
-            if result.status != EventResultStatus::Pending {
+            if !crate::dispatch::handler_transition(result.status, EventResultStatus::Started) {
                 return false;
             }
             result.status = EventResultStatus::Started;
@@ -4153,16 +4137,16 @@ impl EventBus {
                 current.status = EventResultStatus::Completed;
                 current.result = Some(value);
                 let included = Self::is_winner(current);
+                let mut children = Vec::new();
                 if included {
-                    // Publish the winner and commit cancellations under one
-                    // guard. A host requesting the pre-cancellation result
-                    // sees the captured value; other readers see both.
                     event.capture_first_result(&inner);
                     if let Some(handlers) = first_mode_handlers {
-                        Self::cancel_first_mode_losers(&mut inner, handlers);
+                        children =
+                            Self::cancel_first_mode_losers(&mut inner, handlers, &handler.id);
                     }
                 }
                 drop(inner);
+                self.cancel_awaited_children(children, "first result resolved");
                 if included {
                     event.result_ready.notify(usize::MAX);
                 }

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"time"
 )
 
 type EventResultStatus string
@@ -111,28 +112,41 @@ func EventResultFromJSON(data []byte) (*EventResult, error) {
 	return &parsed, nil
 }
 
+var resultStatuses = [...]EventResultStatus{EventResultPending, EventResultStarted, EventResultCompleted, EventResultError}
+
+func (r *EventResult) transition(next EventResultStatus) *string {
+	epoch := monotonic_anchor.UnixNano() + time.Since(monotonic_anchor).Nanoseconds()
+	wasmMemory.Lock()
+	addr := lockCall("abxbus_handler_transition", uint64(slices.Index(resultStatuses[:], r.Status)), uint64(slices.Index(resultStatuses[:], next)), uint64(epoch))
+	if addr == 0 {
+		wasmMemory.Unlock()
+		return nil
+	}
+	stamp := readTimestamp(addr)
+	r.Status = next
+	return &stamp
+}
+
 func (r *EventResult) markStarted() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.Status != EventResultPending {
+	stamp := r.transition(EventResultStarted)
+	if stamp == nil {
 		return false
 	}
-	r.Status = EventResultStarted
-	now := monotonicDatetime()
-	r.StartedAt = &now
+	r.StartedAt = stamp
 	return true
 }
 
 func (r *EventResult) markCompleted(result any) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.Status == EventResultCompleted || r.Status == EventResultError {
+	stamp := r.transition(EventResultCompleted)
+	if stamp == nil {
 		return false
 	}
-	r.Status = EventResultCompleted
 	r.Result = result
-	now := monotonicDatetime()
-	r.CompletedAt = &now
+	r.CompletedAt = stamp
 	r.once.Do(func() { close(r.done_ch) })
 	if r.Event != nil {
 		r.Event.notifyResultReady(result)
@@ -143,15 +157,14 @@ func (r *EventResult) markCompleted(result any) bool {
 func (r *EventResult) markError(err error) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.Status == EventResultCompleted || r.Status == EventResultError {
+	stamp := r.transition(EventResultError)
+	if stamp == nil {
 		return false
 	}
-	r.Status = EventResultError
 	if err != nil {
 		r.Error = err.Error()
 	}
-	now := monotonicDatetime()
-	r.CompletedAt = &now
+	r.CompletedAt = stamp
 	r.once.Do(func() { close(r.done_ch) })
 	return true
 }
@@ -461,10 +474,9 @@ func (r *EventResult) Update(options *EventResultUpdateOptions) *EventResult {
 	}
 
 	// Only field presence crosses WASM; the typed result stays in Go.
-	statuses := [...]EventResultStatus{EventResultPending, EventResultStarted, EventResultCompleted, EventResultError}
 	fields := flag(hasResult) | flag(hasError)<<1 | flag(r.StartedAt != nil)<<2 | flag(r.CompletedAt != nil)<<3
-	next := dispatchCall("abxbus_update_result", uint64(slices.Index(statuses[:], r.Status)), uint64(slices.Index(statuses[:], options.Status)), fields)
-	r.Status = statuses[next&3]
+	next := dispatchCall("abxbus_update_result", uint64(slices.Index(resultStatuses[:], r.Status)), uint64(slices.Index(resultStatuses[:], options.Status)), fields)
+	r.Status = resultStatuses[next&3]
 	if next&4 != 0 {
 		now := monotonicDatetime()
 		r.StartedAt = &now

@@ -12,21 +12,36 @@ use dispatch::{
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-#[no_mangle]
-pub extern "C" fn abxbus_update_result(current: u32, status: u32, fields: u32) -> u32 {
+fn result_status(value: u32) -> Option<types::EventResultStatus> {
     use types::EventResultStatus::*;
-    let decode = |value| match value {
+    match value {
         0 => Some(Pending),
         1 => Some(Started),
         2 => Some(Completed),
         3 => Some(Error),
         _ => None,
-    };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_transition(current: u32, next: u32, epoch_ns: u64) -> *const u8 {
+    // The caller holds the live result until this returns. Issue a stamp
+    // only on acceptance, in the same WASM crossing as the decision.
+    if let (Some(current), Some(next)) = (result_status(current), result_status(next)) {
+        if dispatch::handler_transition(current, next) {
+            return abxbus_now_iso(epoch_ns);
+        }
+    }
+    std::ptr::null()
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_update_result(current: u32, status: u32, fields: u32) -> u32 {
     // Keep the call scalar: no serialization of the host's result or
     // timestamps, only two status codes and field-presence bits.
     let next = dispatch::update_result(
-        decode(current).unwrap_or(Pending),
-        decode(status),
+        result_status(current).unwrap_or(types::EventResultStatus::Pending),
+        result_status(status),
         fields & 1 != 0,
         fields & 2 != 0,
         fields & 4 != 0,

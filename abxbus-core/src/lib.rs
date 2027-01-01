@@ -522,6 +522,35 @@ mod _core {
     }
 
     #[pyfunction]
+    fn start_handler(result: &Bound<'_, PyAny>) -> PyResult<bool> {
+        use abxbus::event_result::EventResultStatus::*;
+        let py = result.py();
+        let status = pyo3::intern!(py, "status");
+        let current = result.getattr(status)?;
+        // A manually started result can already carry a start time. It
+        // may run its callback, but must never publish a second start.
+        if current.eq(pyo3::intern!(py, "started"))? {
+            return Ok(true);
+        }
+        let state = if current.eq(pyo3::intern!(py, "pending"))? {
+            Pending
+        } else if current.eq(pyo3::intern!(py, "completed"))? {
+            Completed
+        } else {
+            Error
+        };
+        if !abxbus::dispatch::handler_transition(state, Started) {
+            return Ok(false);
+        }
+        result.setattr(status, pyo3::intern!(py, "started"))?;
+        let start = pyo3::intern!(py, "started_at");
+        if result.getattr(start)?.is_none() {
+            result.setattr(start, monotonic_datetime()?)?;
+        }
+        Ok(true)
+    }
+
+    #[pyfunction]
     fn update_result(
         result: &Bound<'_, PyAny>,
         fields: &Bound<'_, pyo3::types::PyDict>,

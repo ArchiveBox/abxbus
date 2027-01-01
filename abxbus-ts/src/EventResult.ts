@@ -12,7 +12,7 @@ import type { EventHandlerCallable, EventResultType } from './types.js'
 import { isZodSchema } from './types.js'
 import { _runWithAsyncContext } from './async_context.js'
 import { RetryTimeoutError } from './retry.js'
-import { monotonicDatetime } from './helpers.js'
+import { handlerTransition, monotonicDatetime } from './helpers.js'
 
 // More precise than event.event_status, includes separate 'error' state for handlers that throw errors during execution
 export type EventResultStatus = 'pending' | 'started' | 'completed' | 'error'
@@ -258,7 +258,8 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
 
   private _update(
     params: { status?: EventResultStatus; result?: EventResultType<TEvent> | BaseEvent | undefined; error?: unknown },
-    publish: boolean
+    publish: boolean,
+    stamp?: string
   ): this {
     const has_result = 'result' in params
     let has_error = 'error' in params
@@ -284,8 +285,9 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
       fields
     )
     this.status = resultStatuses[next & 3]!
-    if (next & 4) this.started_at = monotonicDatetime()
-    if (next & 8) this.completed_at = monotonicDatetime()
+    // A cancelled pending callback starts and ends at the same instant.
+    if (next & 4) this.started_at = stamp ?? monotonicDatetime()
+    if (next & 8) this.completed_at = stamp ?? monotonicDatetime()
     if (publish && this.status === 'completed') {
       this.event._notifyResultReady(this)
     }
@@ -331,7 +333,7 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     return this._runHandler(handler_lock, null)
   }
 
-  async _runHandler(handler_lock: HandlerLock | null, event_timeout: number | null): Promise<void> {
+  async _runHandler(handler_lock: HandlerLock | null, event_timeout: number | null, first = false): Promise<void> {
     if (this.status === 'error' && this.error instanceof EventHandlerCancelledError) {
       return
     }
@@ -370,7 +372,7 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
           }
           const task = Promise.resolve().then(() => this.handler._handler_async(handler_event))
           const handler_result = await Promise.race([task, abort_signal])
-          this._markCompleted(handler_result as EventResultType<TEvent> | BaseEvent | undefined, false)
+          this._markCompleted(handler_result as EventResultType<TEvent> | BaseEvent | undefined, false, first)
         } catch (error) {
           this._handleHandlerError(event, error)
         } finally {
@@ -401,8 +403,10 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     if (!this._abort) {
       this._abort = withResolvers<never>()
     }
-    if (this.status === 'pending') {
-      this.update({ status: 'started' })
+    const stamp = handlerTransition(resultStatuses.indexOf(this.status), resultStatuses.indexOf('started'))
+    if (stamp !== null) {
+      this.status = 'started'
+      this.started_at ??= stamp
       if (notify_hook) {
         void this._notifyStatusHook('started')
       }
@@ -410,19 +414,21 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     return this._abort.promise
   }
 
-  _markCompleted(result: EventResultType<TEvent> | BaseEvent | undefined, notify_hook: boolean = true): void {
-    if (this.status === 'completed' || this.status === 'error') return
+  _markCompleted(result: EventResultType<TEvent> | BaseEvent | undefined, notify_hook: boolean = true, first = false): void {
+    const stamp = handlerTransition(resultStatuses.indexOf(this.status), resultStatuses.indexOf('completed'))
+    if (stamp === null) return
     // Only a handler return in a race has to wait for the core's cancellation
     // decision. An explicit update can publish while the callback is running.
-    this._update({ result }, notify_hook || (this.event.event_handler_completion ?? this.bus.event_handler_completion) !== 'first')
+    this._update({ result }, !first, stamp)
     if (notify_hook) {
       void this._notifyStatusHook('completed')
     }
   }
 
   _markError(error: unknown, notify_hook: boolean = true): void {
-    if (this.status === 'completed' || this.status === 'error') return
-    this.update({ error })
+    const stamp = handlerTransition(resultStatuses.indexOf(this.status), resultStatuses.indexOf('error'))
+    if (stamp === null) return
+    this._update({ error }, true, stamp)
     if (notify_hook) {
       void this._notifyStatusHook('completed')
     }

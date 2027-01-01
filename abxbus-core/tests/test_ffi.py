@@ -125,11 +125,19 @@ def process(*args: str | Path, env: dict[str, str] | None = None, cwd: Path | No
                 child.kill()
 
 
-def shared_bus(path: Path, name: str) -> EventBus:
+def shared_bus(
+    path: Path,
+    name: str,
+    *,
+    event_handler_completion: EventHandlerCompletionMode = EventHandlerCompletionMode.ALL,
+    event_handler_concurrency: EventHandlerConcurrencyMode = EventHandlerConcurrencyMode.SERIAL,
+) -> EventBus:
     previous = os.environ.get('ABXBUS_CORE_SOCKET')
     os.environ['ABXBUS_CORE_SOCKET'] = str(path)
     try:
-        return EventBus(name)
+        return EventBus(
+            name, event_handler_completion=event_handler_completion, event_handler_concurrency=event_handler_concurrency
+        )
     finally:
         if previous is None:
             del os.environ['ABXBUS_CORE_SOCKET']
@@ -414,6 +422,51 @@ async def test_shared_event_bus():
         finally:
             await bus.destroy()
         assert peer('event_history', bus_id=bus_id, ids_only=True)['event_ids'] == [parent.event_id]
+
+
+async def test_shared_forwarded_first_result():
+    with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
+        path = Path(tmp) / 'abxbus'
+        daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert daemon.stdout is not None and 'listening' in daemon.stdout.readline()
+        source = shared_bus(path, 'Source')
+        target = shared_bus(
+            path,
+            'Target',
+            event_handler_completion=EventHandlerCompletionMode.FIRST,
+            event_handler_concurrency=EventHandlerConcurrencyMode.PARALLEL,
+        )
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def forward(event: PyTsIntResultEvent) -> None:
+            target.emit(event)
+
+        async def double(event: PyTsIntResultEvent) -> int:
+            await started.wait()
+            return event.value * 2
+
+        async def slow(event: PyTsIntResultEvent) -> int:
+            try:
+                started.set()
+                await asyncio.Event().wait()
+                return event.value
+            finally:
+                cancelled.set()
+
+        try:
+            # The forwarded event already has a successful result. It must
+            # not win the independent race between handlers on the target.
+            source.on(PyTsIntResultEvent, lambda event: event.value + 1)
+            source.on(PyTsIntResultEvent, forward)
+            target.on(PyTsIntResultEvent, double)
+            target.on(PyTsIntResultEvent, slow)
+            event = await source.emit(PyTsIntResultEvent(value=7, label='parent')).wait(timeout=5)
+            assert await event.event_results_list(raise_if_any=False) == [8, 14]
+            await asyncio.wait_for(cancelled.wait(), timeout=5)
+        finally:
+            await source.destroy()
+            await target.destroy()
 
 
 async def test_shared_bus_disconnect():

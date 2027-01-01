@@ -43,9 +43,20 @@ export function monotonicDatetime(isostring?: string): string {
     return normalized
   }
 
+  return readTimestamp(core.abxbus_now_iso(epochNs()))
+}
+
+function epochNs(): bigint {
   const elapsed_ms = has_performance_now ? performance.now() - monotonic_clock_anchor_ms : 0
-  const elapsed_ns = BigInt(Math.max(0, Math.floor(elapsed_ms * 1_000_000)))
-  const addr = core.abxbus_now_iso(monotonic_epoch_anchor_ns + elapsed_ns)
+  return monotonic_epoch_anchor_ns + BigInt(Math.max(0, Math.floor(elapsed_ms * 1_000_000)))
+}
+
+export function handlerTransition(current: number, next: number): string | null {
+  const addr = core.abxbus_handler_transition(current, next, epochNs())
+  return addr ? readTimestamp(addr) : null
+}
+
+function readTimestamp(addr: number): string {
   const stamp = decoder.decode(new Uint8Array(core.memory.buffer, addr, MONOTONIC_DATETIME_LENGTH))
   if (stamp < '1991' || stamp >= '2500') throw new Error(`monotonicDatetime() year must be >1990 and <2500, got ${stamp.slice(0, 4)}`)
   return stamp

@@ -712,9 +712,8 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         dispatch_context = event._get_dispatch_context()  # pyright: ignore[reportPrivateUsage]
         try:
             async with eventbus.locks._run_with_handler_lock(eventbus, event, self):  # pyright: ignore[reportPrivateUsage]
-                if self.status in ('error', 'completed'):
+                if not _core.start_handler(self):
                     return self.result
-                self.update(status='started')
                 event._mark_started(self.started_at)  # pyright: ignore[reportPrivateUsage]
                 await eventbus.on_event_result_change(event, self, EventStatus.STARTED)
                 if notify_event_started:
