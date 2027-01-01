@@ -1462,7 +1462,7 @@ export class BaseEvent {
       const removed = bus.removeEventFromPendingQueue(original)
 
       if (removed > 0 && !bus.isEventInFlightOrQueued(original.event_id)) {
-        original.event_pending_bus_count = Math.max(0, original.event_pending_bus_count - 1)
+        original.event_pending_bus_count = core.abxbus_settle_buses(original.event_pending_bus_count, 1)
       }
 
       if (updated || removed > 0) {
@@ -1776,15 +1776,10 @@ export class BaseEvent {
   _markCompleted(force: boolean = true, notify_parents: boolean = true): void {
     const original = this._event_original ?? this
     const was_completed = original.event_status === 'completed'
-    const completion_marked = original._shouldSkipHandlerExecution()
-    if (!force && !completion_marked) {
-      if (original.event_pending_bus_count > 0) {
-        return
-      }
-      if (!original._areAllChildrenComplete()) {
-        return
-      }
-    }
+    const forced = force || original._shouldSkipHandlerExecution()
+    const pending = original.event_pending_bus_count > 0
+    const blocked = !forced && !pending && !original._areAllChildrenComplete()
+    if (!core.abxbus_completion_ready(forced, pending, blocked)) return
     original.event_status = 'completed'
     original.event_completed_at = original.event_completed_at ?? monotonicDatetime()
     original.event_started_at = original.event_started_at ?? original.event_completed_at

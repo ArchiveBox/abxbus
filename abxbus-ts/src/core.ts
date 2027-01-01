@@ -13,7 +13,10 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   memory: WebAssembly.Memory
   abxbus_event_id: (size: number) => number
   abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
+  abxbus_settle_buses: (pending: number, settled: number) => number
+  abxbus_completion_ready: (force: boolean, pending: boolean, blocked: boolean) => number
   abxbus_track_ttl: (id: number, deadline: number) => void
+  abxbus_has_deadlines: (id: number) => number
   abxbus_untrack_ttl: (id: number) => void
   abxbus_clear_ttl: (id: number) => void
   abxbus_pop_due: (id: number, now: number) => number

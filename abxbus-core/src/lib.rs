@@ -198,6 +198,119 @@ mod _core {
     }
 
     #[pyfunction]
+    fn settle_buses(pending: usize, settled: usize) -> usize {
+        abxbus::dispatch::abxbus_settle_buses(pending, settled)
+    }
+
+    #[pyfunction]
+    fn complete_event_tree<'py>(
+        root: &Bound<'py, PyAny>,
+        bus: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        // Cancellation changes child results after the first completion check.
+        // Visit descendants first without recursing through the Python stack.
+        let py = root.py();
+        let mut completed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![(root.clone(), false)];
+        while let Some((event, visited)) = pending.pop() {
+            if !visited {
+                if !seen.insert(event.getattr("event_id")?.extract::<String>()?) {
+                    continue;
+                }
+                let children = event.getattr("event_children")?;
+                pending.push((event, true));
+                let start = pending.len();
+                for child in children.try_iter()? {
+                    pending.push((child?, false));
+                }
+                pending[start..].reverse();
+                continue;
+            }
+            // Only the root may ignore this bus's in-flight marker. A queued
+            // child still has to be picked up by its own runner.
+            let current = event.is(root).then_some(bus);
+            if event
+                .call_method1(pyo3::intern!(py, "_mark_completed"), (current,))?
+                .is_truthy()?
+            {
+                bus.call_method1("_mark_event_complete_on_all_buses", (&event,))?;
+                completed.push(event);
+            }
+        }
+        Ok(completed)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (event, bus, completed))]
+    fn mark_completed(
+        event: &Bound<'_, PyAny>,
+        bus: Option<&Bound<'_, PyAny>>,
+        completed: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let py = event.py();
+        let was_complete = event
+            .getattr(pyo3::intern!(py, "event_status"))?
+            .eq(completed)?;
+        let previous = event.getattr(pyo3::intern!(py, "event_completed_at"))?;
+        let signal = event.getattr(pyo3::intern!(py, "_event_completed_signal"))?;
+        let forced = was_complete || !previous.is_none();
+        let signalled =
+            !forced && !signal.is_none() && signal.call_method0("is_set")?.is_truthy()?;
+        let mut latest = previous;
+        if !forced && !signalled {
+            // Read the live result objects in one pass. In particular, a
+            // first-result waiter never turns a pending result into success.
+            let results = event.getattr(pyo3::intern!(py, "event_results"))?;
+            for (_, result) in results.cast::<pyo3::types::PyDict>()?.iter() {
+                let status = result.getattr(pyo3::intern!(py, "status"))?;
+                if !status.eq(pyo3::intern!(py, "completed"))?
+                    && !status.eq(pyo3::intern!(py, "error"))?
+                {
+                    return Ok(false);
+                }
+                let stamp = result.getattr(pyo3::intern!(py, "completed_at"))?;
+                if !stamp.is_none() && (latest.is_none() || stamp.gt(&latest)?) {
+                    latest = stamp;
+                }
+            }
+            let queued = event
+                .call_method1(pyo3::intern!(py, "_is_queued_on_any_bus"), (bus,))?
+                .is_truthy()?;
+            let blocked = !queued
+                && !event
+                    .call_method0(pyo3::intern!(py, "_are_all_children_complete"))?
+                    .is_truthy()?;
+            if !abxbus::dispatch::abxbus_completion_ready(false, queued, blocked) {
+                return Ok(false);
+            }
+        }
+        if latest.is_none() {
+            latest = monotonic_datetime()?.into_pyobject(py)?.into_any();
+        }
+        event.setattr(pyo3::intern!(py, "event_completed_at"), &latest)?;
+        if event
+            .getattr(pyo3::intern!(py, "event_started_at"))?
+            .is_none()
+        {
+            event.setattr(pyo3::intern!(py, "event_started_at"), &latest)?;
+        }
+        event.setattr(pyo3::intern!(py, "event_status"), completed)?;
+        event.setattr(pyo3::intern!(py, "_event_is_complete_flag"), true)?;
+        if !signal.is_none() && !signalled {
+            signal.call_method0("set")?;
+        }
+        let changed = event.getattr(pyo3::intern!(py, "_event_results_changed_signal"))?;
+        if !changed.is_none() {
+            changed.call_method0("set")?;
+        }
+        if !signalled {
+            event.setattr(pyo3::intern!(py, "_event_dispatch_context"), py.None())?;
+        }
+        Ok(!was_complete)
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (event, default, global_lock, bus_lock))]
     fn event_lock(
         event: Option<&str>,

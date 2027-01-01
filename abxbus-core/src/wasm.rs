@@ -341,6 +341,11 @@ pub extern "C" fn abxbus_active_clear(id: u32) {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_has_deadlines(id: u32) -> bool {
+    MANAGERS.with_borrow(|(_, entries)| !entries[&id].deadlines.is_empty())
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_track_ttl(id: u32, deadline: f64) {
     MANAGERS.with_borrow_mut(|(_, entries)| {
         EVENT_ID.with_borrow(|key| {

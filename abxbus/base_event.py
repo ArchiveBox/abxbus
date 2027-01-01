@@ -1824,87 +1824,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         result = self._coerce_typed_result_value(event_result.result)
         return include(result, event_result)
 
-    def _mark_completed(self, current_bus: 'EventBus | None' = None) -> None:
-        """Check if all handlers are done and signal completion"""
-        # Completion also releases first-result waiters when no handler produced
-        # an included result (including events with no handlers at all).
-        completed_signal = self._event_completed_signal
-        if self._should_skip_handler_execution():
-            self.event_completed_at = self.event_completed_at or monotonic_datetime()
-            if self.event_started_at is None:
-                self.event_started_at = self.event_completed_at
-            self.event_status = EventStatus.COMPLETED
-            self._event_is_complete_flag = True
-            if completed_signal is not None:
-                completed_signal.set()
-            if self._event_results_changed_signal is not None:
-                self._event_results_changed_signal.set()
-            self._event_dispatch_context = None
-            return
-
-        if completed_signal is not None and completed_signal.is_set():
-            self._event_is_complete_flag = True
-            if self.event_completed_at is None:
-                self.event_completed_at = monotonic_datetime()
-            if self.event_started_at is None:
-                self.event_started_at = self.event_completed_at
-            self.event_status = EventStatus.COMPLETED
-            if self._event_results_changed_signal is not None:
-                self._event_results_changed_signal.set()
-            return
-
-        # If there are no results at all, the event is complete.
-        if not self.event_results:
-            # Even with no local handlers, forwarded copies may still be queued elsewhere.
-            if self._is_queued_on_any_bus(ignore_bus=current_bus):
-                return
-            if not self._are_all_children_complete():
-                return
-            self.event_completed_at = self.event_completed_at or monotonic_datetime()
-            if self.event_started_at is None:
-                self.event_started_at = self.event_completed_at
-            self._event_is_complete_flag = True
-            self.event_status = EventStatus.COMPLETED
-            if completed_signal is not None:
-                completed_signal.set()
-            if self._event_results_changed_signal is not None:
-                self._event_results_changed_signal.set()
-            self._event_dispatch_context = None
-            return
-
-        # Check if all handler results are done.
-        for result in self.event_results.values():
-            if result.status not in ('completed', 'error'):
-                return
-
-        # Forwarded events may still be waiting in another bus queue.
-        # Don't mark complete until all queue copies have been consumed.
-        if self._is_queued_on_any_bus(ignore_bus=current_bus):
-            return
-
-        # Recursively check if all child events are also complete
-        if not self._are_all_children_complete():
-            return
-
-        # All handlers and all child events are done.
-        latest_completed: str | None = None
-        for result in self.event_results.values():
-            completed_at = result.completed_at
-            if completed_at is None:
-                continue
-            if latest_completed is None or completed_at > latest_completed:
-                latest_completed = completed_at
-        self.event_completed_at = latest_completed or self.event_completed_at or monotonic_datetime()
-        if self.event_started_at is None:
-            self.event_started_at = self.event_completed_at
-        self._event_is_complete_flag = True
-        self.event_status = EventStatus.COMPLETED
-        if completed_signal is not None:
-            completed_signal.set()
-        if self._event_results_changed_signal is not None:
-            self._event_results_changed_signal.set()
-        # Clear dispatch context to avoid memory leaks (it holds references to ContextVars)
-        self._event_dispatch_context = None
+    def _mark_completed(self, current_bus: 'EventBus | None' = None) -> bool:
+        return _core.mark_completed(self, current_bus, EventStatus.COMPLETED)
 
     def _reset_for_dispatch(
         self,

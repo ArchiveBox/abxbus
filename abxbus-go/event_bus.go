@@ -629,7 +629,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 				b.EventHistory.AddEvent(original_event)
 				b.resolveFindWaitersLocked(original_event)
 				b.mu.Unlock()
-				settleSkippedHandlerExecution(original_event, 0)
+				settleEventProcessing(original_event, 0)
 				b.trimEventHistory(true)
 			}
 			return original_event
@@ -649,7 +649,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		b.mu.Unlock()
 		b.trimEventHistory(true)
 		b.notifyEventChange(original_event, "pending")
-		settleSkippedHandlerExecution(original_event, 1)
+		settleEventProcessing(original_event, 1)
 		return original_event
 	}
 	b.pendingEventQueue.push(original_event)
@@ -749,10 +749,6 @@ func (b *EventBus) earliestTTLDeadline(event *BaseEvent) *float64 {
 		results = append(results, result)
 	}
 	event.mu.Unlock()
-	completedAt, err := time.Parse(time.RFC3339Nano, completedAtValue)
-	if err != nil {
-		return nil
-	}
 	best := (*float64)(nil)
 	if bestTTL != nil && *bestTTL >= 0 {
 		value := *bestTTL
@@ -781,6 +777,10 @@ func (b *EventBus) earliestTTLDeadline(event *BaseEvent) *float64 {
 		}
 	}
 	if best == nil {
+		return nil
+	}
+	completedAt, err := time.Parse(time.RFC3339Nano, completedAtValue)
+	if err != nil {
 		return nil
 	}
 	if *best == 0 {
@@ -1135,22 +1135,15 @@ func settleSkippedActiveBuses(event *BaseEvent, skipped int) {
 	if skipped <= 0 || eventHasRunningResults(event) || eventQueuedOrInFlightAcrossBuses(event) {
 		return
 	}
-	settleSkippedHandlerExecution(event, skipped)
+	settleEventProcessing(event, skipped)
 }
 
-func settleSkippedHandlerExecution(event *BaseEvent, pendingBusCountDecrement int) {
-	// Events that skip handler execution still use the normal completion
-	// lifecycle. The decrement is 1 only for a bus that just accepted this
-	// event; already-in-path re-dispatches only refresh completion state
-	// without changing pending counts.
+func settleEventProcessing(event *BaseEvent, pendingBusCountDecrement int) {
+	// Active and skipped copies settle the same acceptance. A redispatch
+	// already in the event path only refreshes completion state.
 	event.mu.Lock()
-	if pendingBusCountDecrement > 0 {
-		event.EventPendingBusCount -= pendingBusCountDecrement
-		if event.EventPendingBusCount < 0 {
-			event.EventPendingBusCount = 0
-		}
-	}
-	eventDone := event.EventPendingBusCount == 0
+	event.EventPendingBusCount = int(dispatchCall("abxbus_settle_buses", uint64(max(0, event.EventPendingBusCount)), uint64(pendingBusCountDecrement)))
+	eventDone := dispatchCall("abxbus_completion_ready", 0, flag(event.EventPendingBusCount > 0), 0) != 0
 	event.mu.Unlock()
 	if eventDone {
 		completeEventAcrossBuses(event)
@@ -1178,7 +1171,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 		// its processing slot but must not emit a second "started" lifecycle or run
 		// handlers; completion still flows through the shared skipped-handler path.
 		signalFirstHandlerStarted()
-		settleSkippedHandlerExecution(event, 1)
+		settleEventProcessing(event, 1)
 		return nil
 	}
 	if b.eventHasLocalActiveResults(event) {
@@ -1322,16 +1315,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 			}
 		}
 	}
-	event.mu.Lock()
-	event.EventPendingBusCount--
-	if event.EventPendingBusCount < 0 {
-		event.EventPendingBusCount = 0
-	}
-	eventDone := event.EventPendingBusCount == 0
-	event.mu.Unlock()
-	if eventDone {
-		completeEventAcrossBuses(event)
-	}
+	settleEventProcessing(event, 1)
 	b.startRunloop()
 	return nil
 }

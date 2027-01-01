@@ -195,6 +195,9 @@ func dispatchCall(name string, args ...uint64) int32 {
 func (l *LockManager) eventCall(name, id string, args ...uint64) uint64 {
 	wasmMemory.Lock()
 	defer wasmMemory.Unlock()
+	if name == "abxbus_untrack_ttl" && lockCall("abxbus_has_deadlines", l.id) == 0 {
+		return 0
+	}
 	addr := lockCall("abxbus_event_id", uint64(len(id)))
 	if !dispatchMemory.WriteString(uint32(addr), id) {
 		panic("invalid event id buffer")

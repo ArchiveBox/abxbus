@@ -54,6 +54,10 @@ pub struct TTLDeadlines {
 }
 
 impl TTLDeadlines {
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub fn cancel(&mut self, id: &[u8]) {
         if let Some(key) = self.by_id.remove(id) {
             self.queue.remove(&key);
@@ -137,6 +141,20 @@ pub fn bypass_event_lock(initiating_bus: bool, shared_lock: bool) -> bool {
 // owns completion even if a second now() is requested.
 pub fn claim_event(available: bool, reentrant: bool, running: bool) -> bool {
     !running && (available || reentrant)
+}
+
+// A forwarded copy settles only its own acceptance. Already-in-path
+// redispatches settle zero copies and cancellation can settle several.
+#[no_mangle]
+pub extern "C" fn abxbus_settle_buses(pending: usize, settled: usize) -> usize {
+    pending.saturating_sub(settled)
+}
+
+// A timeout can force completion before a host callback returns. Ordinary
+// completion must wait for every bus, result and blocking child.
+#[no_mangle]
+pub extern "C" fn abxbus_completion_ready(force: bool, pending: bool, blocked: bool) -> bool {
+    force || !(pending || blocked)
 }
 
 // Python and JS observe assignments to live handler TTLs. A change can

@@ -2382,7 +2382,6 @@ impl EventBus {
 
     fn earliest_ttl_deadline(&self, event: &Arc<BaseEvent>) -> Option<f64> {
         let inner = event.inner.lock();
-        let completed_at = Self::completed_at_epoch_seconds(&inner)?;
         let mut best_ttl = self.resolve_event_ttl(&inner).filter(|ttl| *ttl >= 0.0);
         for result in inner.event_results.values() {
             if result.handler.eventbus_id != self.id {
@@ -2397,6 +2396,7 @@ impl EventBus {
             best_ttl = Some(best_ttl.map_or(result_ttl, |best| best.min(result_ttl)));
         }
         let best_ttl = best_ttl?;
+        let completed_at = Self::completed_at_epoch_seconds(&inner)?;
         if best_ttl == 0.0 {
             return Some(0.0);
         }
@@ -3350,8 +3350,13 @@ impl EventBus {
 
         let should_complete = {
             let mut inner = event.inner.lock();
-            inner.event_pending_bus_count = inner.event_pending_bus_count.saturating_sub(1);
-            let done = inner.event_pending_bus_count == 0;
+            inner.event_pending_bus_count =
+                crate::dispatch::abxbus_settle_buses(inner.event_pending_bus_count, 1);
+            let done = crate::dispatch::abxbus_completion_ready(
+                false,
+                inner.event_pending_bus_count != 0,
+                false,
+            );
             if done && inner.event_status != EventStatus::Completed {
                 inner.event_completed_at = Some(now_iso());
             }
@@ -3397,10 +3402,15 @@ impl EventBus {
         // without changing pending counts.
         let should_complete = {
             let mut inner = event.inner.lock();
-            inner.event_pending_bus_count = inner
-                .event_pending_bus_count
-                .saturating_sub(pending_bus_count_decrement);
-            inner.event_pending_bus_count == 0
+            inner.event_pending_bus_count = crate::dispatch::abxbus_settle_buses(
+                inner.event_pending_bus_count,
+                pending_bus_count_decrement,
+            );
+            crate::dispatch::abxbus_completion_ready(
+                false,
+                inner.event_pending_bus_count != 0,
+                false,
+            )
         };
         // No handler ran, but the event still becomes completed through the
         // same mark-completed path once every accepted bus slot has settled.

@@ -201,6 +201,7 @@ export class LockManager {
   readonly _inFlight = new InFlightEventIDs(this.owner)
 
   _trackTTL(event_id: string, deadline: number | null): void {
+    if (deadline === null && !core.abxbus_has_deadlines(this.id)) return
     transferEventID(event_id)
     if (deadline === null) core.abxbus_untrack_ttl(this.id)
     else core.abxbus_track_ttl(this.id, deadline)

@@ -318,20 +318,20 @@ export class EventBus {
     }
   }
 
-  async onEventChange(event: BaseEvent, status: 'pending' | 'started' | 'completed'): Promise<void> {
-    await this._onEventChange(event, status)
+  onEventChange(event: BaseEvent, status: 'pending' | 'started' | 'completed'): Promise<void> {
+    return this._onEventChange(event, status)
   }
 
-  async onEventResultChange(event: BaseEvent, result: EventResult, status: 'pending' | 'started' | 'completed'): Promise<void> {
-    await this._onEventResultChange(event, result, status)
+  onEventResultChange(event: BaseEvent, result: EventResult, status: 'pending' | 'started' | 'completed'): Promise<void> {
+    return this._onEventResultChange(event, result, status)
   }
 
-  private async _onEventChange(event: BaseEvent, status: 'pending' | 'started' | 'completed'): Promise<void> {
-    await this._runMiddlewareHook('onEventChange', [this, event, status])
+  private _onEventChange(event: BaseEvent, status: 'pending' | 'started' | 'completed'): Promise<void> {
+    return this._runMiddlewareHook('onEventChange', [this, event, status])
   }
 
-  private async _onEventResultChange(event: BaseEvent, result: EventResult, status: 'pending' | 'started' | 'completed'): Promise<void> {
-    await this._runMiddlewareHook('onEventResultChange', [this, event, result, status])
+  private _onEventResultChange(event: BaseEvent, result: EventResult, status: 'pending' | 'started' | 'completed'): Promise<void> {
+    return this._runMiddlewareHook('onEventResultChange', [this, event, result, status])
   }
 
   private async _onBusHandlersChange(handler: EventHandler, registered: boolean): Promise<void> {
@@ -377,7 +377,7 @@ export class EventBus {
       result._markError(cancelled_error)
     }
 
-    event.event_pending_bus_count = Math.max(0, event.event_pending_bus_count - 1)
+    event.event_pending_bus_count = core.abxbus_settle_buses(event.event_pending_bus_count, 1)
     event._markCompleted()
     this._trackCompletedEventTTLDeadlinesAcrossBuses(event)
   }
@@ -492,10 +492,6 @@ export class EventBus {
   }
 
   private _earliestTTLDeadline(event: BaseEvent): number | null {
-    const completed_at = this._completedEventDeadlineBaseMs(event)
-    if (completed_at === null) {
-      return null
-    }
     let best_ttl = this._resolveEventTTL(event)
     if (best_ttl !== null && best_ttl < 0) {
       best_ttl = null
@@ -513,6 +509,8 @@ export class EventBus {
     if (best_ttl === null) {
       return null
     }
+    const completed_at = this._completedEventDeadlineBaseMs(event)
+    if (completed_at === null) return null
     if (best_ttl === 0) {
       return 0
     }
@@ -599,7 +597,7 @@ export class EventBus {
     // lifecycle so event_path, waiters, parent checks, pending counts, and
     // per-bus TTL pruning stay predictable.
     if (pending_bus_count_decrement > 0) {
-      event.event_pending_bus_count = Math.max(0, event.event_pending_bus_count - pending_bus_count_decrement)
+      event.event_pending_bus_count = core.abxbus_settle_buses(event.event_pending_bus_count, pending_bus_count_decrement)
     }
     if (event.event_pending_bus_count === 0) {
       event._markCompleted(false)

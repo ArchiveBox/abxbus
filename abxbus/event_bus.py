@@ -2013,7 +2013,7 @@ class EventBus:
             if event.event_parent_id:
                 await self._propagate_parent_completion(event)
             return
-        newly_completed_events = self._complete_event_tree_if_ready(event)
+        newly_completed_events = _core.complete_event_tree(event, self)
         for completed_event in newly_completed_events:
             await self.on_event_change(completed_event, EventStatus.COMPLETED)
         await self._propagate_parent_completion(event)
@@ -2023,52 +2023,15 @@ class EventBus:
         # lifecycle so event_path, waiters, parent checks, pending counts, and
         # per-bus TTL pruning stay predictable.
         if pending_bus_count_decrement:
-            event.event_pending_bus_count = max(0, event.event_pending_bus_count - pending_bus_count_decrement)
+            event.event_pending_bus_count = _core.settle_buses(event.event_pending_bus_count, pending_bus_count_decrement)
         if event.event_pending_bus_count:
             return
-        newly_completed_events = self._complete_event_tree_if_ready(event)
+        newly_completed_events = _core.complete_event_tree(event, self)
         if event.event_status == EventStatus.COMPLETED and event.event_id in self.event_history:
             self._track_event_ttl_deadline(event)
         for completed_event in newly_completed_events:
             task = asyncio.create_task(self.on_event_change(completed_event, EventStatus.COMPLETED))
             self._schedule_middleware_task(task)
-
-    def _complete_event_tree_if_ready(self, event: BaseEvent[Any]) -> list[BaseEvent[Any]]:
-        return self._mark_event_tree_complete_if_ready(event)
-
-    def _mark_event_tree_complete_if_ready(self, root_event: BaseEvent[Any]) -> list[BaseEvent[Any]]:
-        """
-        Re-check completion for `root_event` and descendants in post-order.
-
-        Timeout/cancellation paths can update child result statuses after an
-        earlier completion check. Running this post-order pass ensures children
-        are marked complete before their parents are re-evaluated.
-        """
-        newly_completed: list[BaseEvent[Any]] = []
-        visited_event_ids: set[str] = set()
-        pending = [(root_event, False)]
-        while pending:
-            event, children_visited = pending.pop()
-            if not children_visited:
-                if event.event_id in visited_event_ids:
-                    continue
-                visited_event_ids.add(event.event_id)
-                pending.append((event, True))
-                pending.extend((child, False) for child in reversed(event.event_children))
-                continue
-
-            was_complete = event.event_status == EventStatus.COMPLETED
-            # Only the root event may still appear "in-flight" on this bus during finalization.
-            # Descendants are not currently being processed in this frame, so they must consider
-            # queues on this bus too (otherwise queued children can be marked complete too early).
-            current_bus = self if event.event_id == root_event.event_id else None
-            event._mark_completed(current_bus=current_bus)  # pyright: ignore[reportPrivateUsage]
-            just_completed = (not was_complete) and event.event_status == EventStatus.COMPLETED
-            if just_completed:
-                self._mark_event_complete_on_all_buses(event)
-                newly_completed.append(event)
-
-        return newly_completed
 
     async def step(
         self, event: 'BaseEvent[Any] | None' = None, timeout: float | None = None, wait_for_timeout: float = 0.1
@@ -2169,10 +2132,7 @@ class EventBus:
         return event
 
     async def _mark_event_complete_if_ready(self, event: BaseEvent[Any]) -> None:
-        was_complete = event.event_status == EventStatus.COMPLETED
-        event._mark_completed(current_bus=self)  # pyright: ignore[reportPrivateUsage]
-        just_completed = (not was_complete) and event.event_status == EventStatus.COMPLETED
-        if just_completed:
+        if event._mark_completed(current_bus=self):  # pyright: ignore[reportPrivateUsage]
             self._mark_event_complete_on_all_buses(event)
             await self.on_event_change(event, EventStatus.COMPLETED)
 
@@ -2194,11 +2154,11 @@ class EventBus:
             if not parent_event:
                 break
 
-            was_complete = parent_event.event_status == EventStatus.COMPLETED
-            if not was_complete:
-                parent_event._mark_completed(current_bus=parent_bus)  # pyright: ignore[reportPrivateUsage]
-            just_completed = (not was_complete) and parent_event.event_status == EventStatus.COMPLETED
-            if parent_bus and just_completed:
+            if (
+                parent_bus
+                and parent_event.event_status != EventStatus.COMPLETED
+                and parent_event._mark_completed(current_bus=parent_bus)  # pyright: ignore[reportPrivateUsage]
+            ):
                 self._mark_event_complete_on_all_buses(parent_event)
                 await parent_bus.on_event_change(parent_event, EventStatus.COMPLETED)
 
@@ -2246,9 +2206,6 @@ class EventBus:
         return event.event_result_ttl if event.event_result_ttl is not None else self.event_result_ttl
 
     def _earliest_ttl_deadline(self, event: BaseEvent[Any]) -> float | None:
-        completed_at = self._event_completed_epoch_seconds(event)
-        if completed_at is None:
-            return None
         best_ttl = self._resolve_event_ttl(event)
         if best_ttl is not None and best_ttl < 0:
             best_ttl = None
@@ -2260,6 +2217,11 @@ class EventBus:
                 continue
             best_ttl = result_ttl if best_ttl is None else min(best_ttl, result_ttl)
         if best_ttl is None:
+            return None
+        # Most buses have no expiry policy. Only parse a timestamp when
+        # something in this event actually needs a deadline.
+        completed_at = self._event_completed_epoch_seconds(event)
+        if completed_at is None:
             return None
         if best_ttl == 0:
             return 0.0
