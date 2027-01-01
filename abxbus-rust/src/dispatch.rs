@@ -183,6 +183,57 @@ pub extern "C" fn abxbus_monotonic_ns(epoch_ns: u64) -> u64 {
     }
 }
 
+// Fixed-width UTC output for the native and standalone WASM builds. Do
+// the civil-date calculation once, without constructing a host Date or
+// converting a fractional second through floating point.
+pub fn format_epoch_ns(ns: u64) -> [u8; 30] {
+    let seconds = ns / 1_000_000_000;
+    // Count March-based years so February's variable length falls at
+    // the end of a year. Gregorian 400-year eras contain 146097 days.
+    let days = (seconds / 86400) as u32 + 719468;
+    let era = days / 146097;
+    let day = days % 146097;
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let ordinal = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * ordinal + 2) / 153;
+    let date = ordinal - (153 * month + 2) / 5 + 1;
+    let year = year + era * 400 + u32::from(month >= 10);
+    let month = if month >= 10 { month - 9 } else { month + 3 };
+    let time = (seconds % 86400) as u32;
+    let mut out = *b"0000-00-00T00:00:00.000000000Z";
+    fn pair(buf: &mut [u8; 30], i: usize, n: u32) {
+        buf[i] = b'0' + (n / 10) as u8;
+        buf[i + 1] = b'0' + (n % 10) as u8;
+    }
+    pair(&mut out, 0, year / 100);
+    pair(&mut out, 2, year % 100);
+    pair(&mut out, 5, month);
+    pair(&mut out, 8, date);
+    pair(&mut out, 11, time / 3600);
+    pair(&mut out, 14, time / 60 % 60);
+    pair(&mut out, 17, time % 60);
+    let mut fraction = (ns % 1_000_000_000) as u32;
+    for digit in out[20..29].iter_mut().rev() {
+        *digit += (fraction % 10) as u8;
+        fraction /= 10;
+    }
+    out
+}
+
+#[cfg(all(test, not(abxbus_dispatch)))]
+#[test]
+fn epoch_ns_matches_chrono() {
+    // Cover every day through the supported years, including 2000's
+    // leap day and the missing leap days in 2100, 2200 and 2300.
+    for day in 0..193_580_u64 {
+        let ns = day * 86_400_000_000_000 + 86_399_012_345_678;
+        let expected = chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64, 12_345_678)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        assert_eq!(format_epoch_ns(ns).as_slice(), expected.as_bytes());
+    }
+}
+
 // Exact output shape of now_iso. A valid canonical timestamp can pass
 // through unchanged; offsets, rollover and other precisions still need
 // the host parser and its original normalization/error semantics.

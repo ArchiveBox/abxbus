@@ -316,6 +316,19 @@ pub extern "C" fn abxbus_trim_history(limit: usize) -> usize {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_now_iso(epoch_ns: u64) -> *const u8 {
+    // A synchronous caller copies these bytes before the next WASM call.
+    // Do not overwrite the event ID transfer buffer used by dispatch.
+    thread_local! {
+        static STAMP: std::cell::RefCell<[u8; 30]> = const { std::cell::RefCell::new([0; 30]) };
+    }
+    STAMP.with_borrow_mut(|buf| {
+        *buf = dispatch::format_epoch_ns(dispatch::abxbus_monotonic_ns(epoch_ns));
+        buf.as_ptr()
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_canonical_utc() -> bool {
     EVENT_ID.with_borrow(|value| dispatch::canonical_utc(value))
 }

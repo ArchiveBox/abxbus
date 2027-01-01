@@ -27,9 +27,14 @@ func monotonicDatetime(isoString ...string) string {
 	}
 	epoch := monotonic_anchor.UnixNano() + time.Since(monotonic_anchor).Nanoseconds()
 	wasmMemory.Lock()
-	ns := lockCall("abxbus_monotonic_ns", uint64(epoch))
+	addr := lockCall("abxbus_now_iso", uint64(epoch))
+	buf, ok := dispatchMemory.Read(uint32(addr), 30)
+	stamp := string(buf)
 	wasmMemory.Unlock()
-	return time.Unix(0, int64(ns)).UTC().Format(fixedRFC3339Nano)
+	if !ok {
+		panic("invalid timestamp address")
+	}
+	return stamp
 }
 
 func ptr[T any](v T) *T { return &v }

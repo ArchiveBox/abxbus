@@ -31,9 +31,7 @@ pub fn now_iso() -> String {
     });
     let epoch_ns = (ANCHOR.1 + ANCHOR.0.elapsed()).as_nanos() as u64;
     let ns = crate::dispatch::abxbus_monotonic_ns(epoch_ns);
-    chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
-        .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    String::from_utf8(crate::dispatch::format_epoch_ns(ns).to_vec()).unwrap()
 }
 
 #[derive(Clone, Serialize, Deserialize)]

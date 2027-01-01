@@ -4,7 +4,7 @@ import { wasm } from './dispatch_wasm.js'
 // does not depend on I/O. Hosts only access the event ID transfer buffer.
 const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
-  abxbus_monotonic_ns: (epoch_ns: bigint) => bigint
+  abxbus_now_iso: (epoch_ns: bigint) => number
   abxbus_canonical_utc: () => number
   abxbus_history: (size: number) => number
   abxbus_trim_history: (limit: number) => number
