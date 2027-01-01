@@ -16,6 +16,7 @@ import { monotonicDatetime } from './helpers.js'
 
 // More precise than event.event_status, includes separate 'error' state for handlers that throw errors during execution
 export type EventResultStatus = 'pending' | 'started' | 'completed' | 'error'
+const resultStatuses = ['pending', 'started', 'completed', 'error'] as const
 
 export const EventResultJSONSchema = z
   .object({
@@ -244,13 +245,11 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     params: { status?: EventResultStatus; result?: EventResultType<TEvent> | BaseEvent | undefined; error?: unknown },
     publish: boolean
   ): this {
-    const has_status = 'status' in params
     const has_result = 'result' in params
-    const has_error = 'error' in params
+    let has_error = 'error' in params
 
     if (has_result) {
       const raw_result = params.result
-      this.status = 'completed'
       if (
         this.event.event_result_type &&
         raw_result !== undefined &&
@@ -267,28 +266,25 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
           )
           this.error = error
           this.result = undefined
-          this.status = 'error'
+          has_error = true
         }
       } else {
         this.result = raw_result as EventResultType<TEvent> | undefined
       }
     }
 
-    if (has_error) {
-      this.error = params.error
-      this.status = 'error'
-    }
-
-    if (has_status && params.status !== undefined) {
-      this.status = params.status
-    }
-
-    if (this.status !== 'pending' && this.started_at === null) {
-      this.started_at = monotonicDatetime()
-    }
-    if ((this.status === 'completed' || this.status === 'error') && this.completed_at === null) {
-      this.completed_at = monotonicDatetime()
-    }
+    if ('error' in params) this.error = params.error
+    // Rust owns partial updates and decides which timestamps to issue.
+    // No user values or schema objects need to enter WASM.
+    const fields = (has_result ? 1 : 0) | (has_error ? 2 : 0) | (this.started_at !== null ? 4 : 0) | (this.completed_at !== null ? 8 : 0)
+    const next = core.abxbus_update_result(
+      resultStatuses.indexOf(this.status),
+      params.status === undefined ? -1 : resultStatuses.indexOf(params.status),
+      fields
+    )
+    this.status = resultStatuses[next & 3]!
+    if (next & 4) this.started_at = monotonicDatetime()
+    if (next & 8) this.completed_at = monotonicDatetime()
     if (publish && this.status === 'completed') {
       this.event._notifyResultReady(this)
     }

@@ -433,35 +433,56 @@ mod _core {
         let value = pyo3::intern!(py, "result");
         let error = pyo3::intern!(py, "error");
         let status = pyo3::intern!(py, "status");
-        let completed = pyo3::intern!(py, "completed");
+        use abxbus::event_result::EventResultStatus::*;
+        let start = pyo3::intern!(py, "started_at");
+        let end = pyo3::intern!(py, "completed_at");
+        let states = [
+            pyo3::intern!(py, "pending"),
+            pyo3::intern!(py, "started"),
+            pyo3::intern!(py, "completed"),
+            error,
+        ];
+        let decode = |state: &Bound<'_, PyAny>| -> PyResult<_> {
+            for code in [Pending, Started, Completed, Error] {
+                if state.eq(states[code as usize])? {
+                    return Ok(code);
+                }
+            }
+            Err(pyo3::exceptions::PyAssertionError::new_err(
+                "Invalid status",
+            ))
+        };
         let supplied = fields.get_item(value)?;
+        let cause = fields.get_item(error)?;
+        let current = result.getattr(status)?;
+        let explicit = fields.get_item(status)?;
+        let next = abxbus::dispatch::update_result(
+            decode(&current)?,
+            explicit.as_ref().map(decode).transpose()?,
+            supplied.is_some(),
+            cause.is_some(),
+            result.getattr(start)?.is_truthy()?,
+            result.getattr(end)?.is_truthy()?,
+        );
         if let Some(item) = &supplied {
             result.setattr(value, item)?;
-            result.setattr(status, completed)?;
         }
-        if let Some(cause) = fields.get_item(error)? {
+        if let Some(cause) = cause {
             result.setattr(error, cause)?;
-            result.setattr(status, error)?;
         }
-        // An explicit status takes precedence even for a partial result.
-        // Publish the value before waking event-level first-result waiters.
-        if let Some(state) = fields.get_item(status)? {
-            result.setattr(status, state)?;
+        if let Some(explicit) = explicit {
+            result.setattr(status, explicit)?;
+        } else if !current.eq(states[next.status as usize])? {
+            result.setattr(status, states[next.status as usize])?;
         }
-        let state = result.getattr(status)?;
-        if state.eq(pyo3::intern!(py, "pending"))? {
-            return Ok(());
-        }
-        let start = pyo3::intern!(py, "started_at");
-        if !result.getattr(start)?.is_truthy()? {
+        if next.start {
             result.setattr(start, monotonic_datetime()?)?;
         }
-        let success = state.eq(completed)?;
-        if !success && !state.eq(error)? {
+        let success = next.status == Completed;
+        if !success && next.status != Error {
             return Ok(());
         }
-        let end = pyo3::intern!(py, "completed_at");
-        if !result.getattr(end)?.is_truthy()? {
+        if next.complete {
             result.setattr(end, monotonic_datetime()?)?;
             let signal = result.getattr(pyo3::intern!(py, "_handler_completed_signal"))?;
             if !signal.is_none() {

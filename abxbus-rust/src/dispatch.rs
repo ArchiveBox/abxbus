@@ -2,7 +2,7 @@
 //! crosses this boundary: the host reports the validated outcome of a call.
 //! A first-result *wait* never changes which handlers may run.
 
-use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode};
+use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode, EventResultStatus};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,6 +45,37 @@ impl Runloop {
 
 pub fn matches_pattern(pattern: &[u8], kind: &[u8]) -> bool {
     pattern == b"*" || pattern == kind
+}
+
+pub struct ResultUpdate {
+    pub status: EventResultStatus,
+    pub start: bool,
+    pub complete: bool,
+}
+
+// A supplied value can be null. Only field presence controls the transition;
+// explicit status wins even for partial updates and timestamp reuse.
+pub fn update_result(
+    current: EventResultStatus,
+    status: Option<EventResultStatus>,
+    result: bool,
+    error: bool,
+    started: bool,
+    completed: bool,
+) -> ResultUpdate {
+    use EventResultStatus::*;
+    let status = status.unwrap_or(if error {
+        Error
+    } else if result {
+        Completed
+    } else {
+        current
+    });
+    ResultUpdate {
+        status,
+        start: !started && status != Pending,
+        complete: !completed && matches!(status, Completed | Error),
+    }
 }
 
 // Parent indices refer to a single ordered snapshot of live objects. IDs and

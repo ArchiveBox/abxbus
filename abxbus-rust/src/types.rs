@@ -24,6 +24,20 @@ pub enum EventHandlerConcurrencyMode {
     Parallel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(abxbus_dispatch),
+    derive(Serialize, Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[repr(u8)]
+pub enum EventResultStatus {
+    Pending,
+    Started,
+    Completed,
+    Error,
+}
+
 #[cfg(not(abxbus_dispatch))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

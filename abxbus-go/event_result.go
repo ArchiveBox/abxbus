@@ -3,6 +3,7 @@ package abxbus
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 )
 
@@ -340,40 +341,37 @@ func (r *EventResult) Update(options *EventResultUpdateOptions) *EventResult {
 	}
 
 	hasResult := options.ResultSet || options.Result != nil
+	hasError := options.ErrorSet || options.Error != nil
 	if hasResult {
+		var validationErr error
 		if errValue, ok := options.Result.(error); ok {
-			r.Result = nil
-			r.Error = errValue.Error()
-			r.Status = EventResultError
+			validationErr = errValue
 		} else if r.Event != nil {
-			if err := r.Event.validateResultValue(options.Result); err != nil {
-				r.Result = nil
-				r.Error = err.Error()
-				r.Status = EventResultError
-			} else {
-				r.Result = options.Result
-				r.Status = EventResultCompleted
-			}
+			validationErr = r.Event.validateResultValue(options.Result)
+		}
+		if validationErr != nil {
+			r.Result = nil
+			r.Error = validationErr.Error()
+			hasError = true
 		} else {
 			r.Result = options.Result
-			r.Status = EventResultCompleted
 		}
 	}
 
-	hasError := options.ErrorSet || options.Error != nil
-	if hasError {
+	if options.ErrorSet || options.Error != nil {
 		r.Error = toErrorString(options.Error)
-		r.Status = EventResultError
 	}
 
-	if options.Status != "" {
-		r.Status = options.Status
-	}
-	if r.Status != EventResultPending && r.StartedAt == nil {
+	// Only field presence crosses WASM; the typed result stays in Go.
+	statuses := [...]EventResultStatus{EventResultPending, EventResultStarted, EventResultCompleted, EventResultError}
+	fields := flag(hasResult) | flag(hasError)<<1 | flag(r.StartedAt != nil)<<2 | flag(r.CompletedAt != nil)<<3
+	next := dispatchCall("abxbus_update_result", uint64(slices.Index(statuses[:], r.Status)), uint64(slices.Index(statuses[:], options.Status)), fields)
+	r.Status = statuses[next&3]
+	if next&4 != 0 {
 		now := monotonicDatetime()
 		r.StartedAt = &now
 	}
-	if (r.Status == EventResultCompleted || r.Status == EventResultError) && r.CompletedAt == nil {
+	if next&8 != 0 {
 		now := monotonicDatetime()
 		r.CompletedAt = &now
 		r.once.Do(func() { close(r.done_ch) })

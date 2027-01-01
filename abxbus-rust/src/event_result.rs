@@ -16,14 +16,7 @@ use crate::{
     lock_manager::{LockManager, OwnedRunloopPauseGuard},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventResultStatus {
-    Pending,
-    Started,
-    Completed,
-    Error,
-}
+pub use crate::types::EventResultStatus;
 
 #[derive(Clone)]
 pub struct EventResult {
@@ -222,25 +215,25 @@ impl EventResult {
         result: Option<Option<Value>>,
         error: Option<Option<String>>,
     ) -> &mut Self {
+        let next = crate::dispatch::update_result(
+            self.status,
+            status,
+            result.is_some(),
+            error.is_some(),
+            self.started_at.is_some(),
+            self.completed_at.is_some(),
+        );
         if let Some(result) = result {
             self.result = result;
-            self.status = EventResultStatus::Completed;
         }
         if let Some(error) = error {
             self.error = error;
-            self.status = EventResultStatus::Error;
         }
-        if let Some(status) = status {
-            self.status = status;
-        }
-        if self.status != EventResultStatus::Pending && self.started_at.is_none() {
+        self.status = next.status;
+        if next.start {
             self.started_at = Some(now_iso());
         }
-        if matches!(
-            self.status,
-            EventResultStatus::Completed | EventResultStatus::Error
-        ) && self.completed_at.is_none()
-        {
+        if next.complete {
             self.completed_at = Some(now_iso());
         }
         self

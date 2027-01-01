@@ -13,6 +13,29 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 #[no_mangle]
+pub extern "C" fn abxbus_update_result(current: u32, status: u32, fields: u32) -> u32 {
+    use types::EventResultStatus::*;
+    let decode = |value| match value {
+        0 => Some(Pending),
+        1 => Some(Started),
+        2 => Some(Completed),
+        3 => Some(Error),
+        _ => None,
+    };
+    // Keep the call scalar: no serialization of the host's result or
+    // timestamps, only two status codes and field-presence bits.
+    let next = dispatch::update_result(
+        decode(current).unwrap_or(Pending),
+        decode(status),
+        fields & 1 != 0,
+        fields & 2 != 0,
+        fields & 4 != 0,
+        fields & 8 != 0,
+    );
+    next.status as u32 | ((next.start as u32) << 2) | ((next.complete as u32) << 3)
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_handler_timeout(handler: f64, default: f64, event: f64) -> f64 {
     // Negative values cannot be supplied by callers and encode an absent
     // override without confusing it with an explicit zero.
