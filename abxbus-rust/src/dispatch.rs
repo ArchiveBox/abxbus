@@ -40,6 +40,33 @@ pub fn claim_event(available: bool, reentrant: bool, running: bool) -> bool {
     !running && (available || reentrant)
 }
 
+// Python and JS observe assignments to live handler TTLs. A change can
+// affect multiple histories (forwarding), so each bus consumes it once.
+// Ordinary registration and dispatch never walk the handler registry.
+static TTL_CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn handler_ttl_changed() {
+    TTL_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Default)]
+pub struct TTLBackfillPolicy {
+    changes: u32,
+    event: Option<f64>,
+    result: Option<f64>,
+}
+
+impl TTLBackfillPolicy {
+    pub fn changed(&mut self, event: Option<f64>, result: Option<f64>) -> bool {
+        let changes = TTL_CHANGES.load(std::sync::atomic::Ordering::Relaxed);
+        let changed = self.changes != changes || self.event != event || self.result != result;
+        self.changes = changes;
+        self.event = event;
+        self.result = result;
+        changed
+    }
+}
+
 // Runloop hosts can briefly observe an empty queue between dispatch and
 // a child emit. Require a second idle observation for those waiters.
 #[derive(Default)]

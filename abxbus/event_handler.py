@@ -3,15 +3,14 @@ import inspect
 import os
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, overload, runtime_checkable
 from uuid import NAMESPACE_DNS, UUID, uuid5
-from weakref import ref as weakref
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import TypeVar
 
+from abxbus import _core
 from abxbus.helpers import monotonic_datetime
 
 if TYPE_CHECKING:
@@ -121,8 +120,8 @@ HANDLER_ID_NAMESPACE: UUID = uuid5(NAMESPACE_DNS, 'abxbus-handler')
 
 
 def _format_handler_source_path(path: str, line_no: int | None = None) -> str:
-    normalized = str(Path(path).expanduser().resolve())
-    home = str(Path.home())
+    normalized = _core.handler_source_path(path) or str(Path(path).expanduser().resolve())
+    home = os.path.expanduser('~')
     if normalized == home:
         display = '~'
     elif normalized.startswith(home + os.sep):
@@ -147,33 +146,8 @@ def _defined_class_method_name(target: Callable[..., Any]) -> str | None:
     return None
 
 
-class _HandlerCacheKey:
-    __slots__ = ('handler_ref', 'handler_id', '_hash')
-
-    def __init__(self, handler: Callable[..., Any]) -> None:
-        # Some callables override __eq__ without __hash__ and become unhashable.
-        # Use identity-based hashing for a stable cache key without retaining handlers.
-        self.handler_ref = weakref(handler)
-        self.handler_id = id(handler)
-        self._hash = self.handler_id
-
-    def __hash__(self) -> int:
-        return self._hash
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _HandlerCacheKey):
-            return False
-        if self.handler_id != other.handler_id:
-            return False
-        return self.handler_ref() is other.handler_ref()
-
-
-@lru_cache(maxsize=100)
-def _get_callable_handler_file_path(handler_key: _HandlerCacheKey) -> str | None:
-    """Best-effort, low-overhead source location for a handler callable."""
-    handler = handler_key.handler_ref()
-    if handler is None:
-        return None
+def _get_callable_handler_file_path(handler: Callable[..., Any]) -> str | None:
+    """Best-effort source location for a handler callable."""
     target: Any = handler.__func__ if inspect.ismethod(handler) else handler
     target = inspect.unwrap(target)
 
@@ -273,6 +247,11 @@ class EventHandler(BaseModel):
     eventbus_name: str = 'EventBus'
     eventbus_id: str = '00000000-0000-0000-0000-000000000000'
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == 'handler_result_ttl':
+            _core.handler_ttl_changed()
+
     @field_validator('handler_name', mode='before')
     @classmethod
     def _validate_handler_name_field(cls, value: Any) -> str:
@@ -351,9 +330,9 @@ class EventHandler(BaseModel):
 
     def compute_handler_id(self) -> str:
         """Match TS handler-id algorithm: uuidv5(seed, HANDLER_ID_NAMESPACE)."""
-        file_path = self.handler_file_path or 'unknown'
-        seed = f'{self.eventbus_id}|{self.handler_name}|{file_path}|{self.handler_registered_at}|{self.event_pattern}'
-        return str(uuid5(HANDLER_ID_NAMESPACE, seed))
+        return _core.compute_handler_id(
+            self.eventbus_id, self.handler_name, self.handler_file_path or None, self.handler_registered_at, self.event_pattern
+        )
 
     @property
     def label(self) -> str:
@@ -390,7 +369,7 @@ class EventHandler(BaseModel):
     ) -> 'EventHandler':
         resolved_file_path = handler_file_path
         if resolved_file_path is None and detect_handler_file_path:
-            resolved_file_path = _get_callable_handler_file_path(_HandlerCacheKey(handler))
+            resolved_file_path = _get_callable_handler_file_path(handler)
 
         handler_params: dict[str, Any] = {
             'handler': handler,
@@ -414,10 +393,7 @@ class EventHandler(BaseModel):
         if handler_result_ttl is not None:
             handler_params['handler_result_ttl'] = handler_result_ttl
 
-        entry = cls(**handler_params)
-        if not entry.id:
-            entry.id = entry.compute_handler_id()
-        return entry
+        return cls(**handler_params)
 
 
 __all__ = [

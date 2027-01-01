@@ -66,6 +66,7 @@ pub extern "C" fn abxbus_bypass_event_lock(
 
 #[derive(Default)]
 struct LockManager {
+    ttl: dispatch::TTLBackfillPolicy,
     idle: dispatch::IdleCheck,
     pauses: RunloopPauses,
     next: u32,
@@ -111,7 +112,10 @@ impl LockManager {
                 seq.set(seq.get().wrapping_add(1));
                 seq.get()
             });
-            (self.current.insert(context, id).unwrap_or_default(), entered)
+            (
+                self.current.insert(context, id).unwrap_or_default(),
+                entered,
+            )
         };
         self.active.insert(
             id,
@@ -295,6 +299,21 @@ pub extern "C" fn abxbus_lock_manager_clear(id: u32) {
         manager.first = 0;
         manager.last = 0;
     });
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_ttl_changed() {
+    dispatch::handler_ttl_changed();
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_ttl_backfill_policy_changed(id: u32, event: f64, result: f64) -> bool {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        entries.get_mut(&id).unwrap().ttl.changed(
+            (!event.is_nan()).then_some(event),
+            (!result.is_nan()).then_some(result),
+        )
+    })
 }
 
 #[no_mangle]

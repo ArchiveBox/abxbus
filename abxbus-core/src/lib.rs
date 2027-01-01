@@ -121,6 +121,33 @@ mod _core {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (bus_id, name, path, registered_at, pattern))]
+    fn compute_handler_id(
+        bus_id: &str,
+        name: &str,
+        path: Option<&str>,
+        registered_at: &str,
+        pattern: &str,
+    ) -> String {
+        abxbus::id::compute_handler_id(bus_id, name, path, registered_at, pattern)
+    }
+
+    #[pyfunction]
+    fn handler_source_path(path: &str) -> Option<String> {
+        // Use the OS resolver for real source files. Generated code and
+        // missing files still need Python's non-strict path semantics.
+        #[cfg(unix)]
+        if path.starts_with('/') {
+            return std::fs::canonicalize(path)
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok();
+        }
+        None
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (event, default))]
     fn parallel_handlers(event: Option<&str>, default: &str) -> bool {
         use abxbus::EventHandlerConcurrencyMode::*;
@@ -151,6 +178,28 @@ mod _core {
     #[pyo3(signature = (slow, timeout))]
     fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {
         abxbus::dispatch::should_warn(slow.unwrap_or_default(), timeout.unwrap_or_default())
+    }
+
+    #[pyclass]
+    #[derive(Default)]
+    struct TTLBackfillPolicy(abxbus::dispatch::TTLBackfillPolicy);
+
+    #[pymethods]
+    impl TTLBackfillPolicy {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+
+        #[pyo3(signature = (event, result))]
+        fn changed(&mut self, event: Option<f64>, result: Option<f64>) -> bool {
+            self.0.changed(event, result)
+        }
+    }
+
+    #[pyfunction]
+    fn handler_ttl_changed() {
+        abxbus::dispatch::handler_ttl_changed();
     }
 
     #[pyclass]

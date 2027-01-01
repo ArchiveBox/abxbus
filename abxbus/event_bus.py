@@ -207,7 +207,7 @@ class EventBus:
     locks: LockManagerProtocol
     _ttl_deadline_queue: list[tuple[float, str]]
     _ttl_deadlines_by_event_id: dict[str, float]
-    _ttl_backfill_policy_signature: tuple[Any, ...] | None
+    _ttl_backfill_policy: _core.TTLBackfillPolicy
     _history_changes_since_trim: int
     _destroyed: bool
 
@@ -328,7 +328,7 @@ class EventBus:
         self._pending_middleware_tasks = set()
         self._ttl_deadline_queue = []
         self._ttl_deadlines_by_event_id = {}
-        self._ttl_backfill_policy_signature = None
+        self._ttl_backfill_policy = _core.TTLBackfillPolicy()
         self._history_changes_since_trim = 0
         try:
             self.event_concurrency = EventConcurrencyMode(event_concurrency or EventConcurrencyMode.BUS_SERIAL)
@@ -1114,13 +1114,13 @@ class EventBus:
         # Check for duplicate handler names. Keep this bounded so large handler
         # registrations (e.g. perf scenarios with tens of thousands of handlers)
         # do not degrade into O(n^2) registration time.
-        new_handler_name = EventHandler.get_callable_handler_name(handler)
         existing_handler_ids = self.handlers_by_key.get(event_key, [])
         if (
             self.warn_on_duplicate_handler_names
             and existing_handler_ids
             and len(existing_handler_ids) <= self._duplicate_handler_name_check_limit
         ):
+            new_handler_name = EventHandler.get_callable_handler_name(handler)
             for existing_handler_id in existing_handler_ids:
                 existing_handler = self.handlers.get(existing_handler_id)
                 if existing_handler and existing_handler.handler_name == new_handler_name:
@@ -2278,14 +2278,8 @@ class EventBus:
         bisect.insort(self._ttl_deadline_queue, (deadline, event_id))
 
     def _retrack_completed_history_ttl_deadlines(self) -> None:
-        signature = (
-            self.event_ttl,
-            self.event_result_ttl,
-            tuple((handler.id, handler.handler_result_ttl) for handler in self.handlers.values()),
-        )
-        if signature == self._ttl_backfill_policy_signature:
+        if not self._ttl_backfill_policy.changed(self.event_ttl, self.event_result_ttl):
             return
-        self._ttl_backfill_policy_signature = signature
         # Completion and event-level TTL changes update their own deadlines.
         # Only a changed bus/handler policy needs to revisit existing history.
         for event in self.event_history.values():

@@ -5,6 +5,7 @@ import { normalizeEventPattern, type EventHandlerCallable, type EventPattern } f
 import { BaseEvent, validateOptionalSecondsAtLeastMinusOne } from './BaseEvent.js'
 import type { EventResult } from './EventResult.js'
 import { monotonicDatetime } from './helpers.js'
+import { core } from './core.js'
 
 const HANDLER_ID_NAMESPACE = uuidv5('abxbus-handler', uuidv5.DNS)
 const BOUND_FUNCTION_PREFIX = 'bound '
@@ -139,7 +140,7 @@ export class EventHandler {
     this.handler_file_path = params.handler_file_path ?? null
     this.handler_timeout = params.handler_timeout
     this.handler_slow_timeout = params.handler_slow_timeout
-    this.handler_result_ttl = params.handler_result_ttl
+    this._handler_result_ttl_value = validateOptionalSecondsAtLeastMinusOne('handler_result_ttl', params.handler_result_ttl)
     this.handler_registered_at = handler_registered_at
     this.event_pattern = params.event_pattern
     this.eventbus_name = params.eventbus_name
@@ -152,6 +153,7 @@ export class EventHandler {
 
   set handler_result_ttl(value: number | null | undefined) {
     this._handler_result_ttl_value = validateOptionalSecondsAtLeastMinusOne('handler_result_ttl', value)
+    core.abxbus_handler_ttl_changed()
   }
 
   get _handler_async(): EventHandlerCallable {

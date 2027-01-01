@@ -2459,63 +2459,27 @@ impl EventBus {
     }
 
     fn retrack_completed_history_ttl_deadlines(&self) {
-        let events: Vec<Arc<BaseEvent>> = if self.has_active_ttl_backfill_policy() {
-            self.runtime.events.lock().values().cloned().collect()
-        } else {
-            let mut events_by_id: HashMap<String, Arc<BaseEvent>> = HashMap::new();
-            let event_ids: Vec<String> = self
-                .runtime
-                .ttl_deadlines_by_event_id
-                .lock()
-                .keys()
-                .cloned()
-                .collect();
-            for event_id in event_ids {
-                if let Some(event) = self.runtime.events.lock().get(&event_id).cloned() {
-                    events_by_id.insert(event_id, event);
-                }
-            }
-            // Indexed events cover normal TTL shortening; this scan catches
-            // completed events whose own TTL fields changed from unset/-1 after
-            // completion, before any deadline entry existed. Clone the history
-            // entries first so the bus history lock is never held while taking
-            // event locks; completion paths take those locks in the other order.
-            let history_events: Vec<Arc<BaseEvent>> =
-                self.runtime.events.lock().values().cloned().collect();
-            for event in history_events {
-                let inner = event.inner.lock();
-                if events_by_id.contains_key(&inner.event_id)
-                    || inner.event_status != EventStatus::Completed
-                {
-                    continue;
-                }
-                let has_event_ttl_override = inner.event_ttl.is_some_and(|ttl| ttl >= 0.0);
-                let has_result_ttl_override = inner.event_result_ttl.is_some_and(|ttl| ttl >= 0.0);
-                if has_event_ttl_override || has_result_ttl_override {
-                    events_by_id.insert(inner.event_id.clone(), event.clone());
-                }
-            }
-            events_by_id.into_values().collect()
-        };
+        // Public TTL fields can change without a setter. Inspect only the
+        // retained results, never unrelated registrations. Release the history
+        // guard before taking event locks: completion takes the opposite order.
+        let events: Vec<_> = self.runtime.events.lock().values().cloned().collect();
         for event in events {
-            let is_completed = event.inner.lock().event_status == EventStatus::Completed;
-            if is_completed {
+            let data = event.inner.lock();
+            if data.event_status != EventStatus::Completed {
+                continue;
+            }
+            if self.resolve_event_ttl(&data).is_some_and(|ttl| ttl >= 0.0)
+                || data.event_results.values().any(|result| {
+                    result.handler.eventbus_id == self.id
+                        && self
+                            .resolve_event_result_ttl(&data, result)
+                            .is_some_and(|ttl| ttl >= 0.0)
+                })
+            {
+                drop(data);
                 self.track_event_ttl_deadline(&event);
             }
         }
-    }
-
-    fn has_active_ttl_backfill_policy(&self) -> bool {
-        if self.event_ttl.is_some_and(|ttl| ttl >= 0.0)
-            || self.event_result_ttl.is_some_and(|ttl| ttl >= 0.0)
-        {
-            return true;
-        }
-        self.handlers.lock().values().any(|handlers| {
-            handlers
-                .values()
-                .any(|handler| handler.handler_result_ttl.is_some_and(|ttl| ttl >= 0.0))
-        })
     }
 
     fn trim_event_history(&self, include_ttl: bool) {

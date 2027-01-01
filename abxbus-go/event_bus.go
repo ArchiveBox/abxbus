@@ -845,69 +845,33 @@ func (b *EventBus) trackEventTTLDeadline(event *BaseEvent) {
 }
 
 func (b *EventBus) retrackCompletedHistoryTTLDeadlines() {
-	var events []*BaseEvent
-	if b.hasActiveTTLBackfillPolicy() {
-		events = b.EventHistory.Values()
-	} else {
-		eventsByID := map[string]*BaseEvent{}
-		b.mu.Lock()
-		eventIDs := make([]string, 0, len(b.ttlDeadlinesByID))
-		for eventID := range b.ttlDeadlinesByID {
-			eventIDs = append(eventIDs, eventID)
-		}
-		b.mu.Unlock()
-		for _, eventID := range eventIDs {
-			if event := b.EventHistory.GetEvent(eventID); event != nil {
-				eventsByID[eventID] = event
-			}
-		}
-		// Indexed events cover normal TTL shortening; this scan catches
-		// completed events whose own TTL fields changed from unset/-1 after
-		// completion, before any deadline entry existed.
-		for _, event := range b.EventHistory.Values() {
-			event.mu.Lock()
-			eventID := event.EventID
-			completed := event.EventStatus == "completed"
-			hasEventTTLOverride := event.EventTTL != nil && *event.EventTTL >= 0
-			hasResultTTLOverride := event.EventResultTTL != nil && *event.EventResultTTL >= 0
-			event.mu.Unlock()
-			if _, ok := eventsByID[eventID]; ok || !completed {
-				continue
-			}
-			if hasEventTTLOverride || hasResultTTLOverride {
-				eventsByID[eventID] = event
-			}
-		}
-		events = make([]*BaseEvent, 0, len(eventsByID))
-		for _, event := range eventsByID {
-			events = append(events, event)
-		}
-	}
-	for _, event := range events {
+	// TTL fields are writable directly. Only retained results can be
+	// affected by a handler edit, including one made after Off().
+	// Looking through registered handlers misses those and makes Emit
+	// proportional to fanout even before any handler has run.
+	for _, event := range b.EventHistory.Values() {
 		event.mu.Lock()
 		completed := event.EventStatus == "completed"
-		event.mu.Unlock()
+		active := false
 		if completed {
+			ttl := b.resolveEventTTL(event)
+			active = ttl != nil && *ttl >= 0
+			if !active {
+				for _, result := range event.EventResults {
+					if result != nil && result.EventBusID == b.ID {
+						if ttl := b.resolveEventResultTTL(event, result); ttl != nil && *ttl >= 0 {
+							active = true
+							break
+						}
+					}
+				}
+			}
+		}
+		event.mu.Unlock()
+		if active {
 			b.trackEventTTLDeadline(event)
 		}
 	}
-}
-
-func (b *EventBus) hasActiveTTLBackfillPolicy() bool {
-	if b.EventTTL != nil && *b.EventTTL >= 0 {
-		return true
-	}
-	if b.EventResultTTL != nil && *b.EventResultTTL >= 0 {
-		return true
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, handler := range b.handlers {
-		if handler != nil && handler.HandlerResultTTL != nil && *handler.HandlerResultTTL >= 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func (b *EventBus) trimEventHistory(includeTTL bool) {

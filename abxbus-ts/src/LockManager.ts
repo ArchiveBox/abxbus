@@ -220,6 +220,10 @@ export class LockManager {
     }
   }
 
+  _ttlBackfillPolicyChanged(event: number | null, result: number | null): boolean {
+    return Boolean(core.abxbus_ttl_backfill_policy_changed(this.id, event ?? NaN, result ?? NaN))
+  }
+
   _waitUntilRunloopResumed(): Promise<void> {
     if (!this._isPaused()) return Promise.resolve()
     // The same wakeup reaches all waiters on the last release.
