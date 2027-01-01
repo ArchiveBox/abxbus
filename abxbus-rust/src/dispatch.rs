@@ -98,6 +98,41 @@ impl RunloopPauses {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandlerExecutionState {
+    Held,
+    Yielded,
+    Closed,
+}
+
+impl HandlerExecutionState {
+    pub fn yield_for_child(&mut self) -> bool {
+        if *self != Self::Held {
+            return false;
+        }
+        *self = Self::Yielded;
+        true
+    }
+
+    pub fn can_reclaim(&self) -> bool {
+        *self == Self::Yielded
+    }
+
+    pub fn reclaim(&mut self) -> bool {
+        // Exit may race with the async acquire. The caller must return the
+        // newly acquired permit if the handler no longer owns the call.
+        if !self.can_reclaim() {
+            return false;
+        }
+        *self = Self::Held;
+        true
+    }
+
+    pub fn exit(&mut self) -> bool {
+        std::mem::replace(self, Self::Closed) == Self::Held
+    }
+}
+
 /// A waiter is a runtime-owned wakeup handle. The core alone orders those
 /// handles and transfers permits, including cancellation after handoff.
 pub struct AsyncLockState<T> {

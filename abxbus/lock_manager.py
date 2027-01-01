@@ -47,13 +47,10 @@ class LockManagerProtocol(Protocol):
 class ReentrantLock:
     """Carry reentrant ownership through asyncio contexts for the Rust lock."""
 
-    # Context variable storing lock-id -> re-entrant depth for the current async context.
-    _held_lock_depths: ContextVar[dict[int, int]] = ContextVar('held_lock_depths', default={})
+    _held_lock_depths: ContextVar[dict[tuple[int, int], int]] = ContextVar('held_lock_depths', default={})
 
     def __init__(self):
-        self._lock: _core.AsyncLock | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._lock_id = id(self)
+        self._lock = _core.AsyncLock(self._held_lock_depths)
 
     @staticmethod
     def _wake(waiter: asyncio.Future[None] | None) -> None:
@@ -63,74 +60,37 @@ class ReentrantLock:
             waiter.set_result(None)
 
     def _depth(self) -> int:
-        return ReentrantLock._held_lock_depths.get().get(self._lock_id, 0)
+        return self._lock.depth(asyncio.get_running_loop())
 
-    def _set_depth(self, depth: int) -> None:
-        current = ReentrantLock._held_lock_depths.get()
-        updated = dict(current)
-        if depth <= 0:
-            updated.pop(self._lock_id, None)
-        else:
-            updated[self._lock_id] = depth
-        ReentrantLock._held_lock_depths.set(updated)
-
-    def mark_held_in_current_context(self) -> contextvars.Token[dict[int, int]]:
-        """Temporarily mark this lock as already held in the current context.
-
-        Used when a handler runs in a copied dispatch context and needs re-entrant
-        lock behavior to match the parent processing context.
-        """
-        current = ReentrantLock._held_lock_depths.get()
-        updated = dict(current)
-        updated[self._lock_id] = updated.get(self._lock_id, 0) + 1
-        return ReentrantLock._held_lock_depths.set(updated)
+    def mark_held_in_current_context(self) -> contextvars.Token[dict[tuple[int, int], int]]:
+        return self._lock.mark(asyncio.get_running_loop())
 
     @staticmethod
-    def reset_context_mark(token: contextvars.Token[dict[int, int]]) -> None:
-        """Undo a prior `mark_held_in_current_context` update."""
+    def reset_context_mark(token: contextvars.Token[dict[tuple[int, int], int]]) -> None:
         ReentrantLock._held_lock_depths.reset(token)
 
     async def __aenter__(self):
-        depth = self._depth()
-        if depth > 0:
-            self._set_depth(depth + 1)
-            return self
-
         loop = asyncio.get_running_loop()
-        if self._lock is None or self._loop is not loop:
-            self._loop = loop
-            self._lock = _core.AsyncLock()
-        lock = self._lock
-        waiter = lock.acquire(loop)
+        waiter = self._lock.acquire(loop)
         if waiter is not None:
             try:
                 await waiter
             except asyncio.CancelledError:
-                self._wake(lock.cancel(waiter))
+                self._wake(self._lock.cancel(loop, waiter))
                 raise
-        self._set_depth(1)
+            # ContextVars belong to the resumed task, not its waker.
+            self._lock.mark(loop)
         return self
 
     async def __aexit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> None:
-        depth = self._depth()
-        if depth <= 0:
-            return
-
-        next_depth = depth - 1
-        self._set_depth(next_depth)
-        if next_depth == 0 and self._lock is not None:
-            self._wake(self._lock.release())
+        self._wake(self._lock.release(asyncio.get_running_loop()))
 
     def locked(self) -> bool:
-        """Check if the lock is currently held."""
         try:
-            current_loop = asyncio.get_running_loop()
-            if self._lock is None or self._loop is not current_loop:
-                return False
-            return self._lock.locked()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            # No running loop, can't check
             return False
+        return self._lock.locked(loop)
 
 
 class LockManager:

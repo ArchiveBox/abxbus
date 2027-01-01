@@ -43,10 +43,3 @@ export async function _runWithSlowMonitor<T>(slow_timer: ReturnType<typeof setTi
     }
   }
 }
-
-export async function _runWithAbortMonitor<T>(fn: () => T | Promise<T>, abort_signal: Promise<never>): Promise<T> {
-  const task = Promise.resolve().then(fn)
-  const raced = Promise.race([task, abort_signal])
-  void task.catch(() => undefined)
-  return await raced
-}

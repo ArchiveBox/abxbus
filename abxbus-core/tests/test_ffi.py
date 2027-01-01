@@ -49,6 +49,23 @@ def connect(path=None):
         lib.abxbus_disconnect(handle)
 
 
+async def test_reentrant_lock_keeps_each_active_loop():
+    lock = ReentrantLock()
+
+    async def enter_on_other_loop():
+        assert not lock.locked()
+        async with lock:
+            assert lock.locked()
+        assert not lock.locked()
+
+    # to_thread copies ContextVars. A copied depth is not permission to
+    # reuse a different loop's permit or replace its pending waiters.
+    async with lock:
+        await asyncio.to_thread(lambda: asyncio.run(enter_on_other_loop()))
+        assert lock.locked()
+    assert not lock.locked()
+
+
 async def test_cancel_after_lock_handoff():
     lock = ReentrantLock()
     started = asyncio.Event()
@@ -153,18 +170,18 @@ async def test_python_typescript_go_rust_tachyon():
         worker = stack.enter_context(
             process(go, env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(LIBRARY)})
         )
-        # Each process reports its actual registration. Never race process
-        # startup with emit or assume a particular order between handlers.
+        # Each process reports registration before the next one starts.
+        # Results follow that order, even when callbacks finish out of order.
         assert worker.stdout.readline().strip() == bus['bus_id']
         event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency='parallel')
         completed = await emitter.emit(event).wait(timeout=10)
         assert completed is event
-        assert sorted(await completed.event_results_list()) == [8, 14, 21]
+        assert await completed.event_results_list() == [8, 21, 14]
         response = emit('wait_event_completed', event_id=event.event_id, options={'timeout': 10})
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert completed.event_id == event.event_id
-        assert sorted(await completed.event_results_list()) == [8, 14, 21]
-        assert sorted(emit('event_results_list', event_id=event.event_id)['results']) == [8, 14, 21]
+        assert await completed.event_results_list() == [8, 21, 14]
+        assert emit('event_results_list', event_id=event.event_id)['results'] == [8, 21, 14]
         await emitter.destroy()
         for child in (ts, worker, rust):
             assert child.wait(timeout=10) == 0
@@ -222,7 +239,7 @@ async def test_shared_event_bus():
             release.set()
             await parallel.wait(timeout=5)
             assert finished.is_set()
-            assert sorted(await parallel.event_results_list()) == [6, 10]
+            assert await parallel.event_results_list() == [6, 10]
             bus.off(PyTsIntResultEvent)
 
             async def nested(event: PyTsIntResultEvent) -> int:
@@ -231,7 +248,9 @@ async def test_shared_event_bus():
                     return event.value + 1
                 child = event.emit(PyTsIntResultEvent(value=event.value, label='child'))
                 await child.now(timeout=5)
-                return await child.event_result()
+                result = await child.event_result()
+                assert result is not None
+                return result
 
             bus.on(PyTsIntResultEvent, nested)
             parent = await bus.emit(PyTsIntResultEvent(value=10, label='parent')).wait(timeout=10)

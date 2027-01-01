@@ -38,6 +38,7 @@ export type EventHandlerCompletionMode = (typeof EVENT_HANDLER_COMPLETION_MODES)
 // ─── AsyncLock ───────────────────────────────────────────────────────────────
 
 const lockHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_free(id))
+const handlerLockHandles = new FinalizationRegistry<number>((id) => core.abxbus_handler_lock_exit(id))
 const managerHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_manager_free(id))
 
 export class AsyncLock {
@@ -109,48 +110,41 @@ export type HandlerExecutionState = 'held' | 'yielded' | 'closed'
 // the reclaimed lock is immediately released to avoid leaks.
 export class HandlerLock {
   private lock: AsyncLock | null
-  private state: HandlerExecutionState
+  private readonly id: number
 
   constructor(lock: AsyncLock | null) {
     this.lock = lock
-    this.state = 'held'
+    this.id = lock ? core.abxbus_handler_lock_new() : 0
+    if (lock) handlerLockHandles.register(this, this.id, this)
   }
 
   // used by EventBus._processEventImmediately to yield the parent handler's lock to the child event so it can be processed immediately
   yieldHandlerLockForChildRun(): boolean {
-    if (!this.lock || this.state !== 'held') {
+    if (!this.lock || !core.abxbus_handler_lock_yield(this.id)) {
       return false
     }
-    this.state = 'yielded'
     this.lock.release()
     return true
   }
 
   // used by EventBus._processEventImmediately to reacquire the handler lock after the child event has been processed
   async reclaimHandlerLockIfRunning(): Promise<boolean> {
-    if (!this.lock || this.state !== 'yielded') {
+    if (!this.lock || !core.abxbus_handler_lock_can_reclaim(this.id)) {
       return false
     }
     await this.lock.acquire()
-    if (this.state !== 'yielded') {
+    if (!core.abxbus_handler_lock_reclaim(this.id)) {
       // Handler exited while this reacquire was pending.
       this.lock.release()
       return false
     }
-    this.state = 'held'
     return true
   }
 
   // used by EventResult.runHandler to exit the handler lock after the handler has finished executing
   exitHandlerRun(): void {
-    if (this.state === 'closed') {
-      return
-    }
-    const should_release = !!this.lock && this.state === 'held'
-    this.state = 'closed'
-    if (should_release) {
-      this.lock!.release()
-    }
+    if (!this.lock || !handlerLockHandles.unregister(this)) return
+    if (core.abxbus_handler_lock_exit(this.id)) this.lock.release()
   }
 
   // used by EventBus._processEventImmediately to yield the handler lock and reacquire it after the child event has been processed
@@ -365,14 +359,13 @@ export class LockManager {
     fn: (lock: HandlerLock | null) => Promise<T>
   ): Promise<T> {
     const lock = event._getHandlerLock(default_handler_concurrency)
-    if (lock) {
-      await lock.acquire()
-    }
-    const handler_lock = lock ? new HandlerLock(lock) : null
+    if (!lock) return fn(null)
+    await lock.acquire()
+    const handler_lock = new HandlerLock(lock)
     try {
       return await fn(handler_lock)
     } finally {
-      handler_lock?.exitHandlerRun()
+      handler_lock.exitHandlerRun()
     }
   }
 

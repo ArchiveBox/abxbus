@@ -12,7 +12,6 @@ import type { EventHandlerCallable, EventResultType } from './types.js'
 import { isZodSchema } from './types.js'
 import { _runWithAsyncContext } from './async_context.js'
 import { RetryTimeoutError } from './retry.js'
-import { _runWithAbortMonitor, _runWithSlowMonitor, _runWithTimeout } from './timing.js'
 import { monotonicDatetime } from './helpers.js'
 
 // More precise than event.event_status, includes separate 'error' state for handlers that throw errors during execution
@@ -359,34 +358,40 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     }
 
     this._lock = handler_lock
-    await this.bus.locks._runWithHandlerDispatchContext(this, async () => {
-      await _runWithAsyncContext(event._getDispatchContext() ?? null, async () => {
+    return this.bus.locks._runWithHandlerDispatchContext(this, () =>
+      _runWithAsyncContext(event._getDispatchContext() ?? null, async () => {
+        let deadline: ReturnType<typeof setTimeout> | undefined
         try {
           const should_notify_started = this.status === 'pending'
           const abort_signal = this._markStarted(false)
           if (should_notify_started) {
             await this._notifyStatusHook('started')
           }
-          slow_handler_warning_timer = this._createSlowHandlerWarningTimer(this.handler_timeout)
-          const handler_result = await _runWithTimeout(
-            this.handler_timeout,
-            () => this._createHandlerTimeoutError(event),
-            () =>
-              _runWithSlowMonitor(slow_handler_warning_timer, () =>
-                _runWithAbortMonitor(() => this.handler._handler_async(handler_event), abort_signal)
-              )
-          )
+          const timeout = this.handler_timeout
+          slow_handler_warning_timer = this._createSlowHandlerWarningTimer(timeout)
+          // Timeout and cancellation interrupt the same await. One race
+          // observes both the interrupt and any late rejection by the user
+          // callback, without retaining a second chain of promises.
+          if (timeout !== null && timeout > 0) {
+            deadline = setTimeout(() => this._signalAbort(this._createHandlerTimeoutError(event)), timeout * 1000)
+          }
+          const task = Promise.resolve().then(() => this.handler._handler_async(handler_event))
+          const handler_result = await Promise.race([task, abort_signal])
           this._markCompleted(handler_result as EventResultType<TEvent> | BaseEvent | undefined, false)
         } catch (error) {
           this._handleHandlerError(event, error)
         } finally {
-          if (this.status === 'completed' || this.status === 'error') {
-            await this._notifyStatusHook('completed')
+          if (deadline !== undefined) clearTimeout(deadline)
+          try {
+            if (this.status === 'completed' || this.status === 'error') {
+              await this._notifyStatusHook('completed')
+            }
+          } finally {
+            this._onHandlerExit(slow_handler_warning_timer)
           }
-          this._onHandlerExit(slow_handler_warning_timer)
         }
       })
-    })
+    )
   }
 
   // Reject the abort promise, causing runHandler's Promise.race to

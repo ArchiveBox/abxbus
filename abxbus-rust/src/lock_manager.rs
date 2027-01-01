@@ -9,7 +9,7 @@ use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 use crate::{
     base_event::BaseEvent,
-    dispatch::{AsyncLockState, RunloopPauses},
+    dispatch::{AsyncLockState, HandlerExecutionState, RunloopPauses},
     event_bus::EventBus,
     event_result::EventResult,
     types::{EventConcurrencyMode, EventHandlerConcurrencyMode},
@@ -154,13 +154,6 @@ pub fn run_with_lock<T, E>(
     run()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HandlerExecutionState {
-    Held,
-    Yielded,
-    Closed,
-}
-
 pub struct HandlerLock {
     lock: Option<AsyncLock>,
     state: StdMutex<HandlerExecutionState>,
@@ -186,11 +179,9 @@ impl HandlerLock {
 
     pub fn yield_handler_lock_for_child_run(&self) -> bool {
         let mut state = self.state.lock().expect("handler lock state");
-        if self.lock.is_none() || *state != HandlerExecutionState::Held {
+        if self.lock.is_none() || !state.yield_for_child() {
             return false;
         }
-        *state = HandlerExecutionState::Yielded;
-        drop(state);
         self.guard.lock().expect("handler lock guard").take();
         true
     }
@@ -199,31 +190,24 @@ impl HandlerLock {
         let Some(lock) = self.lock.clone() else {
             return false;
         };
-        if *self.state.lock().expect("handler lock state") != HandlerExecutionState::Yielded {
+        if !self.state.lock().expect("handler lock state").can_reclaim() {
             return false;
         }
 
         let guard = lock.acquire();
         let mut state = self.state.lock().expect("handler lock state");
-        if *state != HandlerExecutionState::Yielded {
+        if !state.reclaim() {
             drop(guard);
             return false;
         }
 
         *self.guard.lock().expect("handler lock guard") = Some(guard);
-        *state = HandlerExecutionState::Held;
         true
     }
 
     pub fn exit_handler_run(&self) {
         let mut state = self.state.lock().expect("handler lock state");
-        if *state == HandlerExecutionState::Closed {
-            return;
-        }
-        let should_release = *state == HandlerExecutionState::Held;
-        *state = HandlerExecutionState::Closed;
-        drop(state);
-        if should_release {
+        if state.exit() {
             self.guard.lock().expect("handler lock guard").take();
         }
     }

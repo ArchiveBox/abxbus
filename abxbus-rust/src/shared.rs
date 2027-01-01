@@ -57,11 +57,12 @@ impl EventBus {
                 let Some(bus) = weak.upgrade() else { break };
                 let host = bus.transport.as_ref().unwrap().clone();
                 Self::handler_call_executor().spawn_ok(async move {
-                    let outcome =
+                    let work =
                         std::panic::AssertUnwindSafe(bus.invoke(invocation_id, handler_id, event))
-                            .catch_unwind()
-                            .await
-                            .unwrap_or_else(|_| Err("handler panicked".into()));
+                            .catch_unwind();
+                    let outcome = dcontext::ContextFutureExt::attach(work, Default::default())
+                        .await
+                        .unwrap_or_else(|_| Err("handler panicked".into()));
                     let outcome = match outcome {
                         Ok(result) => HandlerOutcome::Completed { result },
                         Err(error) => HandlerOutcome::Error { error },

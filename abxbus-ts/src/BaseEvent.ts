@@ -1169,16 +1169,14 @@ export class BaseEvent {
     return include(event_result.result, event_result)
   }
 
-  private async _runHandlerWithLock(original: BaseEvent, entry: EventResult): Promise<void> {
+  private _runHandlerWithLock(original: BaseEvent, entry: EventResult): Promise<void> {
     if (!this.event_bus) {
       throw new Error('event has no bus attached')
     }
-    await this.event_bus.locks._runWithHandlerLock(
+    return this.event_bus.locks._runWithHandlerLock(
       original,
       original.event_handler_concurrency ?? this.event_bus.event_handler_concurrency,
-      async (handler_lock) => {
-        await entry.runHandler(handler_lock)
-      }
+      (handler_lock) => entry.runHandler(handler_lock)
     )
   }
 

@@ -4,7 +4,9 @@
 #[path = "../../abxbus-rust/src/dispatch.rs"]
 mod dispatch;
 
-use dispatch::{AsyncLockState, HandlerDispatch, PendingEventQueue, RunloopPauses};
+use dispatch::{
+    AsyncLockState, HandlerDispatch, HandlerExecutionState, PendingEventQueue, RunloopPauses,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -90,6 +92,7 @@ impl LockManager {
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
+    static HANDLER_LOCKS: RefCell<(u32, BTreeMap<u32, HandlerExecutionState>)> = const { RefCell::new((0, BTreeMap::new())) };
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static MANAGERS: RefCell<(u32, BTreeMap<u32, LockManager>)> = const { RefCell::new((0, BTreeMap::new())) };
     static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
@@ -104,6 +107,44 @@ fn insert<T>((next, entries): &mut (u32, BTreeMap<u32, T>), value: T) -> u32 {
             return *next;
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_lock_new() -> u32 {
+    HANDLER_LOCKS.with_borrow_mut(|entries| insert(entries, HandlerExecutionState::Held))
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_lock_yield(id: u32) -> bool {
+    HANDLER_LOCKS.with_borrow_mut(|(_, entries)| {
+        entries
+            .get_mut(&id)
+            .is_some_and(HandlerExecutionState::yield_for_child)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_lock_can_reclaim(id: u32) -> bool {
+    HANDLER_LOCKS.with_borrow(|(_, entries)| {
+        entries
+            .get(&id)
+            .is_some_and(HandlerExecutionState::can_reclaim)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_lock_reclaim(id: u32) -> bool {
+    HANDLER_LOCKS.with_borrow_mut(|(_, entries)| {
+        entries
+            .get_mut(&id)
+            .is_some_and(HandlerExecutionState::reclaim)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_handler_lock_exit(id: u32) -> bool {
+    HANDLER_LOCKS
+        .with_borrow_mut(|(_, entries)| entries.remove(&id).is_some_and(|mut state| state.exit()))
 }
 
 #[no_mangle]

@@ -153,58 +153,137 @@ mod _core {
         }
     }
 
+    type Waiters = abxbus::dispatch::AsyncLockState<Py<PyAny>>;
+
     #[pyclass]
-    #[derive(Default)]
     struct AsyncLock {
-        state: abxbus::dispatch::AsyncLockState<Py<PyAny>>,
+        id: usize,
+        depths: Py<PyAny>,
+        // The global-serial lock can be used by several loops simultaneously.
+        // Keep only live permits; never retain a loop after its last release.
+        active: Vec<(usize, Waiters)>,
+    }
+
+    impl AsyncLock {
+        fn key(&self, event_loop: &Bound<'_, PyAny>) -> (usize, usize) {
+            (self.id, event_loop.as_ptr() as usize)
+        }
+
+        fn set_depth(&self, event_loop: &Bound<'_, PyAny>, depth: usize) -> PyResult<Py<PyAny>> {
+            let var = self.depths.bind(event_loop.py());
+            // asyncio copies contexts by reference. Mutating the previous
+            // dictionary would grant ownership to unrelated sibling tasks.
+            let depths = var
+                .call_method0("get")?
+                .cast_into::<pyo3::types::PyDict>()?
+                .copy()?;
+            if depth == 0 {
+                depths.del_item(self.key(event_loop))?;
+            } else {
+                depths.set_item(self.key(event_loop), depth)?;
+            }
+            Ok(var.call_method1("set", (depths,))?.unbind())
+        }
+
+        fn handoff(
+            &mut self,
+            event_loop: &Bound<'_, PyAny>,
+            cancelled: Option<&Bound<'_, PyAny>>,
+        ) -> Option<Py<PyAny>> {
+            let key = event_loop.as_ptr() as usize;
+            let i = self.active.iter().position(|(id, _)| *id == key)?;
+            let state = &mut self.active[i].1;
+            let next = match cancelled {
+                Some(future) => state.cancel(|waiter| waiter.is(future)),
+                None => state.release(),
+            };
+            if state.in_use == 0 {
+                self.active.swap_remove(i);
+            }
+            next
+        }
     }
 
     #[pymethods]
     impl AsyncLock {
         #[new]
-        fn new() -> Self {
-            Self::default()
-        }
-
-        fn locked(&self) -> bool {
-            self.state.in_use != 0
-        }
-
-        fn acquire(
-            &mut self,
-            py: Python<'_>,
-            event_loop: &Bound<'_, PyAny>,
-        ) -> PyResult<Option<Py<PyAny>>> {
-            // asyncio owns Future instances; avoid allocating one for the
-            // uncontended path. All callbacks are invoked on the owning loop.
-            if !self.locked() {
-                self.state.acquire(1, || unreachable!());
-                return Ok(None);
+        fn new(depths: Py<PyAny>) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            Self {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                depths,
+                active: Vec::new(),
             }
-            let future = event_loop.call_method0("create_future")?.unbind();
-            self.state.acquire(1, || future.clone_ref(py));
-            Ok(Some(future))
         }
 
-        fn release(&mut self) -> Option<Py<PyAny>> {
-            self.state.release()
+        fn locked(&self, event_loop: &Bound<'_, PyAny>) -> bool {
+            self.active
+                .iter()
+                .any(|(id, _)| *id == event_loop.as_ptr() as usize)
         }
 
-        fn cancel(&mut self, future: &Bound<'_, PyAny>) -> Option<Py<PyAny>> {
-            self.state.cancel(|waiter| waiter.is(future))
+        fn depth(&self, event_loop: &Bound<'_, PyAny>) -> PyResult<usize> {
+            let depths = self.depths.bind(event_loop.py()).call_method0("get")?;
+            let value = depths
+                .cast::<pyo3::types::PyDict>()?
+                .get_item(self.key(event_loop))?;
+            value.map_or(Ok(0), |n| n.extract())
+        }
+
+        fn mark(&self, event_loop: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+            self.set_depth(event_loop, self.depth(event_loop)? + 1)
+        }
+
+        fn acquire(&mut self, event_loop: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+            let depth = self.depth(event_loop)?;
+            if depth == 0 {
+                let key = event_loop.as_ptr() as usize;
+                if let Some((_, state)) = self.active.iter_mut().find(|(id, _)| *id == key) {
+                    let future = event_loop.call_method0("create_future")?.unbind();
+                    state.acquire(1, || future.clone_ref(event_loop.py()));
+                    return Ok(Some(future));
+                }
+                let mut state = Waiters::default();
+                state.acquire(1, || unreachable!());
+                self.active.push((key, state));
+            }
+            self.set_depth(event_loop, depth + 1)?;
+            Ok(None)
+        }
+
+        fn release(&mut self, event_loop: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+            let depth = self.depth(event_loop)?;
+            if depth > 0 {
+                self.set_depth(event_loop, depth - 1)?;
+            }
+            Ok(if depth == 1 {
+                self.handoff(event_loop, None)
+            } else {
+                None
+            })
+        }
+
+        fn cancel(
+            &mut self,
+            event_loop: &Bound<'_, PyAny>,
+            future: &Bound<'_, PyAny>,
+        ) -> Option<Py<PyAny>> {
+            self.handoff(event_loop, Some(future))
         }
 
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-            // A suspended task holds the lock through its context manager,
-            // and its Future owns a bound callback back to that task.
-            for waiter in &self.state.waiters {
-                visit.call(waiter)?;
+            visit.call(&self.depths)?;
+            for (_, state) in &self.active {
+                for waiter in &state.waiters {
+                    visit.call(waiter)?;
+                }
             }
             Ok(())
         }
 
         fn __clear__(&mut self) {
-            self.state.waiters.clear();
+            self.active.clear();
         }
     }
 

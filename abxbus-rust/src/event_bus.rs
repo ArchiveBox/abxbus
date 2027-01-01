@@ -3848,10 +3848,10 @@ impl EventBus {
                     work.as_mut().poll(cx)
                 });
                 let work = std::panic::AssertUnwindSafe(scoped).catch_unwind();
-                let result = match context {
-                    Some(snapshot) => dcontext::ContextFutureExt::attach(work, snapshot).await,
-                    None => work.await,
-                };
+                // Even a callback with no inherited values can set its own
+                // before an await and resume on a different worker.
+                let result =
+                    dcontext::ContextFutureExt::attach(work, context.unwrap_or_default()).await;
                 let _ = tx.send(result.unwrap_or_else(|_| Err("handler panicked".into())));
             });
 
