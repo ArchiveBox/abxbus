@@ -616,14 +616,10 @@ export class EventBus {
       (this.event_history.max_history_size === 0 || this.event_history.size > this.event_history.max_history_size)
     ) {
       this.event_history.trimEventHistory({
-        is_event_complete: (candidate_event) => candidate_event.event_status === 'completed',
         on_remove: (candidate_event) => {
           this._untrackEventTTLDeadline(candidate_event.event_id)
           this._gcEventIfUnretained(candidate_event)
         },
-        owner_label: this.toString(),
-        max_history_size: this.event_history.max_history_size,
-        max_history_drop: this.event_history.max_history_drop,
       })
     }
 

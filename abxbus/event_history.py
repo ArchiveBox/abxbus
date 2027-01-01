@@ -337,6 +337,21 @@ class EventHistory(dict[UUIDStr, BaseEventT], Generic[BaseEventT]):
         if not self.max_history_drop or len(self) <= self.max_history_size:
             return 0
 
+        # Most insertions displace one leaf. Verify the live parent links
+        # before allocating child counts and an ordered queue of all leaves.
+        if len(self) == self.max_history_size + 1:
+            oldest_id = next(iter(self))
+            oldest = self[oldest_id]
+            if (
+                oldest.event_status == 'completed'
+                and oldest_id not in self._retained
+                and not any(event.event_parent_id == oldest_id for event in self.values())
+            ):
+                del self[oldest_id]
+                if on_remove:
+                    on_remove(oldest)
+                return 1
+
         # An event's ancestry remains queryable until its last retained child
         # is evicted. Pending/running work can temporarily exceed the limit;
         # completing it makes its leaves eligible for the next trim.

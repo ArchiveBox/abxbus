@@ -237,6 +237,26 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
       return 0
     }
 
+    // A normal insertion displaces one completed leaf. Check live parent
+    // references without allocating a child map and two arrays of every
+    // retained event. A custom predicate still sees the full ordered scan.
+    if (this.size === max_history_size + 1 && !options.is_event_complete) {
+      const oldest = this._events.values().next().value
+      if (oldest?.event_status === 'completed') {
+        let hasChild = false
+        for (const event of this._events.values()) {
+          if (event.event_parent_id === oldest.event_id) {
+            hasChild = true
+            break
+          }
+        }
+        if (!hasChild && this._events.delete(oldest.event_id)) {
+          on_remove?.(oldest)
+          return 1
+        }
+      }
+    }
+
     // Keep pending work and every retained child's ancestry queryable.
     const children = new Map<string, number>()
     for (const event of this._events.values()) {

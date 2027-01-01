@@ -56,7 +56,7 @@ export class AsyncLock {
   size: number
   private readonly id = core.abxbus_lock_new()
   private next = 0
-  private readonly callbacks = new Map<number, () => void>()
+  private callbacks?: Map<number, () => void>
 
   constructor(size: number) {
     this.size = size
@@ -68,7 +68,7 @@ export class AsyncLock {
   }
 
   get waiters(): Array<() => void> {
-    return Array.from(this.callbacks.values())
+    return this.callbacks ? Array.from(this.callbacks.values()) : []
   }
 
   async acquire(): Promise<void> {
@@ -79,9 +79,12 @@ export class AsyncLock {
     // resolvers, identified by a nonzero token for the lifetime of a wait.
     do {
       this.next = (this.next + 1) | 0
-    } while (this.next === 0 || this.callbacks.has(this.next))
+    } while (this.next === 0 || this.callbacks?.has(this.next))
     if (core.abxbus_lock_acquire(this.id, this.size, this.next)) return
+    // Most per-event locks never contend. Only a parked task needs a
+    // native resolver; the permit itself always lives in Rust.
     await new Promise<void>((resolve) => {
+      this.callbacks ??= new Map()
       this.callbacks.set(this.next, resolve)
     })
   }
@@ -92,8 +95,8 @@ export class AsyncLock {
     }
     const token = core.abxbus_lock_release(this.id)
     if (!token) return
-    const wake = this.callbacks.get(token)!
-    this.callbacks.delete(token)
+    const wake = this.callbacks!.get(token)!
+    this.callbacks!.delete(token)
     wake()
   }
 }

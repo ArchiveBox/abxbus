@@ -232,7 +232,28 @@ func (h *EventHistory) trimLocked(is_event_complete func(event *BaseEvent) bool)
 		return 0
 	}
 	if is_event_complete == nil {
-		is_event_complete = func(event *BaseEvent) bool { return event.EventStatus == "completed" }
+		is_event_complete = func(event *BaseEvent) bool { return event.status() == "completed" }
+		// The first completed leaf normally satisfies the whole trim.
+		// Follow live references instead of building a
+		// child-count map over the whole history for every insertion.
+		if max > 0 && overage == 1 {
+			oldest := h.order[0]
+			if is_event_complete(h.events[oldest]) {
+				hasChild := false
+				for _, event := range h.events {
+					if parent := event.EventParentID; parent != nil && *parent == oldest {
+						hasChild = true
+						break
+					}
+				}
+				if !hasChild {
+					delete(h.events, oldest)
+					h.order[0] = ""
+					h.order = h.order[1:]
+					return 1
+				}
+			}
+		}
 	}
 	removed := 0
 	// Retain every child's ancestry until the last retained child is evicted.
