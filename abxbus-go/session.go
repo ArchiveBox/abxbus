@@ -374,7 +374,12 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	token := newUUIDv7String()
 	eventHandles.Store(token, weak.Make(event))
 	operation["dispatch_context"] = token
-	reply := s.must(operation)
+	reply, err := s.call(operation)
+	if err != nil {
+		// Rejected events have no completion delivery to drop the token.
+		eventHandles.Delete(token)
+		panic(err)
+	}
 	event.mu.Lock()
 	event.Bus = bus
 	event.EventPath = append(event.EventPath, bus.Label())

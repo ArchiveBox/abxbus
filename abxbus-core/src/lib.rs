@@ -425,6 +425,63 @@ mod _core {
     }
 
     #[pyfunction]
+    fn update_result(
+        result: &Bound<'_, PyAny>,
+        fields: &Bound<'_, pyo3::types::PyDict>,
+    ) -> PyResult<()> {
+        let py = result.py();
+        let value = pyo3::intern!(py, "result");
+        let error = pyo3::intern!(py, "error");
+        let status = pyo3::intern!(py, "status");
+        let completed = pyo3::intern!(py, "completed");
+        let supplied = fields.get_item(value)?;
+        if let Some(item) = &supplied {
+            result.setattr(value, item)?;
+            result.setattr(status, completed)?;
+        }
+        if let Some(cause) = fields.get_item(error)? {
+            result.setattr(error, cause)?;
+            result.setattr(status, error)?;
+        }
+        // An explicit status takes precedence even for a partial result.
+        // Publish the value before waking event-level first-result waiters.
+        if let Some(state) = fields.get_item(status)? {
+            result.setattr(status, state)?;
+        }
+        let state = result.getattr(status)?;
+        if state.eq(pyo3::intern!(py, "pending"))? {
+            return Ok(());
+        }
+        let start = pyo3::intern!(py, "started_at");
+        if !result.getattr(start)?.is_truthy()? {
+            result.setattr(start, monotonic_datetime()?)?;
+        }
+        let success = state.eq(completed)?;
+        if !success && !state.eq(error)? {
+            return Ok(());
+        }
+        let end = pyo3::intern!(py, "completed_at");
+        if !result.getattr(end)?.is_truthy()? {
+            result.setattr(end, monotonic_datetime()?)?;
+            let signal = result.getattr(pyo3::intern!(py, "_handler_completed_signal"))?;
+            if !signal.is_none() {
+                signal.call_method0(pyo3::intern!(py, "set"))?;
+            }
+        }
+        if success && supplied.is_some() {
+            let publish = result.getattr(pyo3::intern!(py, "_publish_result"))?;
+            if !publish.is_none() {
+                publish.call1((result.getattr(value)?,))?;
+            }
+        }
+        let changed = result.getattr(pyo3::intern!(py, "_event_results_changed_signal"))?;
+        if !changed.is_none() {
+            changed.call_method0(pyo3::intern!(py, "set"))?;
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
     fn mark_started(
         event: &Bound<'_, PyAny>,
         stamp: &Bound<'_, PyAny>,

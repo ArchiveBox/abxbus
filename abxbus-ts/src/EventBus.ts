@@ -906,7 +906,7 @@ export class EventBus {
     if (this.event_handler_detect_file_paths) {
       // Capture from on() so Node only has to materialize three frames.
       // The stack-string path still captures inside _detectHandlerFilePath.
-      handler_entry._detectHandlerFilePath(getCallSites?.(3)[2])
+      handler_entry._detectHandlerFilePath(getCallSites?.(3, { sourceMap: false })[2])
     }
 
     this._session?.register(handler_entry)

@@ -504,49 +504,32 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
             kwargs['status'] = 'error'
             kwargs['result'] = None
 
-        if 'result' in kwargs:
-            result: Any = kwargs['result']
-            self.status = 'completed'
-            if self.result_type is not None and result is not None:
-                if isinstance(result, BaseEvent):
-                    self.result = result
-                else:
-                    try:
-                        validated_result = validate_result_against_type(self.result_type, result)
-                        self.result = validated_result
-                    except Exception as cast_error:
-                        schema_id = result_type_identifier_from_schema(self.result_type) or 'unknown'
-                        self.error = EventHandlerResultSchemaError(
-                            f'Event handler returned a value that did not match expected event_result_type '
-                            f'({schema_id}): {result} -> {type(cast_error).__name__}: {cast_error}'
-                        )
-                        self.result = None
-                        self.status = 'error'
-            else:
-                self.result = result
+        # Validate values at the public boundary. Only Rust transitions the
+        # live result, publishes its timestamps and signals waiting tasks.
+        result = kwargs.get('result')
+        if self.result_type is not None and result is not None and not isinstance(result, BaseEvent):
+            try:
+                kwargs['result'] = validate_result_against_type(self.result_type, result)
+            except Exception as cast_error:
+                schema_id = result_type_identifier_from_schema(self.result_type) or 'unknown'
+                kwargs.setdefault(
+                    'error',
+                    EventHandlerResultSchemaError(
+                        f'Event handler returned a value that did not match expected event_result_type '
+                        f'({schema_id}): {result} -> {type(cast_error).__name__}: {cast_error}'
+                    ),
+                )
+                kwargs['result'] = None
 
         if 'error' in kwargs:
             assert isinstance(kwargs['error'], (BaseException, str)), (
                 f'Invalid error type: {type(kwargs["error"]).__name__} {kwargs["error"]}'
             )
-            self.error = kwargs['error'] if isinstance(kwargs['error'], BaseException) else Exception(kwargs['error'])
-            self.status = 'error'
-
+            if isinstance(kwargs['error'], str):
+                kwargs['error'] = Exception(kwargs['error'])
         if 'status' in kwargs:
             assert kwargs['status'] in ('pending', 'started', 'completed', 'error'), f'Invalid status: {kwargs["status"]}'
-            self.status = kwargs['status']
-
-        if self.status != 'pending' and not self.started_at:
-            self.started_at = monotonic_datetime()
-        if self.status in ('completed', 'error') and not self.completed_at:
-            self.completed_at = monotonic_datetime()
-            # Completion without a waiter should not retain a signal in event history.
-            if self._handler_completed_signal is not None:
-                self._handler_completed_signal.set()
-        if self.status == 'completed' and 'result' in kwargs and self._publish_result is not None:
-            self._publish_result(self.result)
-        if self.status in ('completed', 'error') and self._event_results_changed_signal is not None:
-            self._event_results_changed_signal.set()
+        _core.update_result(self, kwargs)
         return self
 
     def _slow_handler_monitor(

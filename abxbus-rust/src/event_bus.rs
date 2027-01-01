@@ -3337,54 +3337,20 @@ impl EventBus {
             return;
         }
         let event_id = event.inner.lock().event_id.clone();
-        if self.runtime.host_callbacks {
-            let _guard = match self.locks.get_lock_for_event(self, &event) {
-                Some(lock) => Some(lock.host.clone().lock_owned().await),
-                None => None,
-            };
-            self.process_claimed_immediately(event, &event_id).await;
-            return;
+        let lock = self.locks.get_lock_for_event(self, &event);
+        // Only the acquisition differs: native handlers can reenter on
+        // the same thread, whereas a host continuation may move workers.
+        match lock {
+            Some(lock) if self.runtime.host_callbacks => {
+                let _guard = lock.host.lock().await;
+                self.process_claimed_immediately(event, &event_id).await;
+            }
+            Some(lock) => {
+                let _guard = lock.lock();
+                self.process_claimed_immediately(event, &event_id).await;
+            }
+            None => self.process_claimed_immediately(event, &event_id).await,
         }
-        let mode = event
-            .inner
-            .lock()
-            .event_concurrency
-            .unwrap_or(self.event_concurrency);
-        match mode {
-            EventConcurrencyMode::GlobalSerial => {
-                let _guard = GLOBAL_SERIAL_LOCK
-                    .get_or_init(|| Arc::new(ReentrantLock::default()))
-                    .lock();
-                {
-                    let mut processing = self.runtime.processing_event_ids.lock();
-                    if !processing.insert(event_id.clone()) {
-                        return;
-                    }
-                }
-                self.process_event_inner(event).await;
-            }
-            EventConcurrencyMode::BusSerial => {
-                let _guard = self.bus_serial_lock.lock();
-                {
-                    let mut processing = self.runtime.processing_event_ids.lock();
-                    if !processing.insert(event_id.clone()) {
-                        return;
-                    }
-                }
-                self.process_event_inner(event).await;
-            }
-            EventConcurrencyMode::Parallel => {
-                {
-                    let mut processing = self.runtime.processing_event_ids.lock();
-                    if !processing.insert(event_id.clone()) {
-                        return;
-                    }
-                }
-                self.process_event_inner(event).await;
-            }
-        }
-        self.runtime.processing_event_ids.lock().remove(&event_id);
-        self.runtime.idle_notify.notify(usize::MAX);
     }
 
     async fn process_event_inner(&self, event: Arc<BaseEvent>) {

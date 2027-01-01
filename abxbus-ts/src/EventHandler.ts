@@ -10,6 +10,7 @@ import { core } from './core.js'
 const HANDLER_ID_NAMESPACE = uuidv5('abxbus-handler', uuidv5.DNS)
 const BOUND_FUNCTION_PREFIX = 'bound '
 export const getCallSites = typeof process === 'undefined' ? undefined : process.getBuiltinModule?.('node:util')?.getCallSites
+const findSourceMap = typeof process === 'undefined' ? undefined : process.getBuiltinModule?.('node:module')?.findSourceMap
 
 const normalizeCallableName = (name: string | undefined): string => {
   if (!name) {
@@ -233,9 +234,18 @@ export class EventHandler {
 
   // autodetect the path/to/source/file.ts:lineno where the handler is defined for better logs
   // optional (controlled by EventBus.event_handler_detect_file_paths) because it can slow down performance to introspect stack traces and find file paths
-  _detectHandlerFilePath(site = getCallSites?.(4)[3]): void {
+  _detectHandlerFilePath(site = getCallSites?.(4, { sourceMap: false })[3]): void {
     let normalized = site?.scriptName
     let line_number: string | number | undefined = site?.lineNumber
+    // Node otherwise resolves every internal frame. Only the selected
+    // caller's position contributes to public metadata, never the others.
+    if (site && normalized && process.sourceMapsEnabled) {
+      const entry = findSourceMap?.(normalized)?.findEntry(site.lineNumber - 1, site.columnNumber - 1)
+      if (entry && 'originalSource' in entry && entry.originalSource) {
+        normalized = entry.originalSource
+        line_number = entry.originalLine + 1
+      }
+    }
     if (!normalized) {
       const line = new Error().stack
         ?.split('\n')
