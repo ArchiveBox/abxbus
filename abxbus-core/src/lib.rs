@@ -518,7 +518,6 @@ mod _core {
         event.setattr(key, refs.add(PyTuple::new(py, [owner])?)?)
     }
 
-    #[pyfunction]
     fn buses_on_path<'py>(event: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let refs = event.getattr(pyo3::intern!(event.py(), "_event_buses"))?;
         let refs = refs.cast::<PyTuple>()?;
@@ -1330,7 +1329,10 @@ mod _core {
 
     #[pyclass]
     #[derive(Default)]
-    struct QueueJump(std::collections::HashSet<usize>);
+    struct QueueJump {
+        reentered: std::collections::HashSet<usize>,
+        next: usize,
+    }
 
     #[pymethods]
     impl QueueJump {
@@ -1339,6 +1341,58 @@ mod _core {
             Self::default()
         }
 
+        fn advance<'py>(
+            &mut self,
+            event: &Bound<'py, PyAny>,
+            event_loop: &Bound<'py, PyAny>,
+            signal_factory: &Bound<'py, PyAny>,
+        ) -> PyResult<Option<Bound<'py, PyAny>>> {
+            let py = event.py();
+            if event
+                .getattr(pyo3::intern!(py, "_event_is_complete_flag"))?
+                .is_truthy()?
+            {
+                return Ok(None);
+            }
+            let completed = event.getattr(pyo3::intern!(py, "_event_completed_signal"))?;
+            if !completed.is_none() && completed.call_method0("is_set")?.is_truthy()? {
+                return Ok(None);
+            }
+            // Forwarding during a callback appends a new attachment. Resume
+            // at the next weak reference, then revisit earlier participants
+            // before sleeping. Do not retain the buses across an await.
+            let refs = event.getattr(pyo3::intern!(py, "_event_buses"))?;
+            let refs = refs.cast::<PyTuple>()?;
+            let start = self.next.min(refs.len());
+            for index in (start..refs.len()).chain(0..start) {
+                let item = refs.get_item(index)?;
+                let Some(bus) = item.cast::<PyWeakrefReference>()?.upgrade() else {
+                    continue;
+                };
+                if bus.getattr(pyo3::intern!(py, "_destroyed"))?.is_truthy()? {
+                    continue;
+                }
+                if let Some(queued) = self.claim(&bus, event, event_loop)? {
+                    self.next = index + 1;
+                    return Ok(Some((bus, queued).into_pyobject(py)?.into_any()));
+                }
+            }
+            // Arm the wakeup in the same turn as the unsuccessful scan.
+            // A later enqueue or completion wakes every parked now() task.
+            self.next = 0;
+            let key = pyo3::intern!(py, "_event_results_changed_signal");
+            let mut signal = event.getattr(key)?;
+            if signal.is_none() {
+                signal = signal_factory.call0()?;
+                event.setattr(key, &signal)?;
+            } else {
+                signal.call_method0("clear")?;
+            }
+            Ok(Some(signal))
+        }
+    }
+
+    impl QueueJump {
         fn claim(
             &mut self,
             bus: &Bound<'_, PyAny>,
@@ -1379,12 +1433,12 @@ mod _core {
             let can_claim = abxbus::dispatch::claim_event(
                 queued,
                 serial && processing,
-                !queued && self.0.contains(&key),
+                !queued && self.reentered.contains(&key),
             );
             // A forwarded event can be enqueued again, but a single
             // already-dequeued invocation must only be reentered once.
             if can_claim && !queued {
-                self.0.insert(key);
+                self.reentered.insert(key);
             }
             if can_claim && queued {
                 bus.getattr(pyo3::intern!(py, "_runloop"))?

@@ -1043,49 +1043,23 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         The loop continues until the event's completion signal is set, which
         happens after all handlers on all buses have completed.
         """
-        # Active dispatch already observes completion directly. Only passive
-        # waiters need an asyncio.Event (and its deque) retained in history.
-        completed_signal = self._event_completed_signal
         jump = _core.QueueJump()
         current_loop = asyncio.get_running_loop()
         try:
-            while not self._event_is_complete_flag and not (completed_signal and completed_signal.is_set()):
-                processed_any = False
-
-                # Look for this specific event in all bus queues and process it
-                for bus in _core.buses_on_path(self):
-                    queued = jump.claim(bus, self, current_loop)
-                    if queued is None:
-                        continue
-                    if queued:
-                        # A successful removal owns one queue task_done().
-                        # Reentrant steps below have no queue item to settle.
-                        try:
-                            await bus._process_event(self)  # pyright: ignore[reportPrivateUsage]
-                        finally:
-                            await bus._finalize_local_event_processing(self)  # pyright: ignore[reportPrivateUsage]
-                            bus.mark_pending_queue_task_done()
-                    else:
-                        # Slow path: another task already claimed queue.get() and set
-                        # processing state, but may be blocked on an event-level lock held
-                        # by the awaiting parent handler. Process once here to make progress.
-                        await bus.step(event=self)
-                    processed_any = True
-                    if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
-                        break
-
-                if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
-                    break
-
-                if not processed_any:
-                    # A parallel handler already owns this event. Sleep until
-                    # completion or a forward that may need to jump a serial
-                    # queue held by our parent. Nothing awaits between the
-                    # unsuccessful scan and registering this waiter.
-                    if self._event_results_changed_signal is None:
-                        self._event_results_changed_signal = asyncio.Event()
-                    self._event_results_changed_signal.clear()
-                    await self._event_results_changed_signal.wait()
+            while (action := jump.advance(self, current_loop, asyncio.Event)) is not None:
+                if isinstance(action, asyncio.Event):
+                    await action.wait()
+                    continue
+                bus, queued = action
+                if not queued:
+                    # The runloop already took the item and owns task_done().
+                    await bus.step(event=self)
+                    continue
+                try:
+                    await bus._process_event(self)  # pyright: ignore[reportPrivateUsage]
+                finally:
+                    await bus._finalize_local_event_processing(self)  # pyright: ignore[reportPrivateUsage]
+                    bus.mark_pending_queue_task_done()
 
         except asyncio.CancelledError:
             if logger.isEnabledFor(logging.DEBUG):
