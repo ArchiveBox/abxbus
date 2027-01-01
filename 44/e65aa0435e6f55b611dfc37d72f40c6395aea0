@@ -1,0 +1,69 @@
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_6b0dbf0ab8d47e 59-61,275-281
+  s_13875c652141e9::t_857c8562e901b3 33,46,52-58,62-65
+  s_13875c652141e9::t_95c100227a0980 240-274,282-283,290-293
+abxbus/event_handler.py
+  s_13875c652141e9::t_95e87ce7046d99 398-400
+  s_13875c652141e9::t_95c100227a0980 124-125,140-141,144,153-154
+abxbus-go/event_history.go
+  s_13875c652141e9::t_297f56bc6c87c4 213,223-227,229-231,263,289
+  s_13875c652141e9::t_0809c92a2315b1 16,228
+abxbus-go/dispatch.go
+  s_13875c652141e9::t_0809c92a2315b1 215-216
+  s_13875c652141e9::t_297f56bc6c87c4 208-214,217-222
+abxbus/_core.pyi
+  s_13875c652141e9::t_857c8562e901b3 32-35
+abxbus-rust/src/id.rs
+  s_13875c652141e9::t_95e87ce7046d99 8-10
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_aac1a030e82e60 16-19,69-81,90
+abxbus-core/Cargo.toml
+  s_13875c652141e9::t_95c100227a0980 27,43-44
+  s_13875c652141e9::t_19781d6d403b2a 45
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_8868f56811969e 152,737,927,1543,2497-2498,2501-2502
+  s_13875c652141e9::t_6b0dbf0ab8d47e 2378,2380,2412-2415
+abxbus/event_bus.py
+  s_13875c652141e9::t_d90deb75330e55 677,2240,2274,2327
+abxbus-rust/src/dispatch.rs
+  s_13875c652141e9::t_6b0dbf0ab8d47e 78
+  s_13875c652141e9::t_857c8562e901b3 6,46-77,79-89
+  s_13875c652141e9::t_48bec8be61f5ef 90
+abxbus-go/event_bus.go
+  s_13875c652141e9::t_0809c92a2315b1 732,803
+  s_13875c652141e9::t_2f84c541f7f343 9,247,838,850-851,854,1081,1915,2407,2422
+abxbus-ts/src/EventHandler.ts
+  s_13875c652141e9::t_96db994400ee5c 237-239
+  s_13875c652141e9::t_5a9913f8670e73 12,240-252,258
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_857c8562e901b3 65,343-345,353-378
+  s_13875c652141e9::t_6b0dbf0ab8d47e 346-352
+  s_13875c652141e9::t_d7dff7dd10a2f1 379
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_327d5882f27cea 3
+abxbus-ts/src/helpers.ts
+  s_13875c652141e9::t_95e87ce7046d99 49-59
+abxbus-ts/src/LockManager.ts
+  s_13875c652141e9::t_aac1a030e82e60 2,202-215
+abxbus-ts/src/EventBus.ts
+  s_13875c652141e9::t_95e87ce7046d99 946-950,970-974
+  s_13875c652141e9::t_0fa3c6765f0d9f 491,523,567-569,571,573,881,906
+abxbus-core/Cargo.lock
+  s_13875c652141e9::t_1c795f4b2131bf 37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "44e65aa0435e6f55b611dfc37d72f40c6395aea0",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
