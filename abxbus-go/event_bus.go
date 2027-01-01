@@ -590,8 +590,33 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		b.untrackEventTTLDeadline(original_event.EventID)
 		return original_event
 	}
+	b.trimEventHistory(false)
+	// Check capacity and insert under the same bus guard as queue publication.
+	// Otherwise two goroutines can consume the final history slot.
+	b.mu.Lock()
+	size := b.EventHistory.Size()
 	original_event.mu.Lock()
-	shouldSkipHandlerExecution := original_event.EventStatus == "completed" || original_event.EventCompletedAt != nil
+	shouldSkipHandlerExecution := original_event.shouldSkipHandlerExecutionLocked()
+	for _, label := range original_event.EventPath {
+		if label == b.Label() {
+			original_event.mu.Unlock()
+			if shouldSkipHandlerExecution {
+				b.EventHistory.AddEvent(original_event)
+				b.resolveFindWaitersLocked(original_event)
+			}
+			b.mu.Unlock()
+			if shouldSkipHandlerExecution {
+				settleEventProcessing(original_event, 0)
+				b.trimEventHistory(true)
+			}
+			return original_event
+		}
+	}
+	if limit := b.EventHistory.MaxHistorySize; limit != nil && dispatchCall("abxbus_history_full", uint64(size), math.Float64bits(float64(*limit)), flag(b.EventHistory.MaxHistoryDrop)) != 0 {
+		original_event.mu.Unlock()
+		b.mu.Unlock()
+		panic(fmt.Sprintf("%s.emit(%s) rejected: history limit reached (%d/%d); set event_history.max_history_drop=true to drop old history instead.", b.Label(), original_event.EventType, size, *limit))
+	}
 	if event.Bus == nil {
 		original_event.Bus = b
 	}
@@ -604,28 +629,9 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 			original_event.dispatchCtx = context.Background()
 		}
 	}
-	for _, label := range original_event.EventPath {
-		if label == b.Label() {
-			original_event.mu.Unlock()
-			if shouldSkipHandlerExecution {
-				b.mu.Lock()
-				b.EventHistory.AddEvent(original_event)
-				b.resolveFindWaitersLocked(original_event)
-				b.mu.Unlock()
-				settleEventProcessing(original_event, 0)
-				b.trimEventHistory(true)
-			}
-			return original_event
-		}
-	}
 	original_event.EventPath = append(original_event.EventPath, b.Label())
 	original_event.EventPendingBusCount++
 	original_event.mu.Unlock()
-	b.trimEventHistory(false)
-	if b.EventHistory.MaxHistorySize != nil && *b.EventHistory.MaxHistorySize > 0 && !b.EventHistory.MaxHistoryDrop && b.EventHistory.Size() >= *b.EventHistory.MaxHistorySize {
-		panic(fmt.Sprintf("%s.emit(%s) rejected: history limit reached (%d/%d); set event_history.max_history_drop=true to drop old history instead.", b.Label(), original_event.EventType, b.EventHistory.Size(), *b.EventHistory.MaxHistorySize))
-	}
-	b.mu.Lock()
 	b.EventHistory.AddEvent(original_event)
 	b.resolveFindWaitersLocked(original_event)
 	if shouldSkipHandlerExecution {

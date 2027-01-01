@@ -12,6 +12,13 @@ use dispatch::{
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+// Host limits can exceed wasm32's usize. Saturate instead of wrapping
+// a large limit to zero (which would disable pressure entirely).
+#[no_mangle]
+pub extern "C" fn abxbus_history_full(size: u32, limit: f64, drop_old: bool) -> bool {
+    dispatch::history_full(size as usize, limit.ceil() as usize, drop_old)
+}
+
 fn result_status(value: u32) -> Option<types::EventResultStatus> {
     use types::EventResultStatus::*;
     match value {

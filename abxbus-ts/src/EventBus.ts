@@ -1005,29 +1005,20 @@ export class EventBus {
       return this._getEventProxyScopedToThisBus(original_event) as T
     }
 
-    if (!already_in_event_path) {
-      original_event.event_path.push(this.label)
-    }
-
-    if (original_event.event_parent_id && original_event.event_emitted_by_handler_id) {
-      const parent_result = original_event.event_parent?.event_results.get(original_event.event_emitted_by_handler_id)
-      if (parent_result) {
-        parent_result._linkEmittedChildEvent(original_event)
-      }
-    }
-
     this._trimEventHistory(false)
-    if (
-      this.event_history.max_history_size !== null &&
-      this.event_history.max_history_size > 0 &&
-      !this.event_history.max_history_drop &&
-      this.event_history.size >= this.event_history.max_history_size
-    ) {
+    const { size, max_history_size, max_history_drop } = this.event_history
+    if (core.abxbus_history_full(size, max_history_size ?? 0, max_history_drop)) {
       throw new Error(
         `${this.toString()}.emit(${original_event.event_type}) rejected: history limit reached (${this.event_history.size}/${this.event_history.max_history_size}); set event_history.max_history_drop=true to drop old history instead.`
       )
     }
 
+    // A rejected event must not suppress a later emit or keep its parent waiting.
+    original_event.event_path.push(this.label)
+    if (original_event.event_parent_id && original_event.event_emitted_by_handler_id) {
+      const parent_result = original_event.event_parent?.event_results.get(original_event.event_emitted_by_handler_id)
+      parent_result?._linkEmittedChildEvent(original_event)
+    }
     this.event_history.addEvent(original_event)
     this._trimEventHistory()
     this._resolveFindWaiters(original_event)

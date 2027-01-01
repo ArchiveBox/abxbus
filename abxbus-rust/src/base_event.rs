@@ -870,7 +870,10 @@ impl BaseEvent {
     #[doc(hidden)]
     pub fn should_skip_handler_execution(&self) -> bool {
         let event = self.inner.lock();
-        event.event_status == EventStatus::Completed || event.event_completed_at.is_some()
+        crate::dispatch::abxbus_should_skip_handler_execution(
+            event.event_status == EventStatus::Completed,
+            event.event_completed_at.is_some(),
+        )
     }
 
     pub(crate) fn notify_completed(&self) {

@@ -204,6 +204,7 @@ def test_shared_dispatch(runtime: str):
             list(pool.map(node, suites))
         return
     elif runtime == 'go':
+        suites += ('eventbus_admission',)
         # Build the whole package so file-local selections still have access
         # to helpers defined in other test files.
         names = []

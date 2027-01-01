@@ -2239,7 +2239,10 @@ impl EventBus {
             (
                 inner.event_id.clone(),
                 inner.event_path.contains(&bus_label),
-                inner.event_status == EventStatus::Completed || inner.event_completed_at.is_some(),
+                crate::dispatch::abxbus_should_skip_handler_execution(
+                    inner.event_status == EventStatus::Completed,
+                    inner.event_completed_at.is_some(),
+                ),
             )
         };
         let already_in_history = self.runtime.events.lock().contains_key(&event_id);
@@ -2262,9 +2265,8 @@ impl EventBus {
             }
             return Ok(event);
         }
-        event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
-
         self.register_in_history(event.clone(), pruned)?;
+        event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
 
         {
             let mut inner = event.inner.lock();
@@ -2717,12 +2719,15 @@ impl EventBus {
         let event_id = event.inner.lock().event_id.clone();
         self.trim_event_history(false, None);
 
-        if self.runtime.events.lock().contains_key(&event_id) {
-            self.runtime
-                .events
-                .lock()
-                .insert(event_id.clone(), event.clone());
-            let mut history_order = self.runtime.history_order.lock();
+        let (size, drop_old) = *self.runtime.history_options.lock();
+        let snapshot = Self::capture_context_snapshot();
+        // Concurrent emitters must not both see the final slot as free.
+        // Match destroy's map -> order lock order, and release both before
+        // trimming, which may need to inspect individual event locks.
+        let mut events = self.runtime.events.lock();
+        let mut history_order = self.runtime.history_order.lock();
+        if let Some(previous) = events.get_mut(&event_id) {
+            *previous = event;
             let mut seen = false;
             history_order.retain(|id| {
                 if id != &event_id {
@@ -2740,23 +2745,15 @@ impl EventBus {
             return Ok(());
         }
 
-        let (size, drop_old) = *self.runtime.history_options.lock();
-        if let Some(max_size) = size {
-            if max_size > 0 {
-                let current_size = self.runtime.history_order.lock().len();
-                if current_size >= max_size && !drop_old {
-                    // A peer may drain history as soon as this call returns.
-                    // Send the actual rejected counts, not a later sample.
-                    return Err(EmitError::HistoryLimitReached {
-                        size: current_size,
-                        max_history_size: max_size,
-                    });
-                }
-                // Trim after insertion so the new event's ancestry is retained.
-            }
+        let limit = size.unwrap_or_default();
+        if crate::dispatch::history_full(history_order.len(), limit, drop_old) {
+            return Err(EmitError::HistoryLimitReached {
+                size: history_order.len(),
+                max_history_size: limit,
+            });
         }
 
-        if let Some(snapshot) = Self::capture_context_snapshot() {
+        if let Some(snapshot) = snapshot {
             let mut contexts = self.runtime.event_contexts.lock();
             if contexts.insert(event_id.clone(), snapshot).is_none() {
                 self.runtime
@@ -2764,11 +2761,10 @@ impl EventBus {
                     .fetch_add(1, Ordering::SeqCst);
             }
         }
-        self.runtime
-            .events
-            .lock()
-            .insert(event_id.clone(), event.clone());
-        self.runtime.history_order.lock().push_back(event_id);
+        events.insert(event_id.clone(), event);
+        history_order.push_back(event_id);
+        drop(history_order);
+        drop(events);
         self.trim_event_history(true, pruned);
         Ok(())
     }

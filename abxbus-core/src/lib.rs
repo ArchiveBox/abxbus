@@ -479,6 +479,24 @@ mod _core {
     }
 
     #[pyfunction]
+    fn history_full(history: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = history.py();
+        let limit = history.getattr(pyo3::intern!(py, "max_history_size"))?;
+        Ok(abxbus::dispatch::history_full(
+            history.len()?,
+            limit.extract::<Option<f64>>()?.unwrap_or_default().ceil() as usize,
+            history
+                .getattr(pyo3::intern!(py, "max_history_drop"))?
+                .is_truthy()?,
+        ))
+    }
+
+    #[pyfunction]
+    fn should_skip_handler_execution(completed: bool, stamped: bool) -> bool {
+        abxbus::dispatch::abxbus_should_skip_handler_execution(completed, stamped)
+    }
+
+    #[pyfunction]
     fn settle_buses(pending: usize, settled: usize) -> usize {
         abxbus::dispatch::abxbus_settle_buses(pending, settled)
     }

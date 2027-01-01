@@ -1568,7 +1568,9 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         )
 
     def _should_skip_handler_execution(self) -> bool:
-        return self.event_status == EventStatus.COMPLETED or self.event_completed_at is not None
+        return _core.should_skip_handler_execution(
+            self.event_status == EventStatus.COMPLETED, self.event_completed_at is not None
+        )
 
     def _collect_handler_errors(
         self,

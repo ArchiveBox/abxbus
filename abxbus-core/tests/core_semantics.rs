@@ -73,6 +73,68 @@ fn attach(core: &Arc<Core>, name: &str) -> (Arc<Session>, String) {
     (host, bus_id)
 }
 
+#[test]
+fn concurrent_emitters_share_one_remaining_history_slot() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let (host, bus_id) = attach(&core, "CapacityAccounting");
+    host.dispatch(Request::UpdateHistory {
+        bus_id: bus_id.clone(),
+        max_history_size: Some(1),
+        max_history_drop: false,
+    })
+    .unwrap();
+
+    // Race independent calls at the same capacity boundary. Which caller
+    // wins is immaterial; every other caller must observe a full history.
+    let start = std::sync::Barrier::new(8);
+    let accepted = std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let start = &start;
+                let host = &host;
+                let bus_id = bus_id.clone();
+                scope.spawn(move || {
+                    let request = Request::EmitEvent {
+                        dispatch_context: None,
+                        integer_fields: vec![],
+                        bus_id,
+                        event: json!({"event_type":"CapacityEvent","seq":i})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    };
+                    start.wait();
+                    match host.dispatch(request).unwrap() {
+                        Reply::EventEmitted { event_id, .. } => Some(event_id),
+                        Reply::HistoryLimitReached {
+                            size: 1,
+                            max_history_size: 1,
+                        } => None,
+                        other => panic!("unexpected emit reply: {other:?}"),
+                    }
+                })
+            })
+            .collect();
+        calls
+            .into_iter()
+            .filter_map(|call| call.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(accepted.len(), 1);
+    let Reply::EventHistory { event_ids, .. } = host
+        .dispatch(Request::EventHistory {
+            bus_id,
+            event_id: None,
+            ids_only: true,
+            include_result_metadata: None,
+        })
+        .unwrap()
+    else {
+        panic!("missing history")
+    };
+    assert_eq!(event_ids, accepted);
+}
+
 fn register(host: &Arc<Session>, bus_id: &str, name: &str) -> String {
     let Reply::HandlerRegistered { handler_id } = host
         .dispatch(Request::RegisterHandler {

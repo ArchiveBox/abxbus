@@ -1818,7 +1818,7 @@ export class BaseEvent {
 
   _shouldSkipHandlerExecution(): boolean {
     const original = this._event_original ?? this
-    return original.event_status === 'completed' || original.event_completed_at !== null
+    return !!core.abxbus_should_skip_handler_execution(original.event_status === 'completed', original.event_completed_at !== null)
   }
 
   private dropFromZeroHistoryBuses(): void {

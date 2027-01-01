@@ -371,6 +371,19 @@ pub extern "C" fn abxbus_blocks_parent_completion(
     !same_event && same_parent && same_handler && linked
 }
 
+// Capacity is checked before acquiring a pending slot. Zero disables
+// retention, not dispatch; dropping buses trim after insertion instead.
+pub fn history_full(size: usize, limit: usize, drop_old: bool) -> bool {
+    !drop_old && limit > 0 && size >= limit
+}
+
+// A timestamp can survive serialization even if the status field was
+// omitted. Replaying such an event must never run its handlers again.
+#[no_mangle]
+pub extern "C" fn abxbus_should_skip_handler_execution(completed: bool, stamped: bool) -> bool {
+    completed || stamped
+}
+
 // A forwarded copy settles only its own acceptance. Already-in-path
 // redispatches settle zero copies and cancellation can settle several.
 #[no_mangle]

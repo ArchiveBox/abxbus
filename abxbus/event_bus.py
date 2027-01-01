@@ -1181,24 +1181,18 @@ class EventBus:
 
         should_skip_handler_execution = event._should_skip_handler_execution()  # pyright: ignore[reportPrivateUsage]
 
-        # Add this EventBus label to the event_path if not already there
         label = self.label
         already_in_event_path = label in event.event_path
-        if not already_in_event_path:
-            # preserve identity of the original object instead of creating a new one, so that the original object remains awaitable to get the result
-            # NOT: event = event.model_copy(update={'event_path': event.event_path + [self.name]})
-            event.event_path.append(label)
-        else:
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    '⚠️ %s.emit(%s) - Bus already in path, not adding again. Path: %s',
-                    self,
-                    event.event_type,
-                    event.event_path,
-                )
+        if already_in_event_path and logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                '⚠️ %s.emit(%s) - Bus already in path, not adding again. Path: %s',
+                self,
+                event.event_type,
+                event.event_path,
+            )
 
-        assert event.event_path, 'Missing event.event_path: list[str] (with at least one bus label recorded in it)'
-        for entry in event.event_path:
+        # Validate the proposed path without marking a rejected emit as seen.
+        for entry in event.event_path if already_in_event_path else (*event.event_path, label):
             name, separator, suffix = entry.rpartition('#')
             assert separator and name.isidentifier() and suffix.isalnum() and len(suffix) == 4, (
                 f'Event.event_path must be a list of EventBus labels BusName#abcd, got: {event.event_path}'
@@ -1214,21 +1208,17 @@ class EventBus:
         # So pressure is handled by policy:
         #   - max_history_drop=True  -> absorb and trim oldest history entries
         #   - max_history_drop=False -> reject new emits at max_history_size
-        if (
-            self.event_history.max_history_size is not None
-            and self.event_history.max_history_size > 0
-            and not self.event_history.max_history_drop
-        ):
-            if len(self.event_history) >= self.event_history.max_history_size:
-                # Before rejecting, opportunistically evict already-completed history entries.
-                # This preserves max_history_drop=False semantics (never dropping in-flight events)
-                # while avoiding needless backpressure when only completed entries are occupying the cap.
-                self._trim_event_history_if_needed()
-            if len(self.event_history) >= self.event_history.max_history_size:
+        if _core.history_full(self.event_history):
+            # Expired completions may release a slot, never evict live work.
+            self._trim_event_history_if_needed()
+            if _core.history_full(self.event_history):
                 raise RuntimeError(
                     f'{self} history limit reached ({len(self.event_history)}/{self.event_history.max_history_size}); '
                     'set event_history.max_history_drop=True to drop old history instead of rejecting new events'
                 )
+
+        if not already_in_event_path:
+            event.event_path.append(label)
 
         # Auto-start if needed
         self._flush_pending_handler_changes()

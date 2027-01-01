@@ -676,7 +676,11 @@ func (e *BaseEvent) signalCompleted() {
 func (e *BaseEvent) shouldSkipHandlerExecution() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.EventStatus == "completed" || e.EventCompletedAt != nil
+	return e.shouldSkipHandlerExecutionLocked()
+}
+
+func (e *BaseEvent) shouldSkipHandlerExecutionLocked() bool {
+	return dispatchCall("abxbus_should_skip_handler_execution", flag(e.EventStatus == "completed"), flag(e.EventCompletedAt != nil)) != 0
 }
 
 func (e *BaseEvent) doneChan() chan struct{} {
