@@ -1,0 +1,48 @@
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_1206c405c1d56a 29-32,46-55,68,87
+  s_13875c652141e9::t_19c8b8e312e789 39-45,56-60
+abxbus-core/src/session.rs
+  s_13875c652141e9::t_48707e2520f26b 511,533
+  s_13875c652141e9::t_f0c5715efba94f 179-195
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_f8a1f8e58c9f86 165,167
+  s_13875c652141e9::t_501ee820e61c8b 174,178,186,189,205,211
+abxbus/_session.py
+  s_13875c652141e9::t_48707e2520f26b 264
+  s_13875c652141e9::t_1206c405c1d56a 133-135,137,263,265
+  s_13875c652141e9::t_add688a9d9bd66 136
+abxbus-rust/src/shared.rs
+  s_13875c652141e9::t_48707e2520f26b 264-265,303-308,323-332
+  s_13875c652141e9::t_3a545f33279978 252-258
+  s_13875c652141e9::t_add688a9d9bd66 355,360-369
+abxbus-rust/src/protocol.rs
+  s_13875c652141e9::t_48707e2520f26b 159-160
+abxbus-rust/src/typed.rs
+  s_13875c652141e9::t_48707e2520f26b 364-373
+abxbus/_core.pyi
+  s_13875c652141e9::t_add688a9d9bd66 4-6,12-13
+abxbus-ts/src/Session.ts
+  s_13875c652141e9::t_48707e2520f26b 185
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_3a545f33279978 1792-1794
+  s_13875c652141e9::t_48707e2520f26b 3090
+  s_13875c652141e9::t_1206c405c1d56a 1790-1791
+abxbus-go/session.go
+  s_13875c652141e9::t_1206c405c1d56a 189,221-224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "392fdf8243d8ababd6459de3e5eed0d162ff3e07",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
