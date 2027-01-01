@@ -2,14 +2,22 @@
 //! registrations, references to emitted events, and outstanding invocations.
 pub use abxbus;
 mod ffi;
+#[cfg(all(unix, feature = "node"))]
+mod node;
 pub mod protocol;
 mod session;
-#[cfg(feature = "tachyon")]
+#[cfg(all(unix, feature = "tachyon"))]
 pub mod tachyon;
 pub use session::{Core, EventStore, InMemoryStore, Session};
 
 use protocol::{CoreToHostMessage, HostToCoreMessage};
 use std::sync::Arc;
+
+#[cfg(all(unix, feature = "tachyon", any(feature = "node", feature = "python")))]
+fn reply_pool() -> &'static futures::executor::ThreadPool {
+    static POOL: std::sync::OnceLock<futures::executor::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| futures::executor::ThreadPool::new().expect("reply pool"))
+}
 
 #[cfg(feature = "python")]
 #[pyo3::pymodule]
@@ -17,11 +25,11 @@ mod _core {
     use pyo3::class::gc::{PyTraverseError, PyVisit};
     use pyo3::prelude::*;
 
-    #[cfg(feature = "tachyon")]
+    #[cfg(all(unix, feature = "tachyon"))]
     #[pyclass(frozen)]
     struct TachyonTransport(crate::tachyon::TachyonTransport);
 
-    #[cfg(feature = "tachyon")]
+    #[cfg(all(unix, feature = "tachyon"))]
     #[pymethods]
     impl TachyonTransport {
         #[new]
@@ -50,17 +58,13 @@ mod _core {
             callback: Py<PyAny>,
         ) -> PyResult<()> {
             use pyo3::exceptions::PyValueError;
-            static POOL: std::sync::OnceLock<futures::executor::ThreadPool> =
-                std::sync::OnceLock::new();
             let operation = serde_json::from_slice(request)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             // Submit before returning so the next sync operation cannot
             // overtake this one. Never occupy a Python executor thread per
             // wait: a full executor would deadlock on nested handler calls.
             let reply = py.detach(|| self.0.request_async(operation));
-            let pool =
-                POOL.get_or_init(|| futures::executor::ThreadPool::new().expect("reply pool"));
-            pool.spawn_ok(async move {
+            crate::reply_pool().spawn_ok(async move {
                 let value = reply
                     .await
                     .and_then(|reply| serde_json::to_vec(&reply).map_err(|e| e.to_string()));

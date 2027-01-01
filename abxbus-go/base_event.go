@@ -61,6 +61,8 @@ type BaseEvent struct {
 	Bus               *EventBus               `json:"-"`
 	EventResults      map[string]*EventResult `json:"-"`
 	eventResultOrder  []string
+	invocationID      uint64
+	deliveryErr       error
 	dispatchCtx       context.Context `json:"-"`
 	mu                sync.Mutex
 	done_ch           chan struct{}
@@ -720,6 +722,12 @@ func (e *BaseEvent) waitWithContext(ctx context.Context, options ...*EventWaitOp
 		ctx = ctx2
 	}
 	if opts.FirstResult {
+		e.mu.Lock()
+		bus := e.Bus
+		e.mu.Unlock()
+		if bus != nil && bus.session != nil {
+			return bus.session.wait(e, false, opts)
+		}
 		if err := e.waitForFirstResultOrCompletion(ctx); err != nil {
 			return nil, err
 		}
@@ -735,6 +743,12 @@ func (e *BaseEvent) waitWithContext(ctx context.Context, options ...*EventWaitOp
 	doneCh := e.doneChan()
 	select {
 	case <-doneCh:
+		e.mu.Lock()
+		err := e.deliveryErr
+		e.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		return e, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -770,6 +784,9 @@ func (e *BaseEvent) nowWithContext(ctx context.Context, options ...*EventWaitOpt
 	e.mu.Unlock()
 	if bus == nil {
 		return nil, errors.New("event has no bus attached")
+	}
+	if bus.session != nil {
+		return bus.session.wait(e, true, opts)
 	}
 	e.markBlocksParentCompletionIfAwaitedFromEmittingHandler()
 	if opts.FirstResult {
@@ -866,7 +883,7 @@ func (e *BaseEvent) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 			if activeCtx := current.handler; activeCtx != nil && activeCtx.Err() != nil {
 				return event
 			}
-			if bus.locks.getLockForEvent(event) != nil {
+			if bus.session == nil && bus.locks.getLockForEvent(event) != nil {
 				active.ensureQueueJumpPause(bus)
 			}
 			if event.EventEmittedByHandlerID == nil {

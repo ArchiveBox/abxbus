@@ -1,15 +1,9 @@
 package main
 
-/*
-#include <stdlib.h>
-#include "../include/abxbus.h"
-*/
-import "C"
 import (
-	"encoding/json"
+	"context"
 	"fmt"
-	"os"
-	"unsafe"
+	"time"
 
 	"github.com/ArchiveBox/abxbus/abxbus-go/v2"
 )
@@ -19,58 +13,46 @@ type PyTsIntResultEvent struct {
 	Label string `json:"label"`
 }
 
-type reply struct {
-	Type         string          `json:"type"`
-	BusID        string          `json:"bus_id"`
-	HandlerID    string          `json:"handler_id"`
-	InvocationID uint64          `json:"invocation_id"`
-	Event        json.RawMessage `json:"event"`
-	Message      string          `json:"message"`
-}
-
 func main() {
-	path := C.CString(os.Args[1])
-	defer C.free(unsafe.Pointer(path))
-	client := C.abxbus_connect(1, path)
-	if client == nil {
-		panic("connect")
+	bus := abxbus.NewEventBus("CrossRuntime", nil)
+	defer bus.Destroy()
+	timeout := 5.0
+	emitted := bus.Emit(PyTsIntResultEvent{Value: 17, Label: "child"})
+	done, err := emitted.Now(&abxbus.EventWaitOptions{Timeout: &timeout})
+	if err != nil || done != emitted {
+		panic(fmt.Sprintf("Go emit failed: %v", err))
 	}
-	defer C.abxbus_disconnect(client)
-	request := func(fields map[string]any) reply {
-		data, err := json.Marshal(fields)
+	number, err := done.EventResult()
+	if err != nil || number != float64(18) {
+		panic(fmt.Sprintf("unexpected increment: %v (%T), %v", number, number, err))
+	}
+	received := make(chan string, 1)
+	bus.On("PyTsIntResultEvent", "double", func(event *abxbus.BaseEvent, ctx context.Context) (any, error) {
+		payload, err := abxbus.EventPayloadAs[PyTsIntResultEvent](event)
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
-		msg := C.CString(string(data))
-		defer C.free(unsafe.Pointer(msg))
-		ptr := C.abxbus_request(client, msg)
-		defer C.abxbus_release(ptr)
-		var r reply
-		if err := json.Unmarshal([]byte(C.GoString(ptr)), &r); err != nil {
-			panic(err)
+		if payload.Label != "parent" {
+			return nil, fmt.Errorf("missing label")
 		}
-		if r.Type == "error" {
-			panic(r.Message)
+		received <- event.EventID
+		return payload.Value * 2, nil
+	}, nil)
+	fmt.Println(bus.ID)
+	select {
+	case id := <-received:
+		if !bus.WaitUntilIdle(&timeout) {
+			panic("bus not idle")
 		}
-		return r
+		event, err := bus.Find(PyTsIntResultEvent{}, nil, &abxbus.FindOptions{Equals: map[string]any{"event_id": id}})
+		if err != nil || event == nil {
+			panic(fmt.Sprintf("missing event: %v", err))
+		}
+		results, err := event.EventResultsList()
+		if err != nil || len(results) != 2 {
+			panic(fmt.Sprintf("missing results: %v, %v", results, err))
+		}
+	case <-time.After(15 * time.Second):
+		panic("no invocation")
 	}
-	bus := request(map[string]any{"type": "register_bus", "name": "CrossRuntime"})
-	handler := request(map[string]any{"type": "register_handler", "bus_id": bus.BusID, "event_pattern": "PyTsIntResultEvent", "handler_name": "double"})
-	fmt.Println(bus.BusID)
-	call := request(map[string]any{"type": "wait_invocation", "timeout": 15})
-	if call.Type != "invoke_handler" || call.HandlerID != handler.HandlerID {
-		panic("unexpected invocation")
-	}
-	event, err := abxbus.BaseEventFromJSON(call.Event)
-	if err != nil {
-		panic(err)
-	}
-	payload, err := abxbus.EventPayloadAs[PyTsIntResultEvent](event)
-	if err != nil {
-		panic(err)
-	}
-	if payload.Label != "parent" {
-		panic("missing label")
-	}
-	request(map[string]any{"type": "handler_outcome", "invocation_id": call.InvocationID, "outcome": map[string]any{"status": "completed", "result": payload.Value * 2}})
 }

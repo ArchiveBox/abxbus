@@ -1435,7 +1435,23 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         if self.event_status == EventStatus.COMPLETED:
             self.event_status = EventStatus.PENDING
             self.event_started_at = None
+        resolved_timeout = timeout if timeout is not None and timeout > 0 else None
         for handler_id, handler in handlers.items():
+            # Registration and emit have already validated these inputs.
+            # Only an existing result needs the reset path; a freshly built
+            # one already has clean timestamps, errors and timeout state.
+            if isinstance(handler, EventHandler) and handler.id not in self.event_results:
+                event_result: EventResult[Any] = EventResult.construct_pending_handler_result(
+                    event_id=self.event_id,
+                    handler=handler,
+                    status='pending',
+                    timeout=resolved_timeout,
+                    result_type=self.event_result_type,
+                )
+                event_result._event_results_changed_signal = self._event_results_changed_signal  # pyright: ignore[reportPrivateUsage]
+                self.event_results[handler.id] = event_result
+                pending_results[handler_id] = event_result
+                continue
             event_result = self.event_result_update(
                 handler=handler,
                 eventbus=eventbus,
@@ -1447,7 +1463,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             event_result.started_at = None
             event_result.completed_at = None
             event_result.status = 'pending'
-            event_result.timeout = timeout if timeout is not None and timeout > 0 else None
+            event_result.timeout = resolved_timeout
             event_result.result_type = self.event_result_type
             event_result._reset_timeout_diagnostic_state()  # pyright: ignore[reportPrivateUsage]
             pending_results[handler_id] = event_result

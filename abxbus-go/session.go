@@ -1,0 +1,224 @@
+package abxbus
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"runtime"
+	"unsafe"
+)
+
+type session struct {
+	client  uintptr
+	request func(uintptr, string) *byte
+	length  func(*byte) uintptr
+	release func(*byte)
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+type coreReply struct {
+	Type         string       `json:"type"`
+	BusID        string       `json:"bus_id"`
+	HandlerID    string       `json:"handler_id"`
+	InvocationID uint64       `json:"invocation_id"`
+	Event        *BaseEvent   `json:"event"`
+	Events       []*BaseEvent `json:"events"`
+	Idle         bool         `json:"idle"`
+	Message      string       `json:"message"`
+}
+
+func (s *session) call(operation map[string]any) (coreReply, error) {
+	defer runtime.KeepAlive(s)
+	var reply coreReply
+	msg, err := json.Marshal(operation)
+	if err != nil {
+		return reply, err
+	}
+	ptr := s.request(s.client, string(msg))
+	if ptr == nil {
+		return reply, errors.New("abxbus_request failed")
+	}
+	defer s.release(ptr)
+	// The borrowed bytes live only until release. JSON decoding copies
+	// the fields retained by native events and handlers.
+	if err := json.Unmarshal(unsafe.Slice(ptr, s.length(ptr)), &reply); err != nil {
+		return reply, err
+	}
+	if reply.Type == "error" {
+		return reply, errors.New(reply.Message)
+	}
+	return reply, nil
+}
+
+func (s *session) must(operation map[string]any) coreReply {
+	reply, err := s.call(operation)
+	if err != nil {
+		panic(err)
+	}
+	return reply
+}
+
+func connectSession(bus *EventBus, path, id string) *session {
+	s := openSession(path)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	options := map[string]any{
+		"max_history_size": bus.EventHistory.MaxHistorySize, "max_history_drop": bus.EventHistory.MaxHistoryDrop,
+		"event_concurrency": bus.EventConcurrency, "event_timeout": bus.EventTimeout,
+		"event_slow_timeout": bus.EventSlowTimeout, "event_ttl": bus.EventTTL, "event_result_ttl": bus.EventResultTTL,
+		"event_handler_concurrency": bus.EventHandlerConcurrency, "event_handler_completion": bus.EventHandlerCompletion,
+		"event_handler_slow_timeout": bus.EventHandlerSlowTimeout, "event_handler_detect_file_paths": bus.EventHandlerDetectFilePaths,
+	}
+	if id != "" {
+		options["id"] = id
+	}
+	bus.ID = s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options}).BusID
+	return s
+}
+
+func (s *session) register(h *EventHandler) error {
+	_, err := s.call(map[string]any{"type": "register_handler", "bus_id": h.EventBusID, "handler_name": h.HandlerName, "event_pattern": h.EventPattern,
+		"options": map[string]any{"id": h.ID, "handler_file_path": h.HandlerFilePath, "handler_registered_at": h.HandlerRegisteredAt,
+			"handler_timeout": h.HandlerTimeout, "handler_slow_timeout": h.HandlerSlowTimeout, "handler_result_ttl": h.HandlerResultTTL}})
+	return err
+}
+
+func (s *session) listen(bus *EventBus) {
+	for {
+		call, err := s.call(map[string]any{"type": "wait_invocation"})
+		if err != nil {
+			s.cancel()
+			return
+		}
+		bus.mu.Lock()
+		handler := bus.handlers[call.HandlerID]
+		bus.mu.Unlock()
+		// Rust controls concurrency and order. A handler may itself need
+		// a second callback on this connection before it can return.
+		go s.invoke(bus, handler, call)
+	}
+}
+
+func (s *session) invoke(bus *EventBus, h *EventHandler, call coreReply) {
+	var value any
+	err := errors.New("unknown handler")
+	if h != nil {
+		event := call.Event
+		event.Bus = bus
+		event.invocationID = call.InvocationID
+		result := NewEventResult(event, h)
+		result.markStarted()
+		ctx := context.WithValue(s.ctx, handlerExecutionContextKey{}, result)
+		err = bus.locks.runWithHandlerDispatchContext(result, ctx, func() error {
+			var handlerErr error
+			value, handlerErr = h.Handle(ctx, event)
+			return handlerErr
+		})
+		if err == nil {
+			err = event.validateResultValue(value)
+		}
+	}
+	outcome := map[string]any{"status": "completed", "result": value}
+	if err != nil {
+		outcome = map[string]any{"status": "error", "error": err.Error()}
+	}
+	_, err = s.call(map[string]any{"type": "handler_outcome", "invocation_id": call.InvocationID, "outcome": outcome})
+	if err != nil && err.Error() != "stale invocation" && s.ctx.Err() == nil {
+		SlowWarningLogger(err.Error())
+	}
+}
+
+func (s *session) emit(bus *EventBus, event *BaseEvent) {
+	if active := bus.locks.currentHandler().result; active != nil && event.EventParentID != nil && *event.EventParentID == active.EventID {
+		event.invocationID = active.Event.invocationID
+		s.must(map[string]any{"type": "emit_child", "invocation_id": event.invocationID, "event": event})
+	} else {
+		s.must(map[string]any{"type": "emit_event", "bus_id": bus.ID, "event": event})
+	}
+	event.Bus = bus
+	event.EventPath = append(event.EventPath, bus.Label())
+	event.EventPendingBusCount++
+	go func() {
+		_, err := s.wait(event, false, EventWaitOptions{})
+		if err != nil {
+			event.mu.Lock()
+			event.deliveryErr = err
+			event.mu.Unlock()
+			event.signalCompleted()
+			return
+		}
+		_, _ = s.call(map[string]any{"type": "release_event", "event_id": event.EventID})
+	}()
+}
+
+func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOptions) (*BaseEvent, error) {
+	operation := map[string]any{"type": "wait_event_completed", "event_id": event.EventID,
+		"options": map[string]any{"timeout": options.Timeout, "first_result": options.FirstResult}}
+	if immediate {
+		operation["type"] = "await_event"
+		if event.invocationID != 0 {
+			operation["invocation_id"] = event.invocationID
+		}
+	}
+	reply, err := s.call(operation)
+	event.mu.Lock()
+	// A full completion may arrive before a prior first-result reply.
+	// Never regress the caller's object to that earlier snapshot.
+	if event.EventStatus == "completed" {
+		event.mu.Unlock()
+		return event, nil
+	}
+	if err != nil {
+		event.mu.Unlock()
+		return nil, err
+	}
+	snapshot := reply.Event
+	event.EventStatus = snapshot.EventStatus
+	event.EventStartedAt = snapshot.EventStartedAt
+	event.EventCompletedAt = snapshot.EventCompletedAt
+	event.EventPath = snapshot.EventPath
+	event.EventBlocksParentCompletion = snapshot.EventBlocksParentCompletion
+	event.EventPendingBusCount = snapshot.EventPendingBusCount
+	event.EventResults = snapshot.EventResults
+	event.eventResultOrder = snapshot.eventResultOrder
+	for _, result := range event.EventResults {
+		result.Event = event
+	}
+	event.mu.Unlock()
+	if snapshot.EventStatus == "completed" {
+		event.signalCompleted()
+	}
+	return event, nil
+}
+
+func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) bool, options *FilterOptions) ([]*BaseEvent, error) {
+	past, window := normalizePast(options.Past)
+	enabled, timeout := normalizeFuture(options.Future)
+	var future any = enabled
+	if timeout != nil {
+		future = *timeout
+	}
+	operation := map[string]any{"type": "filter", "bus_id": bus.ID, "event_pattern": pattern, "past": past, "past_window": window,
+		"future": future, "where_filter": options.Equals}
+	if options.ChildOf != nil {
+		operation["child_of"] = options.ChildOf.EventID
+	}
+	if where == nil {
+		operation["limit"] = options.Limit
+	}
+	reply, err := s.call(operation)
+	if err != nil {
+		return nil, err
+	}
+	events := reply.Events[:0]
+	for _, event := range reply.Events {
+		event.Bus = bus
+		if where == nil || where(event) {
+			events = append(events, event)
+		}
+		if options.Limit != nil && len(events) >= *options.Limit {
+			break
+		}
+	}
+	return events, nil
+}

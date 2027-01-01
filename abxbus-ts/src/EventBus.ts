@@ -1,6 +1,7 @@
 import { BaseEvent, validateOptionalSecondsAtLeastMinusOne, type BaseEventJSON } from './BaseEvent.js'
 import { EventHistory } from './EventHistory.js'
 import { PendingEventQueue } from './core.js'
+import { Session } from './Session.js'
 import { EventResult } from './EventResult.js'
 import { captureAsyncContext } from './async_context.js'
 import { _runWithSlowMonitor, _runWithTimeout } from './timing.js'
@@ -240,6 +241,8 @@ export class EventBus {
     return normalized
   }
 
+  readonly _session?: Session
+
   constructor(name: string = 'EventBus', options: EventBusOptions = {}) {
     this.id = options.id ?? uuidv7()
     this.name = name
@@ -271,6 +274,10 @@ export class EventBus {
     this.ttl_deadlines_by_event_id = new Map()
     this.ttl_backfill_policy_signature = this._ttlBackfillPolicySignature()
     this.destroyed = false
+    const path = arguments[0] && typeof process !== 'undefined' && process.env?.ABXBUS_CORE_SOCKET
+    if (path) {
+      this._session = new Session(this, path, process.env.ABXBUS_CORE_LIBRARY ?? 'abxbus_core.node', options.id)
+    }
 
     this.all_instances.add(this)
 
@@ -951,6 +958,7 @@ export class EventBus {
       return Promise.resolve()
     }
     const finish = (): void => {
+      this._session?.close()
       this.destroyed = true
       this.all_instances.discard(this)
       this.runloop_running = false
@@ -1006,6 +1014,7 @@ export class EventBus {
       handler_entry._detectHandlerFilePath()
     }
 
+    this._session?.register(handler_entry)
     this.handlers.set(handler_entry.id, handler_entry)
     const ids = this.handlers_by_key.get(handler_entry.event_pattern)
     if (ids) ids.push(handler_entry.id)
@@ -1029,6 +1038,7 @@ export class EventBus {
       }
       const handler_id = entry.id
       if (handler === undefined || (match_by_id ? handler_id === handler : entry.handler === (handler as EventHandlerCallable))) {
+        this._session?.unregister(handler_id)
         this.handlers.delete(handler_id)
         this._removeIndexedHandler(entry.event_pattern, handler_id)
         this.scheduleMicrotask(() => {
@@ -1064,6 +1074,10 @@ export class EventBus {
       // we want to capture the context at the emit site and use it when running handlers
       // because events may be handled async in a separate context than the emit site
       original_event._setDispatchContext(captureAsyncContext())
+    }
+    if (this._session) {
+      this._session.emit(original_event)
+      return original_event as T
     }
     const should_skip_handler_execution = original_event._shouldSkipHandlerExecution()
     const already_in_event_path = original_event.event_path.includes(this.label)
@@ -1147,6 +1161,15 @@ export class EventBus {
   ): Promise<T | null> {
     const where = typeof where_or_options === 'function' ? where_or_options : () => true
     const options = typeof where_or_options === 'function' ? maybe_options : where_or_options
+    if (this._session && typeof where_or_options !== 'function') {
+      const { limit, ...fields } = options
+      const matches = await this._session.filter<T>(
+        event_pattern,
+        { ...fields, limit: 1 } as FilterOptions<T>,
+        limit === undefined ? undefined : (event) => Reflect.get(event, 'limit') === limit
+      )
+      return matches[0] ?? null
+    }
     // `limit` field-equality filter would collide with filter()'s cap arg; route it through `where`.
     let effective_where = where
     let effective_options: FindOptions<T> = options
@@ -1174,6 +1197,9 @@ export class EventBus {
     this._raiseIfDestroyed()
     const where = typeof where_or_options === 'function' ? where_or_options : () => true
     const options = typeof where_or_options === 'function' ? maybe_options : where_or_options
+    if (this._session) {
+      return this._session.filter<T>(event_pattern, options, typeof where_or_options === 'function' ? where : undefined)
+    }
     const matches = await this.event_history.filter(event_pattern as EventPattern<T> | '*', where, {
       ...options,
       event_is_child_of: (event, ancestor) => this.eventIsChildOf(event, ancestor),
@@ -1210,6 +1236,7 @@ export class EventBus {
 
   async waitUntilIdle(timeout: number | null = null): Promise<boolean> {
     this._raiseIfDestroyed()
+    if (this._session) return this._session.waitUntilIdle(timeout)
     return await this.locks.waitForIdle(timeout)
   }
 

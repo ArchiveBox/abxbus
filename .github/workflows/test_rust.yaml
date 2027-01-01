@@ -92,7 +92,10 @@ jobs:
           workspaces: abxbus-core -> target
       - run: cargo test --locked --manifest-path abxbus-core/Cargo.toml --test core_semantics
       - run: cargo test --locked --manifest-path abxbus-core/Cargo.toml --features tachyon --test tachyon
-      - run: cargo build --locked --manifest-path abxbus-core/Cargo.toml --features tachyon
+      - run: |
+          cargo build --locked --manifest-path abxbus-core/Cargo.toml --features node --lib
+          install -m 755 abxbus-core/target/debug/libabxbus_core.so abxbus-core/target/debug/abxbus_core.node
+          cargo build --locked --manifest-path abxbus-core/Cargo.toml --features tachyon
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: abxbus-go/go.mod

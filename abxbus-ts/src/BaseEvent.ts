@@ -634,6 +634,7 @@ export class BaseEvent {
   _event_dispatch_context?: unknown | null // captured AsyncLocalStorage context at dispatch site, used to restore that context when running handlers
 
   _event_completed_signal: Deferred<this> | null
+  _completion?: Promise<void>
   _lock_for_event_handler: AsyncLock | null
   constructor(data: BaseEventInit<Record<string, unknown>> = {}) {
     assertNoReservedUserEventFields(data as Record<string, unknown>, 'BaseEvent')
@@ -1599,6 +1600,9 @@ export class BaseEvent {
     if (!this.event_bus && original.event_status !== 'completed') {
       return this._withEventResultMethods(Promise.reject(new Error('event has no bus attached')))
     }
+    if (original.event_bus?._session && original.event_status !== 'completed') {
+      return this._withEventResultMethods(original.event_bus._session.wait(original, true, options).then(() => this))
+    }
     original._markBlocksParentCompletionIfAwaitedFromEmittingHandler()
     const resolved_timeout_seconds = options.timeout ?? null
     const processing =
@@ -1626,6 +1630,12 @@ export class BaseEvent {
     }
     if (!this.event_bus && original.event_status !== 'completed') {
       return this._withEventResultMethods(Promise.reject(new Error('event has no bus attached')))
+    }
+    if (original.event_bus?._session && original.event_status !== 'completed') {
+      if (original._completion && !options.first_result && !options.timeout) {
+        return this._withEventResultMethods(original._completion.then(() => this))
+      }
+      return this._withEventResultMethods(original.event_bus._session.wait(original, false, options).then(() => this))
     }
     if (options.first_result) {
       return this._withEventResultMethods(this._waitForFirstResultOrCompletion(options))

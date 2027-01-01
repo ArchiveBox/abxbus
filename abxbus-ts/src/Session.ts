@@ -1,0 +1,192 @@
+import { BaseEvent, type EventWaitOptions } from './BaseEvent.js'
+import type { EventBus } from './EventBus.js'
+import type { EventHandler } from './EventHandler.js'
+import { EventResult } from './EventResult.js'
+import { createAsyncLocalStorage } from './async_context.js'
+import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
+
+type Reply = {
+  bus_id: string
+  handler_id: string
+  invocation_id: number
+  event: unknown
+  events: unknown[]
+  idle: boolean
+}
+
+type Transport = {
+  request: (operation: object) => Reply
+  requestAsync: (operation: object) => Promise<Reply>
+}
+
+// Load the addon only for a named, shared bus. The embedded module must
+// remain importable without a Node loader in browsers and other runtimes.
+export class Session {
+  private readonly transport: Transport
+  private readonly invocation = createAsyncLocalStorage()
+  private listening = false
+  private closed = false
+
+  constructor(
+    private readonly bus: EventBus,
+    path: string,
+    library: string,
+    id?: string
+  ) {
+    const addon = { exports: {} as { TachyonTransport: new (path: string) => Transport } }
+    process.dlopen(addon as NodeJS.Module, library)
+    this.transport = new addon.exports.TachyonTransport(path)
+    const options = {
+      id: id ?? null,
+      max_history_size: bus.event_history.max_history_size,
+      max_history_drop: bus.event_history.max_history_drop,
+      event_concurrency: bus.event_concurrency,
+      event_handler_concurrency: bus.event_handler_concurrency,
+      event_handler_completion: bus.event_handler_completion,
+      event_handler_detect_file_paths: bus.event_handler_detect_file_paths,
+      event_timeout: bus.event_timeout,
+      event_slow_timeout: bus.event_slow_timeout,
+      event_ttl: bus.event_ttl,
+      event_result_ttl: bus.event_result_ttl,
+      event_handler_slow_timeout: bus.event_handler_slow_timeout,
+    }
+    bus.id = this.transport.request({ type: 'register_bus', name: bus.name, options }).bus_id
+  }
+
+  register(handler: EventHandler): void {
+    const {
+      eventbus_id,
+      event_pattern,
+      handler_name,
+      id,
+      handler_file_path,
+      handler_timeout,
+      handler_slow_timeout,
+      handler_result_ttl,
+      handler_registered_at,
+    } = handler
+    const options = { id, handler_file_path, handler_timeout, handler_slow_timeout, handler_result_ttl, handler_registered_at }
+    this.transport.request({ type: 'register_handler', bus_id: eventbus_id, event_pattern, handler_name, options })
+    if (!this.listening) {
+      this.listening = true
+      void this.listen()
+    }
+  }
+
+  unregister(handler_id: string): void {
+    this.transport.request({ type: 'unregister_handler', bus_id: this.bus.id, handler_id })
+  }
+
+  private async listen(): Promise<void> {
+    try {
+      while (!this.closed) {
+        const call = await this.transport.requestAsync({ type: 'wait_invocation' })
+        // Awaiting the callback here would prevent the daemon from invoking
+        // a child handler on this same connection.
+        if (!this.closed) void this.invocation!.run(call.invocation_id, () => this.invoke(call))
+      }
+    } catch (error) {
+      if (!this.closed) throw error
+    }
+  }
+
+  private async invoke(call: Reply): Promise<void> {
+    let outcome: object
+    try {
+      const event = BaseEvent.fromJSON(call.event)
+      event.event_bus = this.bus
+      const handler = this.bus.handlers.get(call.handler_id)
+      if (!handler) throw new Error('unknown handler')
+      const result = new EventResult({ event, handler })
+      result.update({ status: 'started' })
+      const scoped = this.bus._getEventProxyScopedToThisBus(event, result)
+      const value = await handler._handler_async(scoped)
+      result.update({ result: value as typeof result.result })
+      if (result.error) throw result.error
+      outcome = { status: 'completed', result: result.result ?? null }
+    } catch (error) {
+      outcome = { status: 'error', error: String(error) }
+    }
+    if (this.closed) return
+    try {
+      await this.transport.requestAsync({ type: 'handler_outcome', invocation_id: call.invocation_id, outcome })
+    } catch (error) {
+      if (!this.closed && (!(error instanceof Error) || error.message !== 'stale invocation')) throw error
+    }
+  }
+
+  emit(event: BaseEvent): void {
+    const invocation_id = this.invocation?.getStore()
+    const payload = event.toJSON()
+    if (invocation_id && event.event_parent_id) {
+      this.transport.request({ type: 'emit_child', invocation_id, event: payload })
+    } else {
+      this.transport.request({ type: 'emit_event', bus_id: this.bus.id, event: payload })
+    }
+    event.event_path.push(this.bus.label)
+    event.event_pending_bus_count++
+    // Release only after receiving the terminal snapshot. A first_result
+    // request is not a completion subscription and cannot release the event.
+    event._completion = this.wait(event, false, {}).then(() => {
+      if (!this.closed) this.transport.request({ type: 'release_event', event_id: event.event_id })
+    })
+    // Retain a rejection for wait() even if the peer exits before it is called.
+    void event._completion.catch(() => undefined)
+  }
+
+  async wait<T extends BaseEvent>(event: T, immediate: boolean, options: EventWaitOptions): Promise<T> {
+    const operation = immediate
+      ? { type: 'await_event', invocation_id: this.invocation?.getStore() ?? null }
+      : { type: 'wait_event_completed' }
+    const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
+    if (event.event_status === 'completed') return event
+    const model = event.constructor as unknown as { fromJSON(data: unknown): T }
+    const snapshot = model.fromJSON(reply.event)
+    event.event_path = snapshot.event_path
+    event.event_started_at = snapshot.event_started_at
+    event.event_completed_at = snapshot.event_completed_at
+    event.event_pending_bus_count = snapshot.event_pending_bus_count
+    event.event_blocks_parent_completion = snapshot.event_blocks_parent_completion
+    event.event_status = snapshot.event_status
+    event.event_results.clear()
+    for (const [id, result] of snapshot.event_results) {
+      result.event = event
+      event.event_results.set(id, result)
+    }
+    return event
+  }
+
+  async filter<T extends BaseEvent>(pattern: EventPattern<T>, options: FilterOptions<T>, where?: (event: T) => boolean): Promise<T[]> {
+    const { past = true, future = false, child_of, limit, ...where_filter } = options
+    if (limit != null && limit <= 0) return []
+    const reply = await this.transport.requestAsync({
+      type: 'filter',
+      bus_id: this.bus.id,
+      event_pattern: normalizeEventPattern(pattern),
+      past: past !== false,
+      past_window: typeof past === 'number' ? Math.max(0, past) : null,
+      future: typeof future === 'number' ? Math.max(0, future) : future,
+      child_of: child_of?.event_id ?? null,
+      where_filter,
+      limit: where ? null : (limit ?? null),
+    })
+    const matches: T[] = []
+    for (const record of reply.events) {
+      const event = BaseEvent.fromJSON(record) as T
+      event.event_bus = this.bus
+      if (!where || where(event)) matches.push(event)
+      if (limit != null && matches.length >= limit) break
+    }
+    return matches
+  }
+
+  async waitUntilIdle(timeout: number | null): Promise<boolean> {
+    const reply = await this.transport.requestAsync({ type: 'wait_bus_idle', bus_id: this.bus.id, timeout })
+    return reply.idle
+  }
+
+  close(): void {
+    this.closed = true
+    this.transport.request({ type: 'close_session' })
+  }
+}

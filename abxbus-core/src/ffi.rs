@@ -20,7 +20,7 @@ pub unsafe extern "C" fn abxbus_connect(version: u16, path: *const c_char) -> *m
         let core = CORE.get_or_init(|| Arc::new(Core::new(InMemoryStore::default())));
         return Box::into_raw(Box::new(Client(Box::new(core.connect()))));
     }
-    #[cfg(feature = "tachyon")]
+    #[cfg(all(unix, feature = "tachyon"))]
     {
         // SAFETY: caller owns a NUL-terminated path for the duration of this call.
         if let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() {
@@ -54,6 +54,16 @@ pub unsafe extern "C" fn abxbus_request(
         .ok()
         .and_then(|bytes| CString::new(bytes).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn abxbus_reply_len(reply: *const c_char) -> usize {
+    // A host that borrows the reply for decoding needs a bounded byte
+    // slice, not a second allocation or an unbounded pointer scan.
+    if reply.is_null() {
+        return 0;
+    }
+    unsafe { CStr::from_ptr(reply) }.to_bytes().len()
 }
 
 #[no_mangle]

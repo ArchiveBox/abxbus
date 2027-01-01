@@ -475,7 +475,9 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     if ('result' in record) {
       result.result = record.result as EventResultType<TEvent>
     }
-    if ('error' in record) {
+    // Rust serializes an absent error as null. Leaving it on the JS
+    // result would make eventResult() throw even on successful handlers.
+    if (record.error != null) {
       result.error = record.error
     }
     result.event_children = []

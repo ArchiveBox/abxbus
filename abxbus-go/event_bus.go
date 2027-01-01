@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -119,8 +120,9 @@ func marshalOrderedObject(entries []jsonObjectEntry) ([]byte, error) {
 }
 
 type EventBus struct {
-	ID   string
-	Name string
+	session *session
+	ID      string
+	Name    string
 
 	EventTimeout            *float64
 	EventConcurrency        EventConcurrencyMode
@@ -176,6 +178,7 @@ func (e *EventBusDestroyedError) Error() string {
 func (e *EventBusDestroyedError) Unwrap() error { return ErrEventBusDestroyed }
 
 func NewEventBus(name string, options *EventBusOptions) *EventBus {
+	named := name != ""
 	if name == "" {
 		name = "EventBus"
 	}
@@ -254,6 +257,10 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		bus.EventHandlerCompletion = EventHandlerCompletionAll
 	}
 	bus.locks = NewLockManager(bus)
+	if path := os.Getenv("ABXBUS_CORE_SOCKET"); named && path != "" {
+		bus.session = connectSession(bus, path, options.ID)
+		go bus.session.listen(bus)
+	}
 	eventBusRegistry.Lock()
 	eventBusRegistry.instances[bus] = struct{}{}
 	eventBusRegistry.Unlock()
@@ -484,6 +491,14 @@ func (b *EventBus) registerHandler(event_pattern string, handler_name string, no
 	}
 	b.mu.Lock()
 	_, registered := b.handlers[h.ID]
+	if b.session != nil && !registered {
+		// Keep the handler table protected until registration returns:
+		// the daemon can deliver a call immediately after accepting it.
+		if err := b.session.register(h); err != nil {
+			b.mu.Unlock()
+			panic(err)
+		}
+	}
 	b.handlers[h.ID] = h
 	ids := b.handlersByKey[event_pattern]
 	// Only replacements can already have a position in a live pattern.
@@ -515,6 +530,9 @@ func (b *EventBus) Off(event_pattern string, handler any) {
 		delete(b.handlersByKey, event_pattern)
 		b.mu.Unlock()
 		for _, h := range removed {
+			if b.session != nil {
+				b.session.must(map[string]any{"type": "unregister_handler", "bus_id": b.ID, "handler_id": h.ID})
+			}
 			b.notifyBusHandlersChange(h, false)
 		}
 		return
@@ -546,6 +564,9 @@ func (b *EventBus) Off(event_pattern string, handler any) {
 	}
 	b.mu.Unlock()
 	for _, h := range removed {
+		if b.session != nil {
+			b.session.must(map[string]any{"type": "unregister_handler", "bus_id": b.ID, "handler_id": h.ID})
+		}
 		b.notifyBusHandlersChange(h, false)
 	}
 }
@@ -581,6 +602,10 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		panic("event_handler_slow_timeout must be >= 0 or nil")
 	}
 	original_event := event
+	if b.session != nil {
+		b.session.emit(b, event)
+		return event
+	}
 	current := b.locks.currentHandler()
 	alreadySeenOnBus := b.EventHistory.Has(original_event.EventID) || b.eventHasLocalSettledResults(original_event)
 	original_event.mu.Lock()
@@ -1837,6 +1862,9 @@ func (b *EventBus) WaitUntilIdle(timeout *float64) bool {
 	if err := b.rejectIfDestroyed("WaitUntilIdle"); err != nil {
 		panic(err)
 	}
+	if b.session != nil {
+		return b.session.must(map[string]any{"type": "wait_bus_idle", "bus_id": b.ID, "timeout": timeout}).Idle
+	}
 	return b.locks.waitForIdle(timeout)
 }
 
@@ -2249,6 +2277,13 @@ func (b *EventBus) findEventName(event_pattern string, where func(event *BaseEve
 	if options == nil {
 		options = &FindOptions{}
 	}
+	if b.session != nil {
+		matches, err := b.filterEventName(event_pattern, where, &FilterOptions{Past: options.Past, Future: options.Future, ChildOf: options.ChildOf, Equals: options.Equals, Limit: ptr(1)})
+		if err != nil || len(matches) == 0 {
+			return nil, err
+		}
+		return matches[0], nil
+	}
 	future_enabled, future_timeout := normalizeFuture(options.Future)
 	if event_pattern == "" {
 		event_pattern = "*"
@@ -2346,6 +2381,9 @@ func (b *EventBus) filterEventName(event_pattern string, where func(event *BaseE
 	}
 	if event_pattern == "" {
 		event_pattern = "*"
+	}
+	if b.session != nil {
+		return b.session.filter(b, event_pattern, where, options)
 	}
 	if where == nil {
 		where = func(event *BaseEvent) bool { return true }
@@ -2523,6 +2561,10 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 	b.inFlightEventIDs = map[string]bool{}
 	b.runloopRunning = false
 	b.mu.Unlock()
+	if b.session != nil {
+		b.session.cancel()
+		_, _ = b.session.call(map[string]any{"type": "close_session"})
+	}
 	b.locks.clear()
 	for _, waiter := range waiters {
 		waiter.Resolve(nil)

@@ -18,10 +18,13 @@ required-features = ["tachyon"]
 
 [features]
 default = []
+node = ["tachyon", "dep:napi", "dep:napi-derive"]
 python = ["dep:pyo3"]
 tachyon = ["dep:tachyon-ipc", "dep:rmp-serde"]
 
 [dependencies]
+napi = { version = "3.18", optional = true, features = ["serde-json-ordered", "napi8"] }
+napi-derive = { version = "3.9", optional = true }
 pyo3 = { version = "0.29", optional = true, features = ["abi3-py311", "extension-module"] }
 async-channel = "2"
 event-listener = "5"
@@ -31,6 +34,8 @@ futures = { version = "0.3.32", features = ["thread-pool"] }
 parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
 rmp-serde = { version = "1.3", optional = true }
 tachyon-ipc = { version = "=0.5.1", optional = true }
 

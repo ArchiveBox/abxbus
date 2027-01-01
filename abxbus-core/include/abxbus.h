@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -9,6 +10,7 @@ typedef struct abxbus_client abxbus_client;
 abxbus_client *abxbus_connect(uint16_t version, const char *path);
 // UTF-8 JSON in and out; release each returned string exactly once.
 char *abxbus_request(const abxbus_client *client, const char *request);
+size_t abxbus_reply_len(const char *reply);
 void abxbus_release(char *reply);
 // Disconnect only after all requests on this handle have returned.
 void abxbus_disconnect(abxbus_client *client);

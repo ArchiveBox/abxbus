@@ -127,7 +127,6 @@ async def test_python_typescript_go_tachyon():
             subprocess.run,
             ['go', 'build', '-o', go, ROOT / 'abxbus-core/tests/handler.go'],
             cwd=ROOT / 'abxbus-go',
-            env={**os.environ, 'CGO_LDFLAGS': f'-L{TARGET} -Wl,-rpath,{TARGET} -labxbus_core'},
             check=True,
         )
         daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
@@ -139,22 +138,22 @@ async def test_python_typescript_go_tachyon():
         ts = stack.enter_context(
             process(
                 'node',
-                '--experimental-ffi',
                 '--import',
                 'tsx',
                 '--input-type=module',
                 '--eval',
                 Path(__file__).with_name('handler.mjs').read_text(),
-                LIBRARY,
-                path,
+                env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(TARGET / 'abxbus_core.node')},
                 cwd=ROOT / 'abxbus-ts',
             )
         )
-        worker = stack.enter_context(process(go, path))
+        assert ts.stdout.readline().strip() == bus['bus_id']
+        worker = stack.enter_context(
+            process(go, env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(LIBRARY)})
+        )
         # Each process reports its actual registration. Never race process
         # startup with emit or assume a particular order between handlers.
-        for child in (ts, worker):
-            assert child.stdout.readline().strip() == bus['bus_id']
+        assert worker.stdout.readline().strip() == bus['bus_id']
         event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency='parallel')
         completed = await emitter.emit(event).wait(timeout=10)
         assert completed is event
