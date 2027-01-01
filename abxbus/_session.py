@@ -2,19 +2,45 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 from pydantic_core import to_json
 
 from abxbus import _core
 from abxbus.base_event import BaseEvent, EventStatus
+from abxbus.event_handler import (
+    EventHandlerAbortedError,
+    EventHandlerCancelledError,
+    EventHandlerResultSchemaError,
+    EventHandlerTimeoutError,
+)
 from abxbus.event_history import EventHistory
 from abxbus.jsonschema import validate_result_against_type
 
 if TYPE_CHECKING:
     from abxbus.event_bus import EventBus
     from abxbus.event_handler import EventHandler
+
+
+_ERRORS: dict[str, type[BaseException]] = {
+    error.__name__: error
+    for error in (EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerResultSchemaError, EventHandlerTimeoutError)
+}
+
+
+def _decode(data: bytes) -> dict[str, Any]:
+    reply = json.loads(data)
+    # A live result must raise the same control exception as a local handler.
+    # Arbitrary application exception classes are not trusted on the wire.
+    records = [reply['event']] if 'event' in reply else reply.get('events', ())
+    for record in records:
+        for result in record.get('event_results', {}).values():
+            error: dict[str, str] | None = result.get('error')
+            if error is not None and error['type'] in _ERRORS:
+                result['error'] = _ERRORS[error['type']](error['message'])
+    return reply
 
 
 class _EventHistory(EventHistory[BaseEvent[Any]]):
@@ -68,7 +94,8 @@ class Session:
         self.bus = bus
         self.event_types: dict[str, type[BaseEvent[Any]]] = {}
         self.listener: asyncio.Task[None] | None = None
-        self.calls: set[asyncio.Task[None]] = set()
+        self.calls: dict[int, asyncio.Task[None]] = {}
+        self.completions: set[asyncio.Task[None]] = set()
         options = {
             'id': bus_id,
             'max_history_size': bus.event_history.max_history_size,
@@ -93,7 +120,7 @@ class Session:
         return event
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
-        return json.loads(self.transport.request(to_json({'type': operation, **fields})))
+        return _decode(self.transport.request(to_json({'type': operation, **fields})))
 
     def submit(self, operation: str, **fields: Any) -> asyncio.Future[dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -109,7 +136,7 @@ class Session:
                     future.set_exception(RuntimeError(error))
             else:
                 assert data is not None
-                future.set_result(json.loads(data))
+                future.set_result(_decode(data))
 
         def deliver(data: bytes | None, error: str | None) -> None:
             if not loop.is_closed():
@@ -143,13 +170,25 @@ class Session:
         del self.event_types[handler_id]
 
     async def listen(self) -> None:
-        while True:
-            call = await self.submit('wait_invocation')
-            # Only process calls claimed by the daemon. A callback may await
-            # another invocation on this connection, so keep receiving.
-            task = asyncio.create_task(self.invoke(call))
-            self.calls.add(task)
-            task.add_done_callback(self.calls.discard)
+        try:
+            while True:
+                call = await self.submit('wait_invocation')
+                key = call['invocation_id']
+                if call['type'] == 'cancel_handler':
+                    task = self.calls.get(key)
+                    if task is not None:
+                        task.cancel()
+                    continue
+                # Only process calls claimed by the daemon. A callback may await
+                # another invocation on this connection, so keep receiving.
+                task = asyncio.create_task(self.invoke(call))
+                self.calls[key] = task
+                task.add_done_callback(lambda _, key=key: self.calls.pop(key))
+        except RuntimeError:
+            # EOF can arrive while the bus is still held by user code.
+            for task in self.calls.values():
+                task.cancel()
+            raise
 
     async def invoke(self, call: dict[str, Any]) -> None:
         handler_id = call['handler_id']
@@ -206,8 +245,8 @@ class Session:
         # release their reference in the session, even after history eviction.
         task = asyncio.create_task(self.complete(event))
         event._completion_task = task  # pyright: ignore[reportPrivateUsage]
-        self.calls.add(task)
-        task.add_done_callback(self.calls.discard)
+        self.completions.add(task)
+        task.add_done_callback(self.completions.discard)
 
     async def complete(self, event: BaseEvent[Any]) -> None:
         await self.wait(event, False, None, False)
@@ -243,7 +282,7 @@ class Session:
         current = asyncio.current_task()
         if self.listener is not None:
             self.listener.cancel()
-        tasks = [task for task in self.calls if task is not current]
+        tasks = [task for task in (*self.calls.values(), *self.completions) if task is not current]
         for task in tasks:
             task.cancel()
         try:

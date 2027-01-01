@@ -4,6 +4,7 @@ use crate::{
     protocol::{CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request},
     tachyon::TachyonTransport,
 };
+use futures::future::{AbortHandle, Abortable};
 use std::path::Path;
 
 thread_local! {
@@ -37,6 +38,7 @@ impl EventBus {
             // A pending receive must not keep its own transport alive. Once
             // the last bus is dropped, Writer shuts down and wakes the reader.
             drop(host);
+            let calls = Arc::new(Mutex::new(HashMap::<u64, AbortHandle>::new()));
             loop {
                 let Some(bus) = weak.upgrade() else { break };
                 let next = bus
@@ -45,24 +47,35 @@ impl EventBus {
                     .unwrap()
                     .request_async(Request::WaitInvocation { timeout: None });
                 drop(bus);
-                let Ok(Reply::InvokeHandler {
-                    invocation_id,
-                    handler_id,
-                    event,
-                    ..
-                }) = next.await
-                else {
-                    break;
+                let (invocation_id, handler_id, event) = match next.await {
+                    Ok(Reply::CancelHandler { invocation_id }) => {
+                        if let Some(handle) = calls.lock().remove(&invocation_id) {
+                            handle.abort();
+                        }
+                        continue;
+                    }
+                    Ok(Reply::InvokeHandler {
+                        invocation_id,
+                        handler_id,
+                        event,
+                        ..
+                    }) => (invocation_id, handler_id, event),
+                    _ => break,
                 };
                 let Some(bus) = weak.upgrade() else { break };
                 let host = bus.transport.as_ref().unwrap().clone();
+                let (handle, registration) = AbortHandle::new_pair();
+                calls.lock().insert(invocation_id, handle);
+                let calls = calls.clone();
                 Self::handler_call_executor().spawn_ok(async move {
                     let work =
                         std::panic::AssertUnwindSafe(bus.invoke(invocation_id, handler_id, event))
                             .catch_unwind();
-                    let outcome = dcontext::ContextFutureExt::attach(work, Default::default())
-                        .await
-                        .unwrap_or_else(|_| Err("handler panicked".into()));
+                    let work = dcontext::ContextFutureExt::attach(work, Default::default());
+                    let result = Abortable::new(work, registration).await;
+                    calls.lock().remove(&invocation_id);
+                    let Ok(result) = result else { return };
+                    let outcome = result.unwrap_or_else(|_| Err("handler panicked".into()));
                     let outcome = match outcome {
                         Ok(result) => HandlerOutcome::Completed { result },
                         Err(error) => HandlerOutcome::Error { error },
@@ -74,6 +87,9 @@ impl EventBus {
                         })
                         .await;
                 });
+            }
+            for (_, handle) in calls.lock().drain() {
+                handle.abort();
             }
         });
         bus

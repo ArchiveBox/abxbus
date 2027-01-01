@@ -153,10 +153,16 @@ impl<S: EventStore + 'static> Core<S> {
 }
 
 struct Invocation {
+    delivered: bool,
     handler_id: String,
     bus_id: String,
     event: Arc<BaseEvent>,
     outcome: oneshot::Sender<HandlerOutcome>,
+}
+
+enum Delivery {
+    Invoke(u64),
+    Cancel(u64),
 }
 
 #[derive(Default)]
@@ -173,8 +179,8 @@ struct State {
 pub struct Session<S: EventStore = InMemoryStore> {
     core: Arc<Core<S>>,
     state: Mutex<State>,
-    tx: Sender<u64>,
-    rx: Receiver<u64>,
+    tx: Sender<Delivery>,
+    rx: Receiver<Delivery>,
     closed: event_listener::Event,
 }
 
@@ -255,6 +261,16 @@ impl<S: EventStore + 'static> Session<S> {
         event: Arc<BaseEvent>,
     ) -> abxbus::event_handler::HandlerFuture {
         Box::pin(async move {
+            // Subscribe under the same lock that changes Started to Error.
+            // A per-handler deadline may expire long before event completion.
+            let interrupted = event
+                .inner
+                .lock()
+                .event_results
+                .get_mut(&handler_id)
+                .filter(|result| result.status == EventResultStatus::Started)
+                .ok_or("stale invocation")?
+                .listen_for_interruption();
             let (tx, rx) = oneshot::channel();
             let id = {
                 let host = session.upgrade().ok_or("host disconnected")?;
@@ -266,34 +282,36 @@ impl<S: EventStore + 'static> Session<S> {
                 state.invocations.insert(
                     id,
                     Invocation {
+                        delivered: false,
                         handler_id: handler_id.clone(),
                         bus_id,
                         event: event.clone(),
                         outcome: tx,
                     },
                 );
-                if host.tx.try_send(id).is_err() {
+                if host.tx.try_send(Delivery::Invoke(id)).is_err() {
                     state.invocations.remove(&id);
                     return Err("session closed".into());
                 }
                 id
             };
-            // The Rust runner can finish this event without a host response,
-            // e.g. when a different handler wins in first-completion mode.
-            let finished = event.completed.listen();
-            if !is_running(&event, &handler_id) {
-                if let Some(host) = session.upgrade() {
-                    host.state.lock().invocations.remove(&id);
-                }
-                return Err("stale invocation".into());
-            }
-            match select(rx, finished).await {
+            match select(rx, interrupted).await {
                 Either::Left((Ok(HandlerOutcome::Completed { result }), _)) => Ok(result),
                 Either::Left((Ok(HandlerOutcome::Error { error }), _)) => Err(error),
                 Either::Left((Err(_), _)) => Err("host disconnected".into()),
                 Either::Right(_) => {
                     if let Some(host) = session.upgrade() {
-                        host.state.lock().invocations.remove(&id);
+                        // Undelivered calls disappear from the queue on the
+                        // next receive. Only interrupt work the host claimed.
+                        if host
+                            .state
+                            .lock()
+                            .invocations
+                            .remove(&id)
+                            .is_some_and(|call| call.delivered)
+                        {
+                            let _ = host.tx.try_send(Delivery::Cancel(id));
+                        }
                     }
                     Err("stale invocation".into())
                 }
@@ -310,7 +328,7 @@ impl<S: EventStore + 'static> Session<S> {
         loop {
             let receive = self.rx.recv();
             futures::pin_mut!(receive);
-            let id = match deadline.as_mut().as_pin_mut() {
+            let delivery = match deadline.as_mut().as_pin_mut() {
                 Some(limit) => match select(receive, limit).await {
                     Either::Left((id, _)) => id,
                     Either::Right(_) => return Ok(Reply::NoWork),
@@ -318,11 +336,17 @@ impl<S: EventStore + 'static> Session<S> {
                 None => receive.await,
             }
             .map_err(|_| "session closed")?;
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             if state.closed {
                 return Err("session closed".into());
             }
-            let Some(invocation) = state.invocations.get(&id) else {
+            let id = match delivery {
+                Delivery::Cancel(invocation_id) => {
+                    return Ok(Reply::CancelHandler { invocation_id })
+                }
+                Delivery::Invoke(id) => id,
+            };
+            let Some(invocation) = state.invocations.get_mut(&id) else {
                 continue;
             };
             if !is_running(&invocation.event, &invocation.handler_id) {
@@ -330,6 +354,7 @@ impl<S: EventStore + 'static> Session<S> {
             }
             // Never attach every sibling's results to each invocation: fanout
             // must not turn into N complete event serializations of N results.
+            invocation.delivered = true;
             let event = invocation.event.clone();
             let handler_id = invocation.handler_id.clone();
             let bus_id = invocation.bus_id.clone();

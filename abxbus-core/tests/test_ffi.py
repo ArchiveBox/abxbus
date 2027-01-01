@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from abxbus import EventBus
+from abxbus import EventBus, EventHandlerAbortedError, EventHandlerCompletionMode, EventHandlerConcurrencyMode
 from abxbus.lock_manager import ReentrantLock
 from tests.test_cross_runtime_roundtrip import PyTsIntResultEvent
 
@@ -22,7 +22,7 @@ LIBRARY = TARGET / ('libabxbus_core.dylib' if sys.platform == 'darwin' else 'lib
 
 
 @contextmanager
-def connect(path=None):
+def connect(path: Path | None = None):
     lib = ctypes.CDLL(str(LIBRARY))
     lib.abxbus_connect.argtypes = [ctypes.c_uint16, ctypes.c_char_p]
     lib.abxbus_connect.restype = ctypes.c_void_p
@@ -33,7 +33,7 @@ def connect(path=None):
     handle = lib.abxbus_connect(1, os.fsencode(path) if path else None)
     assert handle
 
-    def request(operation, **kwargs):
+    def request(operation: str, **kwargs: object):
         ptr = lib.abxbus_request(handle, json.dumps({'type': operation, **kwargs}).encode())
         assert ptr
         try:
@@ -70,7 +70,7 @@ async def test_cancel_after_lock_handoff():
     lock = ReentrantLock()
     started = asyncio.Event()
     release = asyncio.Event()
-    order = []
+    order: list[int] = []
 
     async def hold():
         async with lock:
@@ -79,7 +79,7 @@ async def test_cancel_after_lock_handoff():
         # The waiter now owns the permit, but hasn't resumed yet.
         second.cancel()
 
-    async def wait_for_lock(position):
+    async def wait_for_lock(position: int):
         async with lock:
             order.append(position)
 
@@ -115,8 +115,8 @@ def test_embedded():
 
 
 @contextmanager
-def process(*args, **kwargs):
-    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True, **kwargs) as child:
+def process(*args: str | Path, env: dict[str, str] | None = None, cwd: Path | None = None):
+    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True, env=env, cwd=cwd) as child:
         try:
             yield child
         finally:
@@ -137,7 +137,7 @@ def shared_bus(path: Path, name: str) -> EventBus:
 
 
 @pytest.mark.parametrize('runtime', ['python', 'ts', 'go', 'rust'])
-def test_shared_forwarding(runtime: str):
+def test_shared_dispatch(runtime: str):
     # Reuse the public API tests verbatim. Each process starts with the same
     # bus names, so give each its own daemon even when pytest runs in parallel.
     cases = [
@@ -148,18 +148,31 @@ def test_shared_forwarding(runtime: str):
         'completed_forwarded_event_with_pruned_target_results',
         'forwarded_event_ttl_',
     ]
+    first = [
+        'event_parallel_first_races_and_cancels_non_winners',
+        'event_handler_completion_explicit_first_cancels_parallel_losers',
+    ]
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
     if runtime == 'python':
-        args = [sys.executable, '-m', 'pytest', 'tests/test_eventbus_forwarding.py', '-k', ' or '.join(cases)]
+        args = [
+            sys.executable,
+            '-m',
+            'pytest',
+            'tests/test_eventbus_forwarding.py',
+            'tests/test_event_handler_first.py',
+            '-k',
+            ' or '.join(cases + first),
+        ]
     elif runtime == 'ts':
         args = [
             'node',
             '--import',
             'tsx',
             '--test',
-            '--test-name-pattern=' + '|'.join(cases),
+            '--test-name-pattern=' + '|'.join(cases + first),
             'tests/EventBus_forwarding.test.ts',
+            'tests/EventHandler_first.test.ts',
         ]
     elif runtime == 'go':
         args = [
@@ -168,12 +181,26 @@ def test_shared_forwarding(runtime: str):
             '-count=1',
             '-v',
             '-run',
-            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL',
+            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL|TestEventParallelFirstRacesAndCancelsNonWinners|TestEventHandlerCompletionExplicitFirstCancelsParallelLosers',
             './tests',
         ]
     else:
-        args = ['cargo', 'test', '--locked', '--features', 'tachyon', '--test', 'test_eventbus_forwarding', '--', *cases]
+        args = [
+            'cargo',
+            'test',
+            '--locked',
+            '--features',
+            'tachyon',
+            '--test',
+            'test_eventbus_forwarding',
+            '--test',
+            'test_event_handler_first',
+            '--',
+            *cases,
+            *first,
+        ]
     with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
+        assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
         subprocess.run(args, cwd=cwd, env=env, check=True)
@@ -190,6 +217,7 @@ async def test_python_typescript_go_rust_tachyon():
             check=True,
         )
         daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         emit = stack.enter_context(connect(path))
         bus = emit('register_bus', name='CrossRuntime')
@@ -207,16 +235,19 @@ async def test_python_typescript_go_rust_tachyon():
                 cwd=ROOT / 'abxbus-ts',
             )
         )
+        assert ts.stdout is not None
         assert ts.stdout.readline().strip() == bus['bus_id']
         rust = stack.enter_context(process(TARGET / 'examples/handler', env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path)}))
+        assert rust.stdout is not None
         assert rust.stdout.readline().strip() == bus['bus_id']
         worker = stack.enter_context(
             process(go, env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(LIBRARY)})
         )
         # Each process reports registration before the next one starts.
         # Results follow that order, even when callbacks finish out of order.
+        assert worker.stdout is not None
         assert worker.stdout.readline().strip() == bus['bus_id']
-        event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency='parallel')
+        event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency=EventHandlerConcurrencyMode.PARALLEL)
         completed = await emitter.emit(event).wait(timeout=10)
         assert completed is event
         assert await completed.event_results_list() == [8, 21, 14]
@@ -234,6 +265,7 @@ async def test_shared_event_bus():
     with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         path = Path(tmp) / 'abxbus'
         daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         peer = stack.enter_context(connect(path))
         bus_id = peer('register_bus', name='Shared')['bus_id']
@@ -274,7 +306,12 @@ async def test_shared_event_bus():
             bus.on(PyTsIntResultEvent, increment)
             bus.on(PyTsIntResultEvent, slow)
             parallel = bus.emit(
-                PyTsIntResultEvent(value=5, label='parent', event_handler_completion='all', event_handler_concurrency='parallel')
+                PyTsIntResultEvent(
+                    value=5,
+                    label='parent',
+                    event_handler_completion=EventHandlerCompletionMode.ALL,
+                    event_handler_concurrency=EventHandlerConcurrencyMode.PARALLEL,
+                )
             )
             assert await parallel.wait(timeout=5, first_result=True) is parallel
             assert await parallel.event_result() == 6
@@ -283,6 +320,40 @@ async def test_shared_event_bus():
             await parallel.wait(timeout=5)
             assert finished.is_set()
             assert await parallel.event_results_list() == [6, 10]
+            bus.off(PyTsIntResultEvent)
+
+            started = asyncio.Event()
+            cancelled = asyncio.Event()
+
+            async def hold(event: PyTsIntResultEvent) -> int:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+                return event.value
+
+            async def win(event: PyTsIntResultEvent) -> int:
+                # The losing task must already be running, independent of
+                # which order the daemon delivers the two invocations in.
+                await started.wait()
+                return event.value + 1
+
+            bus.on(PyTsIntResultEvent, hold)
+            bus.on(PyTsIntResultEvent, win)
+            race = bus.emit(
+                PyTsIntResultEvent(
+                    value=5,
+                    label='parent',
+                    event_handler_completion=EventHandlerCompletionMode.FIRST,
+                    event_handler_concurrency=EventHandlerConcurrencyMode.PARALLEL,
+                )
+            )
+            await race.wait(timeout=5)
+            with pytest.raises(EventHandlerAbortedError, match='Aborted: first result resolved'):
+                await race.event_result()
+            assert await race.event_result(raise_if_any=False) == 6
+            await asyncio.wait_for(cancelled.wait(), 5)
             bus.off(PyTsIntResultEvent)
 
             async def nested(event: PyTsIntResultEvent) -> int:
@@ -310,6 +381,7 @@ async def test_shared_bus_disconnect():
     with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         path = Path(tmp) / 'abxbus'
         daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         bus = shared_bus(path, 'Disconnect')
         started = asyncio.Event()

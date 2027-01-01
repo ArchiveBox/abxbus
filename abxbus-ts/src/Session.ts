@@ -1,11 +1,12 @@
 import { BaseEvent, type EventWaitOptions } from './BaseEvent.js'
 import type { EventBus } from './EventBus.js'
-import type { EventHandler } from './EventHandler.js'
+import { EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerTimeoutError, type EventHandler } from './EventHandler.js'
 import { EventResult } from './EventResult.js'
 import { createAsyncLocalStorage } from './async_context.js'
 import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
 
 type Reply = {
+  type: string
   bus_id: string
   handler_id: string
   invocation_id: number
@@ -20,11 +21,40 @@ type Transport = {
   requestAsync: (operation: object) => Promise<Reply>
 }
 
+// The protocol uses nullable error records; live JS results expose Error
+// instances and leave the error field undefined on success.
+function hydrate<T extends BaseEvent>(event: T): T {
+  for (const result of event.event_results.values()) {
+    const error = result.error as { type: string; message: string } | null
+    if (!error) {
+      result.error = undefined
+      continue
+    }
+    const cause = new Error(error.message)
+    const params = { event_result: result, cause }
+    switch (error.type) {
+      case 'EventHandlerAbortedError':
+        result.error = new EventHandlerAbortedError(error.message, params)
+        break
+      case 'EventHandlerCancelledError':
+        result.error = new EventHandlerCancelledError(error.message, params)
+        break
+      case 'EventHandlerTimeoutError':
+        result.error = new EventHandlerTimeoutError(error.message, params)
+        break
+      default:
+        result.error = cause
+    }
+  }
+  return event
+}
+
 // Load the addon only for a named, shared bus. The embedded module must
 // remain importable without a Node loader in browsers and other runtimes.
 export class Session {
   private readonly transport: Transport
   private readonly invocation = createAsyncLocalStorage()
+  private readonly calls = new Map<number, EventResult>()
   private listening = false
   private closed = false
 
@@ -61,7 +91,7 @@ export class Session {
 
   historyEvents<T extends BaseEvent>(event_id: string | null = null): T[] {
     return this.history(event_id, false).events.map((record) => {
-      const event = BaseEvent.fromJSON(record)
+      const event = hydrate(BaseEvent.fromJSON(record))
       event.event_bus = this.bus
       return event as T
     })
@@ -95,13 +125,27 @@ export class Session {
     try {
       while (!this.closed) {
         const call = await this.transport.requestAsync({ type: 'wait_invocation' })
+        if (call.type === 'cancel_handler') {
+          const result = this.calls.get(call.invocation_id)
+          if (result) this.abort(result, new Error('stale invocation'))
+          continue
+        }
         // Awaiting the callback here would prevent the daemon from invoking
         // a child handler on this same connection.
         if (!this.closed) void this.invocation!.run(call.invocation_id, () => this.invoke(call))
       }
     } catch (error) {
-      if (!this.closed) throw error
+      for (const result of this.calls.values()) {
+        this.abort(result, error instanceof Error ? error : new Error(String(error)))
+      }
+      this.closed = true
     }
+  }
+
+  private abort(result: EventResult, cause: Error): void {
+    const error = new EventHandlerAbortedError(cause.message, { event_result: result, cause })
+    result._markError(error, false)
+    result._signalAbort(error)
   }
 
   private async invoke(call: Reply): Promise<void> {
@@ -112,9 +156,10 @@ export class Session {
       const handler = this.bus.handlers.get(call.handler_id)
       if (!handler) throw new Error('unknown handler')
       const result = new EventResult({ event, handler })
-      result.update({ status: 'started' })
+      this.calls.set(call.invocation_id, result)
+      const abort = result._markStarted(false)
       const scoped = this.bus._getEventProxyScopedToThisBus(event, result)
-      const value = await handler._handler_async(scoped)
+      const value = await Promise.race([handler._handler_async(scoped), abort])
       result.update({ result: value as typeof result.result })
       if (result.error) throw result.error
       // Forwarding handlers may return the event itself. N-API enumerates
@@ -122,7 +167,10 @@ export class Session {
       const returned = result.result
       outcome = { status: 'completed', result: returned instanceof BaseEvent ? returned.toJSON() : (returned ?? null) }
     } catch (error) {
+      if (error instanceof EventHandlerAbortedError && this.calls.get(call.invocation_id)?.error === error) return
       outcome = { status: 'error', error: String(error) }
+    } finally {
+      this.calls.delete(call.invocation_id)
     }
     if (this.closed) return
     try {
@@ -170,7 +218,7 @@ export class Session {
     const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
     if (event.event_status === 'completed') return event
     const model = event.constructor as unknown as { fromJSON(data: unknown): T }
-    const snapshot = model.fromJSON(reply.event)
+    const snapshot = hydrate(model.fromJSON(reply.event))
     event.event_path = snapshot.event_path
     event.event_started_at = snapshot.event_started_at
     event.event_completed_at = snapshot.event_completed_at
@@ -201,7 +249,7 @@ export class Session {
     })
     const matches: T[] = []
     for (const record of reply.events) {
-      const event = BaseEvent.fromJSON(record) as T
+      const event = hydrate(BaseEvent.fromJSON(record)) as T
       event.event_bus = this.bus
       if (!where || where(event)) matches.push(event)
       if (limit != null && matches.length >= limit) break

@@ -38,6 +38,9 @@ pub struct EventResult {
     pub completed_at: Option<String>,
     pub event_children: Vec<String>,
     queue_jump_pause_releases: Arc<Mutex<Vec<OwnedRunloopPauseGuard>>>,
+    // Only a remote invocation needs an interrupt across the transport.
+    // Local callbacks should pay no allocation cost for a cancellation signal.
+    interrupted: Option<Arc<event_listener::Event>>,
 }
 
 impl Serialize for EventResult {
@@ -127,6 +130,7 @@ impl<'de> Deserialize<'de> for EventResult {
                 completed_at: nested.completed_at,
                 event_children: nested.event_children,
                 queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
+                interrupted: None,
             });
         }
 
@@ -149,6 +153,19 @@ impl EventResult {
             completed_at: None,
             event_children: vec![],
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
+            interrupted: None,
+        }
+    }
+
+    pub fn listen_for_interruption(&mut self) -> event_listener::EventListener {
+        self.interrupted
+            .get_or_insert_with(Default::default)
+            .listen()
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        if let Some(signal) = self.interrupted.take() {
+            signal.notify(usize::MAX);
         }
     }
 
@@ -528,6 +545,7 @@ impl EventResult {
                 .map(ToString::to_string),
             event_children,
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
+            interrupted: None,
         })
     }
 }

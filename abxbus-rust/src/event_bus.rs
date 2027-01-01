@@ -3424,6 +3424,7 @@ impl EventBus {
                             ));
                             child_result.completed_at = Some(now_iso());
                         } else if child_result.status == EventResultStatus::Started {
+                            child_result.interrupt();
                             child_result.status = EventResultStatus::Error;
                             child_result.error = Some(format!(
                                 "EventHandlerAbortedError: Aborted running handler due to parent error: {reason}"
@@ -3629,6 +3630,7 @@ impl EventBus {
             }
             result.status = EventResultStatus::Error;
             result.result = None;
+            result.interrupt();
             result.release_queue_jump_pauses();
             if result.started_at.is_none() {
                 result.started_at = Some(now_iso());
@@ -3921,6 +3923,7 @@ impl EventBus {
                 }
             }
             Err(error) => {
+                current.interrupt();
                 current.status = EventResultStatus::Error;
                 current.result = None;
                 current.error = Some(error);

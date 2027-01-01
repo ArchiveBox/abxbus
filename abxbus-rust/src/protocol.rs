@@ -159,6 +159,9 @@ pub enum CoreToHostMessage {
         bus_id: String,
         event: Value,
     },
+    CancelHandler {
+        invocation_id: u64,
+    },
     EventSnapshot {
         event: Value,
     },

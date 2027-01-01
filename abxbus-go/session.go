@@ -110,22 +110,35 @@ func (s *session) register(h *EventHandler) error {
 }
 
 func (s *session) listen(bus *EventBus) {
+	var calls sync.Map
 	for {
 		call, err := s.call(map[string]any{"type": "wait_invocation"})
 		if err != nil {
 			s.cancel()
 			return
 		}
+		if call.Type == "cancel_handler" {
+			if cancel, ok := calls.LoadAndDelete(call.InvocationID); ok {
+				cancel.(context.CancelFunc)()
+			}
+			continue
+		}
 		bus.mu.Lock()
 		handler := bus.handlers[call.HandlerID]
 		bus.mu.Unlock()
 		// Rust controls concurrency and order. A handler may itself need
 		// a second callback on this connection before it can return.
-		go s.invoke(bus, handler, call)
+		ctx, cancel := context.WithCancel(s.ctx)
+		calls.Store(call.InvocationID, cancel)
+		go func() {
+			defer calls.Delete(call.InvocationID)
+			defer cancel()
+			s.invoke(ctx, bus, handler, call)
+		}()
 	}
 }
 
-func (s *session) invoke(bus *EventBus, h *EventHandler, call coreReply) {
+func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, call coreReply) {
 	var value any
 	err := errors.New("unknown handler")
 	if h != nil {
@@ -134,7 +147,7 @@ func (s *session) invoke(bus *EventBus, h *EventHandler, call coreReply) {
 		event.invocationID = call.InvocationID
 		result := NewEventResult(event, h)
 		result.markStarted()
-		ctx := context.WithValue(s.ctx, handlerExecutionContextKey{}, result)
+		ctx = context.WithValue(ctx, handlerExecutionContextKey{}, result)
 		err = bus.locks.runWithHandlerDispatchContext(result, ctx, func() error {
 			var handlerErr error
 			value, handlerErr = h.Handle(ctx, event)
@@ -143,6 +156,9 @@ func (s *session) invoke(bus *EventBus, h *EventHandler, call coreReply) {
 		if err == nil {
 			err = event.validateResultValue(value)
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	outcome := map[string]any{"status": "completed", "result": value}
 	if err != nil {
