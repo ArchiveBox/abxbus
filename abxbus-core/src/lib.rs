@@ -123,6 +123,19 @@ mod _core {
         fn cancel(&mut self, future: &Bound<'_, PyAny>) -> Option<Py<PyAny>> {
             self.state.cancel(|waiter| waiter.is(future))
         }
+
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            // A suspended task holds the lock through its context manager,
+            // and its Future owns a bound callback back to that task.
+            for waiter in &self.state.waiters {
+                visit.call(waiter)?;
+            }
+            Ok(())
+        }
+
+        fn __clear__(&mut self) {
+            self.state.waiters.clear();
+        }
     }
 
     #[pyclass]

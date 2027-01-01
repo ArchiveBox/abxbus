@@ -74,6 +74,18 @@ dev = [
 requires = ["maturin>=1.10,<2"]
 build-backend = "maturin"
 
+[tool.uv]
+# Editable installs pick up Python changes immediately, but the extension
+# must be rebuilt when either Rust crate changes.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "abxbus-core/Cargo.toml" },
+    { file = "abxbus-core/Cargo.lock" },
+    { file = "abxbus-core/src/**/*.rs" },
+    { file = "abxbus-rust/Cargo.toml" },
+    { file = "abxbus-rust/src/**/*.rs" },
+]
+
 [tool.maturin]
 module-name = "abxbus._core"
 manifest-path = "abxbus-core/Cargo.toml"

@@ -45,6 +45,7 @@ impl<T> PendingEventQueue<T> {
         self.0.iter()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
