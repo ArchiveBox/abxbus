@@ -23,7 +23,7 @@ type Reply = {
 }
 
 type Transport = {
-  waitInvocation: (callback: (error: Error | null, reply: Reply) => void) => void
+  waitInvocationReady: (callback: (error: Error | null) => void) => void
   request: (operation: object) => Reply
   requestAsync: (operation: object) => Promise<Reply>
 }
@@ -231,24 +231,29 @@ export class Session {
     this.transport.request({ type: 'unregister_handler', bus_id: this.bus.id, handler_id })
   }
 
+  private receive(): void {
+    while (!this.closed) {
+      const call = this.transport.request({ type: 'wait_invocation', timeout: 0 })
+      if (call.type === 'no_work') return
+      if (call.type === 'slow_warning') {
+        console.warn(`[abxbus] ${call.message}`)
+      } else if (call.type === 'cancel_handler') {
+        const result = this.calls.get(call.invocation_id)
+        if (result) this.abort(result, new Error('stale invocation'))
+      } else {
+        // A callback may itself be waiting for a child on this connection.
+        void this.invocation!.run(call.invocation_id, () => this.invoke(call))
+      }
+    }
+  }
+
   private async listen(): Promise<void> {
     try {
       while (!this.closed) {
-        const call = await new Promise<Reply>((resolve, reject) => {
-          this.transport.waitInvocation((error, reply) => (error ? reject(error) : resolve(reply)))
+        await new Promise<void>((resolve, reject) => {
+          this.transport.waitInvocationReady((error) => (error ? reject(error) : resolve()))
         })
-        if (call.type === 'slow_warning') {
-          console.warn(`[abxbus] ${call.message}`)
-          continue
-        }
-        if (call.type === 'cancel_handler') {
-          const result = this.calls.get(call.invocation_id)
-          if (result) this.abort(result, new Error('stale invocation'))
-          continue
-        }
-        // Awaiting the callback here would prevent the daemon from invoking
-        // a child handler on this same connection.
-        if (!this.closed) void this.invocation!.run(call.invocation_id, () => this.invoke(call))
+        this.receive()
       }
     } catch (error) {
       for (const result of this.calls.values()) {
@@ -274,7 +279,11 @@ export class Session {
       const result = new EventResult({ event, handler })
       this.calls.set(call.invocation_id, result)
       const owner = Session.handles.get(call.handle)?.deref()
-      if (owner && owner.event_status !== 'completed') owner.event_results.set(handler.id, result)
+      if (owner && owner.event_status !== 'completed') {
+        owner.event_started_at = event.event_started_at
+        owner.event_status = event.event_status
+        owner.event_results.set(handler.id, result)
+      }
       const abort = result._markStarted(false)
       const scoped = this.bus._getEventProxyScopedToThisBus(event, result)
       // Context values belong to the emitter's runtime. Never inherit the
@@ -338,6 +347,9 @@ export class Session {
     Session.prune(reply)
     Session.handles.set(reply.handle, new WeakRef(event))
     Session.cleanup.register(event, reply.handle)
+    // The daemon already put ready calls on the transport. Deliver them
+    // after emit returns, before timers, as with embedded callbacks.
+    if (this.listening) queueMicrotask(() => this.receive())
     event.event_path.push(this.bus.label)
     event.event_pending_bus_count++
     // Release only after receiving the terminal snapshot. A first_result

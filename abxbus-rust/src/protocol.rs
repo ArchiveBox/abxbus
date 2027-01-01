@@ -206,6 +206,7 @@ pub enum HostToCoreMessage {
     WaitInvocation {
         timeout: Option<f64>,
     },
+    WaitInvocationReady,
     EventResultUpdate {
         invocation_id: u64,
         result: Value,

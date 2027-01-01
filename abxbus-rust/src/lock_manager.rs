@@ -226,6 +226,9 @@ impl HandlerLock {
 #[derive(Default, Clone)]
 pub struct ReentrantLock {
     lock: Arc<ReentrantMutex<()>>,
+    // A daemon dispatch can resume on another worker after an IPC reply.
+    // Unlike a native callback, it cannot hold a thread-affine guard.
+    pub(crate) host: Arc<futures::lock::Mutex<()>>,
     state: Arc<StdMutex<ReentrantLockState>>,
 }
 

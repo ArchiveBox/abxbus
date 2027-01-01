@@ -154,6 +154,7 @@ def test_shared_dispatch(runtime: str):
         'eventbus_error_handling',
         'eventbus_cross_runtime_features',
         'eventbus_dispatch_contextvars',
+        'eventbus_locking',
     )
     if runtime == 'python':
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]

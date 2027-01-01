@@ -2113,6 +2113,9 @@ impl EventBus {
             // an already running consumer can take it before now() claims it.
             self.pause_current_handler_queue_jumps();
         }
+        if self.runtime.host_callbacks && self.start_host_event(&event, event_concurrency) {
+            return Ok(event);
+        }
         self.runtime.queue.lock().enqueue(event.clone(), queue_jump);
         self.notify_find_waiters(event.clone());
         if event_concurrency == EventConcurrencyMode::Parallel {
@@ -2123,6 +2126,48 @@ impl EventBus {
         self.ensure_loop_started();
         self.runtime.queue_notify.notify(1);
         Ok(event)
+    }
+
+    // Publish immediately runnable invocations before acknowledging emit.
+    // A serial event behind a pause, older queue entry or occupied lock
+    // stays on the normal runloop. Never wait for a callback on the reader.
+    fn start_host_event(&self, event: &Arc<BaseEvent>, mode: EventConcurrencyMode) -> bool {
+        let id = event.inner.lock().event_id.clone();
+        let guard = {
+            let queue = self.runtime.queue.lock();
+            let mut active = self.runtime.active_event_ids.lock();
+            let guard = if mode == EventConcurrencyMode::Parallel {
+                None
+            } else {
+                if !queue.is_empty() || !active.is_empty() || self.locks.is_paused() {
+                    return false;
+                }
+                let lock = self.locks.get_lock_for_event(self, event).unwrap();
+                let Some(guard) = lock.host.try_lock_owned() else {
+                    return false;
+                };
+                Some(guard)
+            };
+            active.insert(id.clone());
+            guard
+        };
+        self.notify_find_waiters(event.clone());
+        let event = event.clone();
+        let bus = self.clone();
+        Self::poll_host_work(async move {
+            bus.process_claimed_immediately(event, &id).await;
+            drop(guard);
+            bus.runtime.active_event_ids.lock().remove(&id);
+            bus.runtime.idle_notify.notify(usize::MAX);
+        });
+        true
+    }
+
+    fn poll_host_work(work: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut work = Box::pin(work);
+        if work.as_mut().now_or_never().is_none() {
+            Self::handler_call_executor().spawn_ok(work);
+        }
     }
 
     fn pause_current_handler_queue_jumps(&self) {
@@ -2178,6 +2223,27 @@ impl EventBus {
         event: Arc<BaseEvent>,
         initiating_context: Option<(String, String, String)>,
     ) {
+        // A single initiating bus bypasses its own lock. For host callbacks
+        // the first poll only queues a delivery, so do it in request order.
+        // Racing worker threads here lets a later sibling overtake a child
+        // that the serial parent already awaited. Forwarding may need a
+        // different bus's blocking lock and must stay off the reader.
+        if let Some(bus) = Self::event_bus_for_event(&event) {
+            if bus.runtime.host_callbacks
+                && initiating_context
+                    .as_ref()
+                    .is_none_or(|(id, _, _)| *id == bus.id)
+                && event.inner.lock().event_path.len() == 1
+            {
+                Self::poll_host_work(async move {
+                    if let Some((id, pause)) = bus.claim_immediate(&event, true) {
+                        bus.process_claimed_immediately(event, &id).await;
+                        bus.finish_immediate(&id, pause);
+                    }
+                });
+                return;
+            }
+        }
         Self::queue_jump_executor().spawn(move || {
             block_on(Self::queue_jump_if_waited_async_with_context(
                 event,
@@ -2292,9 +2358,24 @@ impl EventBus {
         event: Arc<BaseEvent>,
         bypass_event_lock: bool,
     ) {
+        if let Some((id, pause)) = self.claim_immediate(&event, bypass_event_lock) {
+            if bypass_event_lock {
+                self.process_claimed_immediately(event, &id).await;
+            } else {
+                self.process_event(event).await;
+            }
+            self.finish_immediate(&id, pause);
+        }
+    }
+
+    fn claim_immediate(
+        &self,
+        event: &Arc<BaseEvent>,
+        bypass_event_lock: bool,
+    ) -> Option<(String, crate::lock_manager::RunloopPauseGuard<'_>)> {
         let event_id = event.inner.lock().event_id.clone();
-        if self.has_completed_on_bus(&event) {
-            return;
+        if self.has_completed_on_bus(event) {
+            return None;
         }
         if event
             .inner
@@ -2303,7 +2384,7 @@ impl EventBus {
             .values()
             .any(|result| result.handler.eventbus_id == self.id)
         {
-            return;
+            return None;
         }
 
         let mut runloop_pause = None;
@@ -2330,33 +2411,38 @@ impl EventBus {
             bypass_event_lock,
             !removed && event.should_skip_handler_execution(),
         ) {
-            return;
+            return None;
         }
-        if runloop_pause.is_none() {
-            runloop_pause = Some(self.locks.request_runloop_pause());
-        }
+        let pause = runloop_pause.unwrap_or_else(|| self.locks.request_runloop_pause());
         if !removed {
             self.runtime
                 .active_event_ids
                 .lock()
                 .insert(event_id.clone());
         }
-        if bypass_event_lock {
-            {
-                let mut processing = self.runtime.processing_event_ids.lock();
-                if !processing.insert(event_id.clone()) {
-                    self.runtime.active_event_ids.lock().remove(&event_id);
-                    self.runtime.idle_notify.notify(usize::MAX);
-                    return;
-                }
-            }
-            self.process_event_inner(event).await;
-            self.runtime.processing_event_ids.lock().remove(&event_id);
-            self.runtime.idle_notify.notify(usize::MAX);
-        } else {
-            self.process_event(event).await;
+        Some((event_id, pause))
+    }
+
+    async fn process_claimed_immediately(&self, event: Arc<BaseEvent>, event_id: &str) {
+        if !self
+            .runtime
+            .processing_event_ids
+            .lock()
+            .insert(event_id.to_owned())
+        {
+            return;
         }
-        self.runtime.active_event_ids.lock().remove(&event_id);
+        self.process_event_inner(event).await;
+        self.runtime.processing_event_ids.lock().remove(event_id);
+        self.runtime.idle_notify.notify(usize::MAX);
+    }
+
+    fn finish_immediate(
+        &self,
+        event_id: &str,
+        runloop_pause: crate::lock_manager::RunloopPauseGuard<'_>,
+    ) {
+        self.runtime.active_event_ids.lock().remove(event_id);
         self.runtime.idle_notify.notify(usize::MAX);
         drop(runloop_pause);
         self.runtime.queue_notify.notify(usize::MAX);
@@ -3253,6 +3339,14 @@ impl EventBus {
             return;
         }
         let event_id = event.inner.lock().event_id.clone();
+        if self.runtime.host_callbacks {
+            let _guard = match self.locks.get_lock_for_event(self, &event) {
+                Some(lock) => Some(lock.host.clone().lock_owned().await),
+                None => None,
+            };
+            self.process_claimed_immediately(event, &event_id).await;
+            return;
+        }
         let mode = event
             .inner
             .lock()
@@ -3921,10 +4015,7 @@ impl EventBus {
                 // startup or a worker backlog to the handler's deadline.
                 // The pending future must outlive a timeout: it sends the
                 // cancellation after the result has been committed.
-                let mut work = Box::pin(work);
-                if work.as_mut().now_or_never().is_none() {
-                    Self::handler_call_executor().spawn_ok(work);
-                }
+                Self::poll_host_work(work);
             } else {
                 Self::handler_call_executor().spawn_ok(work);
             }

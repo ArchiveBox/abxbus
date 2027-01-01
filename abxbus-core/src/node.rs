@@ -27,7 +27,7 @@ impl TachyonTransport {
     }
 
     #[napi]
-    pub fn wait_invocation(&self, callback: Function<'_, Value, ()>) -> Result<()> {
+    pub fn wait_invocation_ready(&self, callback: Function<'_, Value, ()>) -> Result<()> {
         // A passive subscription must not keep an otherwise idle Node
         // environment alive. Explicit waits below remain referenced.
         let callback = callback
@@ -35,9 +35,7 @@ impl TachyonTransport {
             .callee_handled::<true>()
             .weak::<true>()
             .build()?;
-        let reply = self
-            .0
-            .request_async(HostToCoreMessage::WaitInvocation { timeout: None });
+        let reply = self.0.request_async(HostToCoreMessage::WaitInvocationReady);
         crate::reply_pool().spawn_ok(async move {
             let result = reply
                 .await

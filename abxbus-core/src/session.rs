@@ -175,6 +175,7 @@ impl<S: EventStore + 'static> Core<S> {
             state: Mutex::default(),
             tx,
             rx,
+            ready: Arc::default(),
             closed: event_listener::Event::new(),
         })
     }
@@ -219,24 +220,34 @@ struct State {
 }
 
 impl State {
+    fn reserve(&mut self, id: &str, event: &Arc<BaseEvent>) -> Result<(), String> {
+        // The first poll can immediately invoke a handler on this very
+        // session. Reserve the ID before releasing the guard for dispatch.
+        if self.events.contains_key(id) {
+            return Err("duplicate event id".into());
+        }
+        self.events.insert(id.to_owned(), event.clone());
+        Ok(())
+    }
+
     fn emitted(
         &mut self,
         event_id: String,
-        (event, pruned_results): (Arc<BaseEvent>, HashMap<String, Vec<String>>),
-    ) -> Reply {
+        result: Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>,
+    ) -> Result<Reply, String> {
+        let (event, pruned_results) = result.inspect_err(|_| {
+            self.events.remove(&event_id);
+        })?;
         // Return lineage with the handle so the host sees the authoritative
         // parent immediately, even if the new event is still queued.
         let data = event.inner.lock();
-        let reply = Reply::EventEmitted {
+        Ok(Reply::EventEmitted {
             pruned_results,
-            event_id: event_id.clone(),
+            event_id,
             handle: event.handle(),
             event_parent_id: data.event_parent_id.clone(),
             event_emitted_by_handler_id: data.event_emitted_by_handler_id.clone(),
-        };
-        drop(data);
-        self.events.insert(event_id, event);
-        reply
+        })
     }
 }
 
@@ -247,6 +258,7 @@ pub struct Session<S: EventStore = InMemoryStore> {
     state: Mutex<State>,
     tx: Sender<Delivery>,
     rx: Receiver<Delivery>,
+    ready: Arc<event_listener::Event>,
     closed: event_listener::Event,
 }
 
@@ -409,6 +421,7 @@ impl<S: EventStore + 'static> Session<S> {
                     state.invocations.remove(&id);
                     return Err("session closed".into());
                 }
+                host.ready.notify(usize::MAX);
                 id
             };
             match select(rx, interrupted).await {
@@ -451,6 +464,7 @@ impl<S: EventStore + 'static> Session<S> {
                                 .and_then(|result| result.error.clone())
                                 .unwrap_or_else(|| "stale invocation".into());
                             let _ = host.tx.try_send(Delivery::Cancel(id, error));
+                            host.ready.notify(usize::MAX);
                         }
                     }
                     Err("stale invocation".into())
@@ -461,6 +475,7 @@ impl<S: EventStore + 'static> Session<S> {
 
     async fn next(&self, timeout: Option<f64>) -> Result<Reply, String> {
         let deadline = timeout
+            .filter(|seconds| *seconds != 0.0)
             .map(duration)
             .transpose()?
             .map(futures_timer::Delay::new);
@@ -472,6 +487,11 @@ impl<S: EventStore + 'static> Session<S> {
                 Some(limit) => match select(receive, limit).await {
                     Either::Left((id, _)) => id,
                     Either::Right(_) => return Ok(Reply::NoWork),
+                },
+                None if timeout == Some(0.0) => match self.rx.try_recv() {
+                    Ok(delivery) => Ok(delivery),
+                    Err(async_channel::TryRecvError::Empty) => return Ok(Reply::NoWork),
+                    Err(async_channel::TryRecvError::Closed) => return Err("session closed".into()),
                 },
                 None => receive.await,
             }
@@ -573,10 +593,12 @@ impl<S: EventStore + 'static> Session<S> {
                 // The timer remains on the core's clock, alongside deadlines.
                 if process_id.is_some() {
                     let tx = self.tx.clone();
+                    let ready = self.ready.clone();
                     bus.set_slow_warning_listener(
                         Arc::as_ptr(self) as usize,
                         Some(Arc::new(move |message| {
                             let _ = tx.try_send(Delivery::SlowWarning(message.to_owned()));
+                            ready.notify(usize::MAX);
                         })),
                     );
                 }
@@ -725,12 +747,9 @@ impl<S: EventStore + 'static> Session<S> {
                     let _ = event.integer_fields.set(integer_fields);
                 }
                 let event_id = event.inner.lock().event_id.clone();
-                let mut state = self.state.lock();
-                if state.events.contains_key(&event_id) {
-                    return Err("duplicate event id".into());
-                }
-                let event = self.core.store.emit_event(&bus, event)?;
-                Ok(state.emitted(event_id, event))
+                self.state.lock().reserve(&event_id, &event)?;
+                let event = self.core.store.emit_event(&bus, event);
+                self.state.lock().emitted(event_id, event)
             }
             Request::EmitChild {
                 dispatch_context,
@@ -751,16 +770,16 @@ impl<S: EventStore + 'static> Session<S> {
                     .invocations
                     .get(&invocation_id)
                     .ok_or("stale invocation")?;
-                if state.events.contains_key(&event_id) {
-                    return Err("duplicate event id".into());
-                }
-                let child = self.core.store.emit_child(
-                    &state.buses[&call.bus_id],
-                    child,
-                    &call.event,
-                    &call.handler_id,
-                )?;
-                Ok(state.emitted(event_id, child))
+                let bus = state.buses[&call.bus_id].clone();
+                let parent = call.event.clone();
+                let handler_id = call.handler_id.clone();
+                state.reserve(&event_id, &child)?;
+                drop(state);
+                let child = self
+                    .core
+                    .store
+                    .emit_child(&bus, child, &parent, &handler_id);
+                self.state.lock().emitted(event_id, child)
             }
             Request::ForwardEvent {
                 bus_id,
@@ -1052,6 +1071,15 @@ impl<S: EventStore + 'static> Session<S> {
                 Ok(Reply::Ok)
             }
             Request::WaitInvocation { timeout } => self.next(timeout).await,
+            Request::WaitInvocationReady => {
+                // A wakeup cannot consume a call: a synchronous emit may
+                // drain it before the host's event loop sees the notification.
+                let ready = self.ready.listen();
+                if self.rx.is_empty() {
+                    ready.await;
+                }
+                Ok(Reply::Ok)
+            }
             Request::EventResultUpdate {
                 invocation_id,
                 result,

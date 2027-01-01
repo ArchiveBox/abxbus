@@ -283,6 +283,8 @@ class Session:
             current.handler = handler
             current.result_type = event.event_result_type
             if owner is not None and owner.event_status != EventStatus.COMPLETED:
+                owner.event_started_at = event.event_started_at
+                owner.event_status = event.event_status
                 owner.event_results[handler_id] = current
 
             def publish(value: Any) -> None:
