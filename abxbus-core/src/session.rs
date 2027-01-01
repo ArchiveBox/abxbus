@@ -206,8 +206,25 @@ struct Waiter {
     cancelled: Receiver<()>,
 }
 
+struct EventWaiter {
+    bus_id: String,
+    _pause: Option<abxbus::lock_manager::OwnedRunloopPauseGuard>,
+    first: Option<(Weak<BaseEvent>, event_listener::Event)>,
+}
+
+impl Drop for EventWaiter {
+    fn drop(&mut self) {
+        // Detach and disconnect must wake the same listeners as an explicit
+        // acknowledgement, including simultaneous now() and wait() calls.
+        if let Some((_, delivered)) = &self.first {
+            delivered.notify(usize::MAX);
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    event_waiters: HashMap<String, EventWaiter>,
     pauses: HashMap<String, abxbus::lock_manager::OwnedRunloopPauseGuard>,
     waiters: HashMap<String, (String, Sender<()>, Arc<Waiter>)>,
     process_id: Option<u32>,
@@ -241,6 +258,7 @@ impl State {
         &mut self,
         event_id: String,
         skipped: bool,
+        invocation_ready: bool,
         result: Result<(Arc<BaseEvent>, HashMap<String, PrunedResults>), EmitError>,
     ) -> Result<Reply, String> {
         let (event, pruned_results) = match result {
@@ -254,6 +272,7 @@ impl State {
         // parent immediately, even if the new event is still queued.
         let data = event.inner.lock();
         Ok(Reply::EventEmitted {
+            invocation_ready,
             event: skipped.then(|| crate::protocol::EventCompletion {
                 event_status: data.event_status,
                 event_started_at: data.event_started_at.clone(),
@@ -310,6 +329,9 @@ impl<S: EventStore> Session<S> {
             .pauses
             .retain(|_, guard| !guard.is_for_manager(&bus.locks));
         state.waiters.retain(|_, (id, _, _)| id != bus_id);
+        state
+            .event_waiters
+            .retain(|_, waiter| waiter.bus_id != bus_id);
         let mut owners = self.core.handlers.lock();
         if let Some(ids) = owners.get_mut(bus.handle()) {
             for id in handlers.keys() {
@@ -870,7 +892,9 @@ impl<S: EventStore + 'static> Session<S> {
                 // needs its real completion snapshot, unlike a replay.
                 let skipped = event.should_skip_handler_execution();
                 let event = self.core.store.emit_event(&bus, event);
-                self.state.lock().emitted(event_id, skipped, event)
+                self.state
+                    .lock()
+                    .emitted(event_id, skipped, !self.rx.is_empty(), event)
             }
             Request::EmitChild {
                 dispatch_context,
@@ -901,7 +925,9 @@ impl<S: EventStore + 'static> Session<S> {
                     .core
                     .store
                     .emit_child(&bus, child, &parent, &handler_id);
-                self.state.lock().emitted(event_id, skipped, child)
+                self.state
+                    .lock()
+                    .emitted(event_id, skipped, !self.rx.is_empty(), child)
             }
             Request::ForwardEvent {
                 handle,
@@ -1044,45 +1070,58 @@ impl<S: EventStore + 'static> Session<S> {
             Request::AwaitEvent {
                 ref event_id,
                 ref options,
+                ref waiter_id,
                 ..
             }
             | Request::WaitEventCompleted {
                 ref event_id,
                 ref options,
+                ref waiter_id,
             } => {
                 let event = self.event(event_id)?;
                 if let Some(timeout) = options.timeout {
                     duration(timeout)?;
                 }
+                // Python exposes the first value before sibling cancellation;
+                // other hosts expose the control errors in the same turn.
                 let first = (options.first_result
                     && self.first_result_snapshot.load(Ordering::Relaxed))
                 .then(|| event.watch_first_result());
-                if let Request::AwaitEvent {
-                    invocation_id,
-                    token,
-                    ..
-                } = request
+                if let Some((id, bus)) = waiter_id
+                    .as_ref()
+                    .and_then(|id| event.event_bus().map(|bus| (id, bus)))
                 {
-                    // A serial runner can otherwise dispatch its next sibling
-                    // before the waiting host has received the completed event.
-                    // Scope the guard to the emitting session, never to an
-                    // unrelated bus with the same public ID.
-                    if let Some(token) = token {
-                        if let Some(bus) = event.event_bus() {
-                            let mut state = self.state.lock();
-                            if state
-                                .buses
-                                .get(&bus.id)
-                                .is_some_and(|b| Arc::ptr_eq(b, &bus))
-                                && bus.locks.get_lock_for_event(&bus, &event).is_some()
-                                && !event.should_skip_handler_execution()
-                            {
-                                state
-                                    .pauses
-                                    .insert(token, bus.locks.request_owned_runloop_pause());
-                            }
+                    let mut state = self.state.lock();
+                    if state.waiters.contains_key(id) || state.event_waiters.contains_key(id) {
+                        return Err("duplicate waiter".into());
+                    }
+                    // Keep serial siblings queued only until the host has
+                    // applied now()'s reply. Passive waits never claim a lock.
+                    if state
+                        .buses
+                        .get(&bus.id)
+                        .is_some_and(|b| Arc::ptr_eq(b, &bus))
+                    {
+                        let pause = (matches!(request, Request::AwaitEvent { .. })
+                            && bus.locks.get_lock_for_event(&bus, &event).is_some()
+                            && !event.should_skip_handler_execution())
+                        .then(|| bus.locks.request_owned_runloop_pause());
+                        let delivery = options
+                            .first_result
+                            .then(|| (Arc::downgrade(&event), event_listener::Event::new()));
+                        if pause.is_some() || delivery.is_some() {
+                            state.event_waiters.insert(
+                                id.clone(),
+                                EventWaiter {
+                                    bus_id: bus.id.clone(),
+                                    _pause: pause,
+                                    first: delivery,
+                                },
+                            );
                         }
                     }
+                }
+                if let Request::AwaitEvent { invocation_id, .. } = request {
                     let initiating = if let Some(id) = invocation_id {
                         let state = self.state.lock();
                         let call = state.invocations.get(&id).ok_or("stale invocation")?;
@@ -1100,6 +1139,23 @@ impl<S: EventStore + 'static> Session<S> {
                     event.now_with_context(options.clone(), initiating).await?;
                 } else {
                     event.wait_with_options(options.clone()).await?;
+                }
+                if !options.first_result {
+                    // Only hold the final reply, never execution or history.
+                    // The same host object receives both snapshots, and its
+                    // executor may otherwise apply completion before the winner.
+                    let pending: Vec<_> = self
+                        .state
+                        .lock()
+                        .event_waiters
+                        .values()
+                        .filter_map(|waiter| waiter.first.as_ref())
+                        .filter(|(target, ..)| target.as_ptr() == Arc::as_ptr(&event))
+                        .map(|(_, delivered)| delivered.listen())
+                        .collect();
+                    for delivered in pending {
+                        delivered.await;
+                    }
                 }
                 Ok(Reply::EventSnapshot {
                     pruned_results: HashMap::new(),
@@ -1201,7 +1257,7 @@ impl<S: EventStore + 'static> Session<S> {
                     if state.closed || !state.buses.contains_key(&bus_id) {
                         return Err("session closed".into());
                     }
-                    if state.waiters.contains_key(&id) {
+                    if state.waiters.contains_key(&id) || state.event_waiters.contains_key(&id) {
                         return Err("duplicate waiter".into());
                     }
                     state.waiters.insert(id, (bus_id, tx, waiter));
@@ -1257,7 +1313,9 @@ impl<S: EventStore + 'static> Session<S> {
                 Ok(self.event_list(event.as_slice()))
             }
             Request::ReleaseWaiter { waiter_id } => {
-                self.state.lock().waiters.remove(&waiter_id);
+                let mut state = self.state.lock();
+                state.waiters.remove(&waiter_id);
+                state.event_waiters.remove(&waiter_id);
                 Ok(Reply::Ok)
             }
             Request::FindWaiterCount { bus_id } => Ok(Reply::FindWaiterCount {

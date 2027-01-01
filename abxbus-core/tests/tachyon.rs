@@ -135,6 +135,7 @@ fn emitting_and_handling_on_the_same_connection() {
     {
         let wait = || {
             host.request_async(Request::WaitEventCompleted {
+                waiter_id: None,
                 event_id: event_id.clone(),
                 options: EventWaitOptions {
                     timeout: Some(3.),
@@ -305,7 +306,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     assert_eq!(event["event_id"], first);
     let second = emit(8);
     let wait = host.request_async(Request::AwaitEvent {
-        token: None,
+        waiter_id: None,
         event_id: second.clone(),
         invocation_id: None,
         options: EventWaitOptions {
@@ -396,7 +397,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
         panic!("no child")
     };
     let wait = host.request_async(Request::AwaitEvent {
-        token: None,
+        waiter_id: None,
         event_id: child_id.clone(),
         invocation_id: Some(invocation_id),
         options: EventWaitOptions {
@@ -439,6 +440,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     assert!(host.request(emit_child()).is_err());
     let Reply::EventSnapshot { event, .. } = host
         .request(Request::WaitEventCompleted {
+            waiter_id: None,
             event_id,
             options: EventWaitOptions {
                 timeout: Some(5.),
@@ -521,6 +523,7 @@ fn shared_bus_large_event_and_disconnect() {
     let wait = |event_id| {
         let Reply::EventSnapshot { event, .. } = caller
             .request(Request::WaitEventCompleted {
+                waiter_id: None,
                 event_id,
                 options: EventWaitOptions {
                     timeout: Some(5.),

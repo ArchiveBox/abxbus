@@ -69,6 +69,18 @@ impl Drop for DispatchContext {
     }
 }
 
+struct Waiter<'a>(&'a TachyonTransport, String);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        // request_async writes synchronously. Drop only the reply;
+        // cancellation of this future must also remove its waiter.
+        drop(self.0.request_async(Request::ReleaseWaiter {
+            waiter_id: self.1.clone(),
+        }));
+    }
+}
+
 impl EventBus {
     pub(super) fn connect(name: String, mut options: EventBusOptions, path: &Path) -> Arc<Self> {
         let host = Arc::new(TachyonTransport::connect(path).expect("connect to abxbusd"));
@@ -194,16 +206,6 @@ impl EventBus {
         options: FilterOptions,
     ) -> Vec<Arc<BaseEvent>> {
         let host = self.transport.as_ref().unwrap();
-        struct Waiter<'a>(&'a TachyonTransport, String);
-        impl Drop for Waiter<'_> {
-            fn drop(&mut self) {
-                // request_async writes synchronously. Drop only the reply;
-                // cancellation of this future must also remove its waiter.
-                drop(self.0.request_async(Request::ReleaseWaiter {
-                    waiter_id: self.1.clone(),
-                }));
-            }
-        }
         // Rust exposes mutable metadata on the original Arc. Select the
         // time window against that live value, not a stale serialization.
         let live = options.where_predicate.is_some() || options.past_window.is_some();
@@ -563,13 +565,14 @@ impl TachyonTransport {
         }
         let completion = if jump {
             Request::AwaitEvent {
-                token: None,
+                waiter_id: None,
                 event_id: event_id.clone(),
                 invocation_id: INVOCATION.get(),
                 options: Default::default(),
             }
         } else {
             Request::WaitEventCompleted {
+                waiter_id: None,
                 event_id: event_id.clone(),
                 options: Default::default(),
             }
@@ -616,6 +619,8 @@ impl TachyonTransport {
             }
             inner.event_id.clone()
         };
+        let waiter = (immediate || options.first_result).then(|| Waiter(self, uuid_v7_string()));
+        let waiter_id = waiter.as_ref().map(|w| w.1.clone());
         let request = if immediate {
             // A typed child exposes its blocking flag even while the caller
             // is suspended. Only the invocation that emitted it may set it.
@@ -628,13 +633,17 @@ impl TachyonTransport {
                 }
             }
             Request::AwaitEvent {
-                token: None,
+                waiter_id,
                 event_id,
                 invocation_id: INVOCATION.get(),
                 options,
             }
         } else {
-            Request::WaitEventCompleted { event_id, options }
+            Request::WaitEventCompleted {
+                event_id,
+                options,
+                waiter_id,
+            }
         };
         let reply = self.request_async(request).await;
         if event.inner.lock().event_status != EventStatus::Completed {

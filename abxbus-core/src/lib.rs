@@ -346,20 +346,23 @@ mod _core {
             py: Python<'_>,
             task: &Bound<'_, PyAny>,
             event_loop: &Bound<'_, PyAny>,
-        ) -> PyResult<Option<String>> {
-            Ok((task.is_none()
-                || task
-                    .call_method0(pyo3::intern!(py, "get_loop"))?
-                    .is(event_loop))
-            .then(abxbus::id::uuid_v7_string))
+            immediate: bool,
+            first: bool,
+        ) -> PyResult<(bool, Option<String>)> {
+            let active = immediate
+                && (task.is_none()
+                    || task
+                        .call_method0(pyo3::intern!(py, "get_loop"))?
+                        .is(event_loop));
+            Ok((active, (active || first).then(abxbus::id::uuid_v7_string)))
         }
 
-        fn delivered(&self, py: Python<'_>, token: String) {
+        fn delivered(&self, py: Python<'_>, waiter_id: String) {
             // Submit in order without yielding the calling task or waiting
             // for a round trip. Closing a session also releases all tokens.
             py.detach(|| {
                 drop(self.transport.request_async(
-                    abxbus::protocol::HostToCoreMessage::ReleaseRunloopPause { token },
+                    abxbus::protocol::HostToCoreMessage::ReleaseWaiter { waiter_id },
                 ))
             });
         }

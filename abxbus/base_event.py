@@ -903,7 +903,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     _event_dispatch_context: contextvars.Context | None = PrivateAttr(default=None)
     _session: 'Session | None' = PrivateAttr(default=None)
     _completion_task: asyncio.Task[None] | None = PrivateAttr(default=None)
-    _first_deliveries: set[asyncio.Future[None]] | None = PrivateAttr(default=None)
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -1828,7 +1827,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         self._event_dispatch_context = None
         self._session = None
         self._completion_task = None
-        self._first_deliveries = None
         try:
             asyncio.get_running_loop()
             self._event_completed_signal = asyncio.Event()

@@ -494,35 +494,22 @@ class Session:
         if event.event_status == EventStatus.COMPLETED:
             return
         fields: dict[str, Any] = {'event_id': event.event_id, 'options': {'timeout': timeout, 'first_result': first}}
-        token = self.transport.await_event(event._completion_task, asyncio.get_running_loop()) if immediate else None  # pyright: ignore[reportPrivateUsage]
-        if token is not None:
-            fields['token'] = token
+        active, waiter_id = self.transport.await_event(
+            event._completion_task,  # pyright: ignore[reportPrivateUsage]
+            asyncio.get_running_loop(),
+            immediate,
+            first,
+        )
+        if waiter_id is not None:
+            fields['waiter_id'] = waiter_id
+        if active:
             fields['invocation_id'] = self.active_invocation()
-        deliveries = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
-        delivered: asyncio.Future[None] | None = None
-        if first:
-            if deliveries is None:
-                deliveries = set[asyncio.Future[None]]()
-                event._first_deliveries = deliveries  # pyright: ignore[reportPrivateUsage]
-            delivered = asyncio.get_running_loop().create_future()
-            deliveries.add(delivered)
         try:
-            reply = await self.submit('await_event' if token is not None else 'wait_event_completed', **fields)
-            if not first:
-                # Transport replies can arrive out of order. Deliver the
-                # earlier Rust snapshot before overwriting this same object
-                # with completion, without blocking any handler or the bus.
-                pending = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
-                if pending:
-                    await asyncio.wait(pending)
+            reply = await self.submit('await_event' if active else 'wait_event_completed', **fields)
             self.apply_snapshot(event, reply)
         finally:
-            if token is not None:
-                self.transport.delivered(token)
-            if delivered is not None:
-                assert deliveries is not None
-                deliveries.remove(delivered)
-                delivered.set_result(None)
+            if waiter_id is not None:
+                self.transport.delivered(waiter_id)
 
     def apply_snapshot(self, event: BaseEvent[Any], reply: dict[str, Any]) -> None:
         # Completion and first-result waits can arrive in either order.

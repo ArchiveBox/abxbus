@@ -146,12 +146,14 @@ pub enum HostToCoreMessage {
         event_id: String,
         invocation_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        token: Option<String>,
+        waiter_id: Option<String>,
         #[serde(default)]
         options: EventWaitOptions,
     },
     WaitEventCompleted {
         event_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiter_id: Option<String>,
         #[serde(default)]
         options: EventWaitOptions,
     },
@@ -297,6 +299,7 @@ pub enum CoreToHostMessage {
         max_history_size: usize,
     },
     EventEmitted {
+        invocation_ready: bool,
         // An event supplied already complete has no handler delivery. Return
         // only its settled lifecycle, never a replacement for its live results.
         #[serde(skip_serializing_if = "Option::is_none")]

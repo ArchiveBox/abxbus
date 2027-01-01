@@ -508,6 +508,13 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOptions) (*BaseEvent, error) {
 	operation := map[string]any{"type": "wait_event_completed", "event_id": event.EventID,
 		"options": map[string]any{"timeout": options.Timeout, "first_result": options.FirstResult}}
+	if immediate || options.FirstResult {
+		id := newUUIDv7String()
+		operation["waiter_id"] = id
+		// A failed delivery must release the same waiter as a successful
+		// one, without masking the error if the session has disconnected.
+		defer s.call(map[string]any{"type": "release_waiter", "waiter_id": id})
+	}
 	if immediate {
 		operation["type"] = "await_event"
 		// A child may be awaited later by a completely unrelated caller.

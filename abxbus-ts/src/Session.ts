@@ -24,6 +24,7 @@ type Reply = {
   bus_id: string
   handler_id: string
   invocation_id: number
+  invocation_ready: boolean
   event: unknown
   events: unknown[]
   event_ids: string[]
@@ -481,8 +482,10 @@ export class Session {
       this.transport.request({ type: 'release_event', event_id: event.event_id })
       return
     }
-    // The native readiness notification drives delivery. Draining here
-    // would let a later emit overtake an already-resolved promise.
+    // Rust ran the initial poll inline. A libuv wakeup may arrive after
+    // timers; nextTick drains work already selected by the core after the
+    // current Promise turn (including awaits of completed events).
+    if (reply.invocation_ready) process.nextTick(() => this.receive())
     event.event_path.push(this.bus.label)
     event.event_pending_bus_count++
     // Release only after receiving the terminal snapshot. A first_result
@@ -498,14 +501,14 @@ export class Session {
   }
 
   async wait<T extends BaseEvent>(event: T, immediate: boolean, options: EventWaitOptions): Promise<T> {
-    const token = immediate ? uuidv7() : undefined
-    const operation = immediate ? { type: 'await_event', invocation_id: this.activeInvocation(), token } : { type: 'wait_event_completed' }
+    const waiter_id = immediate || options.first_result ? uuidv7() : undefined
+    const operation = immediate ? { type: 'await_event', invocation_id: this.activeInvocation() } : { type: 'wait_event_completed' }
     try {
-      const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
+      const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options, waiter_id })
       if (event.event_status !== 'completed') this.applySnapshot(event, reply.event)
       return event
     } finally {
-      if (token && !this.closed) this.transport.request({ type: 'release_runloop_pause', token })
+      if (waiter_id && !this.closed) this.transport.request({ type: 'release_waiter', waiter_id })
     }
   }
 

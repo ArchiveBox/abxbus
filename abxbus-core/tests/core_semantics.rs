@@ -137,6 +137,7 @@ fn outcome(invocation_id: u64, result: i32) -> Request {
 fn wait(host: &Arc<Session>, id: &str, first_result: bool) -> Value {
     let Reply::EventSnapshot { event, .. } = host
         .dispatch(Request::WaitEventCompleted {
+            waiter_id: None,
             event_id: id.into(),
             options: EventWaitOptions {
                 first_result,
@@ -322,6 +323,64 @@ fn first_result_only_releases_the_waiter() {
     assert!(caller
         .dispatch(Request::GetEvent { event_id: event })
         .is_err());
+}
+
+#[test]
+fn first_result_delivery_orders_snapshots_without_blocking_handlers() {
+    use futures::FutureExt;
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let (caller, id) = attach(&core, "FirstDelivery");
+    let (worker, _) = attach(&core, "FirstDelivery");
+    let handler = register(&worker, &id, "double");
+    let event = emit(&caller, &id);
+    let invocation = receive(&worker, &handler);
+    let wait = |first_result, waiter_id: Option<&str>| {
+        caller.dispatch_async(Request::WaitEventCompleted {
+            event_id: event.clone(),
+            waiter_id: waiter_id.map(str::to_owned),
+            options: EventWaitOptions {
+                first_result,
+                timeout: Some(5.),
+            },
+        })
+    };
+    let mut first = Box::pin(wait(true, Some("first")));
+    let mut second = Box::pin(wait(true, Some("second")));
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    worker.dispatch(outcome(invocation, 14)).unwrap();
+    for future in [first, second] {
+        let Reply::EventSnapshot { event, .. } = futures::executor::block_on(future).unwrap()
+        else {
+            panic!("no first result")
+        };
+        assert_eq!(event["event_results"][&handler]["result"], 14);
+    }
+    // Observe actual completion independently: a pending reply below must
+    // be waiting for delivery, not for the handler or the runloop to finish.
+    assert!(matches!(
+        caller
+            .dispatch(Request::WaitBusIdle {
+                bus_id: id,
+                timeout: Some(5.),
+            })
+            .unwrap(),
+        Reply::BusIdle { idle: true }
+    ));
+    let mut completion = Box::pin(wait(false, None));
+    for waiter_id in ["second", "first"] {
+        assert!(completion.as_mut().now_or_never().is_none());
+        caller
+            .dispatch(Request::ReleaseWaiter {
+                waiter_id: waiter_id.into(),
+            })
+            .unwrap();
+    }
+    let Reply::EventSnapshot { event, .. } = futures::executor::block_on(completion).unwrap()
+    else {
+        panic!("no completion")
+    };
+    assert_eq!(event["event_status"], "completed");
 }
 
 #[test]

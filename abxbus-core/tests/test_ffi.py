@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -179,21 +180,29 @@ def test_shared_dispatch(runtime: str):
     )
     if runtime != 'rust':
         suites += ('eventbus_history_gc' if runtime == 'ts' else 'history_gc',)
+
+    def run(args: list[str]) -> None:
+        with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
+            assert daemon.stdout is not None
+            assert 'listening' in daemon.stdout.readline()
+            env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
+            subprocess.run(args, cwd=cwd, env=env, check=True)
+
     if runtime == 'python':
         suites += ('otel_export', 'history_filter_cost')
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
-        args = [
-            'node',
-            '--import',
-            'tsx',
-            '--test',
-            '--expose-gc',
-            *(
-                f'tests/{suite.replace("eventbus", "EventBus").replace("event_handler", "EventHandler").replace("event_result", "EventResult").replace("base_event", "BaseEvent")}.test.ts'
-                for suite in suites
-            ),
-        ]
+        # Node runs each file in its own process with its own global lock.
+        # Preserve that isolation: a global-serial handler waiting on a gate
+        # in one file must never occupy another file's global lock.
+        def node(suite: str) -> None:
+            name = suite.replace('eventbus', 'EventBus').replace('event_handler', 'EventHandler')
+            name = name.replace('event_result', 'EventResult').replace('base_event', 'BaseEvent')
+            run(['node', '--import', 'tsx', '--test', '--expose-gc', f'tests/{name}.test.ts'])
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            list(pool.map(node, suites))
+        return
     elif runtime == 'go':
         # Build the whole package so file-local selections still have access
         # to helpers defined in other test files.
@@ -208,11 +217,7 @@ def test_shared_dispatch(runtime: str):
         args = ['cargo', 'test', '--locked', '--features', 'tachyon']
         for suite in suites:
             args.extend(['--test', f'test_{suite}'])
-    with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
-        assert daemon.stdout is not None
-        assert 'listening' in daemon.stdout.readline()
-        env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
-        subprocess.run(args, cwd=cwd, env=env, check=True)
+    run(args)
 
 
 async def test_python_typescript_go_rust_tachyon():
