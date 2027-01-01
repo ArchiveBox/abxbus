@@ -1,0 +1,21 @@
+abxbus/event_history.py
+  s_13875c652141e9::t_5766301dfcfe55 7,363-365,370
+abxbus-ts/src/EventHistory.ts
+  s_13875c652141e9::t_5766301dfcfe55 265-272
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e038c3254e5c9debe9c2cd61b4e88807f7006a33",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
