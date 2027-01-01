@@ -193,7 +193,14 @@ class EventBus:
     pending_event_queue: CleanShutdownQueue[BaseEvent[Any]] | None
     event_history: EventHistory[BaseEvent[Any]]
 
-    _is_running: bool = False
+    @property
+    def _is_running(self) -> bool:
+        return self._runloop.running
+
+    @property
+    def _destroyed(self) -> bool:
+        return self._runloop.destroyed
+
     _runloop_task: asyncio.Task[None] | None = None
     _parallel_event_tasks: set[asyncio.Task[None]]
     _pending_middleware_tasks: set[asyncio.Task[None]]
@@ -209,7 +216,6 @@ class EventBus:
     _ttl_deadlines_by_event_id: dict[str, float]
     _ttl_backfill_policy: _core.TTLBackfillPolicy
     _history_changes_since_trim: int
-    _destroyed: bool
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -285,6 +291,7 @@ class EventBus:
         middlewares: Sequence[EventBusMiddlewareInput] | None = None,
         id: UUIDStr | str | None = None,
     ):
+        self._runloop = _core.Runloop()
         self.id = str(UUID(str(id))) if id is not None else uuid7str()
         self.name = name or f'{self.__class__.__name__}_{self.id[-8:]}'
         assert self.name.isidentifier(), f'EventBus name must be a unique identifier string, got: {self.name}'
@@ -371,11 +378,10 @@ class EventBus:
         )
         self._on_idle = None
         self.middlewares = self._normalize_middlewares(middlewares)
-        self.in_flight_event_ids = set()
-        self.processing_event_ids = set()
+        self.in_flight_event_ids = self._runloop.in_flight
+        self.processing_event_ids = self._runloop.processing
         self._pending_handler_changes = []
         self.find_waiters = set()
-        self._destroyed = False
         path = os.environ.get('ABXBUS_CORE_SOCKET') if name else None
         self._session = Session(path, self, id) if path else None
 
@@ -407,7 +413,7 @@ class EventBus:
         # This is just a fallback for any remaining cleanup
 
         # Signal the run loop to exit
-        self._is_running = False
+        self._runloop.stop()
         if self.pending_event_queue:
             try:
                 # Wake any blocked queue.get() in the weak runloop so it can exit.
@@ -784,12 +790,11 @@ class EventBus:
             bus.pending_event_queue = None
             bus._on_idle = None
 
-        bus._is_running = False
+        bus._runloop.stop()
         bus._runloop_task = None
         bus._parallel_event_tasks = set()
         bus._pending_middleware_tasks = set()
-        bus.in_flight_event_ids = set()
-        bus.processing_event_ids = set()
+        bus._runloop.clear()
         return bus
 
     async def on_event_change(self, event: BaseEvent[Any], status: EventStatus) -> None:
@@ -1007,15 +1012,13 @@ class EventBus:
         )
 
     def _has_inflight_events_fast(self) -> bool:
-        return bool(
-            self.in_flight_event_ids or self.processing_event_ids or self._parallel_event_tasks or self._pending_middleware_tasks
-        )
+        return bool(self._runloop.active() or self._parallel_event_tasks or self._pending_middleware_tasks)
 
     def _mark_event_complete_on_all_buses(self, event: BaseEvent[Any]) -> None:
         event_id = event.event_id
         for bus in list(type(self).all_instances):
             if bus:
-                bus.in_flight_event_ids.discard(event_id)
+                bus._runloop.complete(event_id)
                 if bus.event_history.max_history_size == 0:
                     # max_history_size=0 means "keep only in-flight events".
                     # As soon as an event is completed, drop it from history.
@@ -1337,7 +1340,7 @@ class EventBus:
                     changed.set()
                 # Only add to history after successfully queuing
                 self.event_history[event.event_id] = event
-                self.in_flight_event_ids.add(event.event_id)
+                self._runloop.enqueue(event.event_id)
                 # Resolve future find waiters immediately on emit so callers
                 # don't wait for queue position or handler execution.
                 self._resolve_find_waiters(event)
@@ -1628,7 +1631,7 @@ class EventBus:
     def _start(self) -> None:
         """Start the event bus if not already running"""
         self._raise_if_destroyed()
-        if not self._is_running:
+        if self._runloop.start():
             try:
                 loop = asyncio.get_running_loop()
 
@@ -1651,7 +1654,7 @@ class EventBus:
                             try:
                                 # Exit the EventBus loop while the asyncio loop is still running
                                 if eventbus._is_running:
-                                    eventbus._is_running = False
+                                    eventbus._runloop.stop()
 
                                     # Shutdown the queue properly - our custom queue will handle cleanup
                                     if eventbus.pending_event_queue:
@@ -1694,10 +1697,9 @@ class EventBus:
                     name=f'{self}._run_loop',
                     context=contextvars.Context(),
                 )
-                self._is_running = True
             except RuntimeError:
                 # No event loop - will start when one becomes available
-                pass
+                self._runloop.stop()
 
     async def destroy(self, clear: bool = True) -> None:
         """Destroy the event bus immediately and prevent further use
@@ -1726,8 +1728,7 @@ class EventBus:
             )
 
         # Signal shutdown
-        self._is_running = False
-        self._destroyed = True
+        self._runloop.destroy()
         if self._session is not None:
             await self._session.close(clear)
 
@@ -1751,8 +1752,7 @@ class EventBus:
 
         # Clear references
         self._runloop_task = None
-        self.in_flight_event_ids.clear()
-        self.processing_event_ids.clear()
+        self._runloop.clear()
         self._pending_handler_changes.clear()
         for waiter in tuple(self.find_waiters):
             self.find_waiters.discard(waiter)
@@ -1768,8 +1768,6 @@ class EventBus:
             self.event_history.clear()
             self.handlers.clear()
             self.handlers_by_key.clear()
-            self.in_flight_event_ids.clear()
-            self.processing_event_ids.clear()
             self._parallel_event_tasks.clear()
             self._pending_middleware_tasks.clear()
             self.middlewares.clear()
@@ -1908,7 +1906,7 @@ class EventBus:
                     if bus._on_idle:
                         bus._on_idle.clear()
 
-                    bus.processing_event_ids.add(event.event_id)
+                    bus._runloop.begin(event.event_id)
 
                     event_lock = bus.locks.get_lock_for_event(bus, event)
                     if event_lock is None:
@@ -1983,7 +1981,7 @@ class EventBus:
         finally:
             bus = bus_ref()
             if bus is not None:
-                bus._is_running = False
+                bus._runloop.stop()
 
     async def _get_next_event(self, wait_for_timeout: float = 0.1) -> 'BaseEvent[Any] | None':
         """Get the next event from the queue"""
@@ -2013,10 +2011,7 @@ class EventBus:
         This is shared by both `step()` and the weak runloop path so completion
         semantics stay identical regardless of which runner consumed the event.
         """
-        self.processing_event_ids.discard(event.event_id)
-        # Local bus consumed this event instance (or observed completion), so it
-        # should not remain in this bus's active set.
-        self.in_flight_event_ids.discard(event.event_id)
+        self._runloop.finish(event.event_id)
 
         # A completed leaf has already run its completion hooks. Only a
         # descendant tree may still need a post-order pass after cancellation.
@@ -2142,7 +2137,7 @@ class EventBus:
         self._on_idle.clear()
 
         # Acquire the event lock selected by event/bus concurrency policy.
-        self.processing_event_ids.add(event.event_id)
+        self._runloop.begin(event.event_id)
         try:
             async with self.locks._run_with_event_lock(self, event):  # pyright: ignore[reportPrivateUsage]
                 completed_signal = event._event_completed_signal  # pyright: ignore[reportPrivateUsage]

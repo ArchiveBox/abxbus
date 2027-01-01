@@ -32,13 +32,29 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		if payload.Label != "parent" {
+		if payload.Label == "" {
 			return nil, fmt.Errorf("missing label")
 		}
-		received <- event.EventID
+		if payload.Label == "parent" {
+			received <- event.EventID
+		}
 		return payload.Value * 2, nil
 	}, nil)
 	fmt.Println(bus.ID)
+	var label string
+	if _, err := fmt.Scanln(&label); err != nil || label != "go" {
+		panic("missing Go emit command")
+	}
+	outbound := bus.Emit(PyTsIntResultEvent{Value: 13, Label: label})
+	done, err = outbound.Wait(&abxbus.EventWaitOptions{Timeout: &timeout})
+	if err != nil || done != outbound {
+		panic(fmt.Sprintf("Go wait failed: %v", err))
+	}
+	values, err := done.EventResultsList()
+	if err != nil || fmt.Sprint(values) != "[14 39 26 52]" {
+		panic(fmt.Sprintf("unexpected results: %v, %v", values, err))
+	}
+	fmt.Println(outbound.EventID)
 	select {
 	case id := <-received:
 		if !bus.WaitUntilIdle(&timeout) {
@@ -49,7 +65,7 @@ func main() {
 			panic(fmt.Sprintf("missing event: %v", err))
 		}
 		results, err := event.EventResultsList()
-		if err != nil || len(results) != 3 {
+		if err != nil || fmt.Sprint(results) != "[8 21 14 28]" {
 			panic(fmt.Sprintf("missing results: %v, %v", results, err))
 		}
 	case <-time.After(15 * time.Second):

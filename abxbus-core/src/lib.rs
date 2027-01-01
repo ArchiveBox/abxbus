@@ -23,6 +23,74 @@ fn reply_pool() -> &'static futures::executor::ThreadPool {
 mod _core {
     use pyo3::class::gc::{PyTraverseError, PyVisit};
     use pyo3::prelude::*;
+    use pyo3::types::PySet;
+
+    // The public Python sets are the actual storage. Code holding references
+    // to them observes the same transitions as the native runner.
+    #[pyclass]
+    struct Runloop {
+        state: abxbus::dispatch::Runloop,
+        #[pyo3(get)]
+        in_flight: Py<PySet>,
+        #[pyo3(get)]
+        processing: Py<PySet>,
+    }
+
+    #[pymethods]
+    impl Runloop {
+        #[new]
+        fn new(py: Python<'_>) -> PyResult<Self> {
+            Ok(Self {
+                state: Default::default(),
+                in_flight: PySet::empty(py)?.unbind(),
+                processing: PySet::empty(py)?.unbind(),
+            })
+        }
+
+        fn start(&mut self) -> bool {
+            self.state.start()
+        }
+        fn stop(&mut self) {
+            self.state.stop();
+        }
+        fn destroy(&mut self) {
+            self.state.destroy();
+        }
+        #[getter]
+        fn running(&self) -> bool {
+            self.state.running()
+        }
+        #[getter]
+        fn destroyed(&self) -> bool {
+            self.state.destroyed()
+        }
+
+        fn enqueue(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
+            self.in_flight.bind(id.py()).add(id)
+        }
+        fn begin(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
+            self.processing.bind(id.py()).add(id)
+        }
+        fn complete(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
+            self.in_flight.bind(id.py()).discard(id)?;
+            Ok(())
+        }
+        fn finish(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
+            self.processing.bind(id.py()).discard(id)?;
+            self.complete(id)
+        }
+        fn active(&self, py: Python<'_>) -> bool {
+            !self.in_flight.bind(py).is_empty() || !self.processing.bind(py).is_empty()
+        }
+        fn clear(&self, py: Python<'_>) {
+            self.in_flight.bind(py).clear();
+            self.processing.bind(py).clear()
+        }
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            visit.call(&self.in_flight)?;
+            visit.call(&self.processing)
+        }
+    }
 
     #[cfg(all(unix, feature = "tachyon"))]
     #[pyclass(frozen)]

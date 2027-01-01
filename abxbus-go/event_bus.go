@@ -140,14 +140,11 @@ type EventBus struct {
 	handlersByKey     map[string][]string
 	EventHistory      *EventHistory
 	pendingEventQueue *pendingEventQueue
-	inFlightEventIDs  map[string]bool
-	runloopRunning    bool
 	locks             *LockManager
 	findWaiters       []*findWaiter
 	middlewares       []EventBusMiddleware
 	ttlDeadlineQueue  []ttlDeadlineEntry
 	ttlDeadlinesByID  map[string]float64
-	destroyed         bool
 
 	mu sync.Mutex
 }
@@ -240,7 +237,6 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		handlersByKey:               map[string][]string{},
 		EventHistory:                NewEventHistory(max_history_size, options.MaxHistoryDrop),
 		pendingEventQueue:           newPendingEventQueue(),
-		inFlightEventIDs:            map[string]bool{},
 		findWaiters:                 []*findWaiter{},
 		middlewares:                 append([]EventBusMiddleware{}, options.Middlewares...),
 		ttlDeadlineQueue:            []ttlDeadlineEntry{},
@@ -279,7 +275,7 @@ func (b *EventBus) Label() string { return fmt.Sprintf("%s#%s", b.Name, suffix(b
 func (b *EventBus) IsDestroyed() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.destroyed
+	return dispatchCall("abxbus_runloop_destroyed", b.locks.id) != 0
 }
 
 func (b *EventBus) destroyedOperationError(operation string) error {
@@ -292,10 +288,7 @@ func (b *EventBus) destroyedOperationError(operation string) error {
 }
 
 func (b *EventBus) rejectIfDestroyed(operation string) error {
-	b.mu.Lock()
-	destroyed := b.destroyed
-	b.mu.Unlock()
-	if destroyed {
+	if b.IsDestroyed() {
 		return b.destroyedOperationError(operation)
 	}
 	return nil
@@ -965,16 +958,16 @@ func (b *EventBus) trimEventHistory(includeTTL bool) {
 
 func (b *EventBus) startParallelEventTaskFromQueue(event *BaseEvent) {
 	b.mu.Lock()
-	if b.inFlightEventIDs[event.EventID] {
+	if b.locks.eventCall("abxbus_claim_event", event.EventID) == 0 {
 		b.mu.Unlock()
 		return
 	}
 	removed := b.pendingEventQueue.remove(event, true, false)
 	if !removed && event.shouldSkipHandlerExecution() {
+		b.locks.eventCall("abxbus_event_finished", event.EventID)
 		b.mu.Unlock()
 		return
 	}
-	b.inFlightEventIDs[event.EventID] = true
 	b.mu.Unlock()
 
 	firstHandlerStarted := make(chan struct{})
@@ -1171,7 +1164,7 @@ func eventQueuedOrInFlightAcrossBuses(event *BaseEvent) bool {
 			continue
 		}
 		bus.mu.Lock()
-		if bus.inFlightEventIDs[event.EventID] {
+		if bus.locks.eventCall("abxbus_event_active", event.EventID) != 0 {
 			bus.mu.Unlock()
 			return true
 		}
@@ -1223,7 +1216,7 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 	}
 	defer func() {
 		b.mu.Lock()
-		delete(b.inFlightEventIDs, event.EventID)
+		b.locks.eventCall("abxbus_event_finished", event.EventID)
 		b.mu.Unlock()
 		b.locks.notifyIdleListeners()
 	}()
@@ -1671,21 +1664,16 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			bypassEventLocks := dispatchCall("abxbus_bypass_event_lock", b.locks.id, flag(bus == b), flag(initiatingLock != nil && busEventLock == initiatingLock)) != 0
 			bus.mu.Lock()
 			bus.pendingEventQueue.remove(originalEvent, true, true)
-			alreadyInFlight := bus.inFlightEventIDs[originalEvent.EventID]
-			running := alreadyInFlight && bus.eventHasLocalActiveResults(originalEvent)
-			claimed := dispatchCall("abxbus_claim_event", flag(!alreadyInFlight), flag(bypassEventLocks), flag(running)) != 0
-			if claimed {
-				bus.inFlightEventIDs[originalEvent.EventID] = true
-			}
+			claim := bus.locks.eventCall("abxbus_claim_event", originalEvent.EventID, flag(bypassEventLocks), flag(bypassEventLocks && bus.eventHasLocalActiveResults(originalEvent)))
 			bus.mu.Unlock()
-			if !claimed {
+			if claim == 0 {
 				sawAlreadyInFlight = true
 				continue
 			}
 			if bus.eventHasLocalSettledResults(originalEvent) {
-				if !alreadyInFlight {
+				if claim == 1 {
 					bus.mu.Lock()
-					delete(bus.inFlightEventIDs, originalEvent.EventID)
+					bus.locks.eventCall("abxbus_event_finished", originalEvent.EventID)
 					bus.mu.Unlock()
 				}
 				continue
@@ -1717,13 +1705,9 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 }
 
 func (b *EventBus) startRunloop() {
-	b.mu.Lock()
-	if b.runloopRunning {
-		b.mu.Unlock()
+	if dispatchCall("abxbus_runloop_start", b.locks.id) == 0 {
 		return
 	}
-	b.runloopRunning = true
-	b.mu.Unlock()
 	go func() {
 		runtime.Gosched()
 		b.runloop(context.Background())
@@ -1737,7 +1721,7 @@ func (b *EventBus) runloop(ctx context.Context) {
 		}
 		b.mu.Lock()
 		if len(b.pendingEventQueue.events) == 0 {
-			b.runloopRunning = false
+			dispatchCall("abxbus_runloop_stop", b.locks.id)
 			b.mu.Unlock()
 			b.locks.notifyIdleListeners()
 			return
@@ -1747,11 +1731,10 @@ func (b *EventBus) runloop(ctx context.Context) {
 			continue
 		}
 		next_event := b.pendingEventQueue.pop()
-		if b.inFlightEventIDs[next_event.EventID] {
+		if b.locks.eventCall("abxbus_claim_event", next_event.EventID) == 0 {
 			b.mu.Unlock()
 			continue
 		}
-		b.inFlightEventIDs[next_event.EventID] = true
 		b.mu.Unlock()
 		process := func(event *BaseEvent, first_handler_started chan struct{}) {
 			if err := b.processEvent(ctx, event, false, nil, first_handler_started); err != nil && !errors.Is(err, context.Canceled) {
@@ -1820,7 +1803,7 @@ func (b *EventBus) IsIdleAndQueueEmpty() bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.pendingEventQueue.events) == 0 && len(b.inFlightEventIDs) == 0 && b.IsIdle() && !b.runloopRunning
+	return len(b.pendingEventQueue.events) == 0 && dispatchCall("abxbus_active_count", b.locks.id) == 0 && b.IsIdle() && dispatchCall("abxbus_runloop_running", b.locks.id) == 0
 }
 
 func (b *EventBus) ToJSON() ([]byte, error) {
@@ -2461,7 +2444,7 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 	eventBusRegistry.Unlock()
 
 	b.mu.Lock()
-	if b.destroyed {
+	if dispatchCall("abxbus_runloop_destroy", b.locks.id) == 0 {
 		waiters := append([]*findWaiter{}, b.findWaiters...)
 		b.findWaiters = []*findWaiter{}
 		if clear {
@@ -2480,7 +2463,6 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 
 	waiters := append([]*findWaiter{}, b.findWaiters...)
 	b.findWaiters = []*findWaiter{}
-	b.destroyed = true
 	if clear {
 		b.handlers = map[string]*EventHandler{}
 		b.handlersByKey = map[string][]string{}
@@ -2489,8 +2471,6 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 		b.ttlDeadlinesByID = map[string]float64{}
 	}
 	b.pendingEventQueue.clear()
-	b.inFlightEventIDs = map[string]bool{}
-	b.runloopRunning = false
 	b.mu.Unlock()
 	if b.session != nil {
 		b.session.cancel()

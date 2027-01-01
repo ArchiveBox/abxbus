@@ -6,6 +6,43 @@ use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// A queued wakeup can arrive after destroy. A single state transition
+// prevents it from starting a second runner or reviving a closed bus.
+#[derive(Default, PartialEq, Eq)]
+pub enum Runloop {
+    #[default]
+    Stopped,
+    Running,
+    Destroyed,
+}
+
+impl Runloop {
+    pub fn start(&mut self) -> bool {
+        if *self != Self::Stopped {
+            return false;
+        }
+        *self = Self::Running;
+        true
+    }
+
+    pub fn stop(&mut self) {
+        if self.running() {
+            *self = Self::Stopped;
+        }
+    }
+
+    pub fn destroy(&mut self) -> bool {
+        std::mem::replace(self, Self::Destroyed) != Self::Destroyed
+    }
+
+    pub fn running(&self) -> bool {
+        *self == Self::Running
+    }
+    pub fn destroyed(&self) -> bool {
+        *self == Self::Destroyed
+    }
+}
+
 // Two calls can read the same clock tick. The registration timestamp is
 // part of the handler ID, so reserve a distinct nanosecond even on coarse
 // clocks. Only this counter needs ordering, not any event or handler data.

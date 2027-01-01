@@ -145,9 +145,7 @@ struct BusRuntime {
     idle_notify: Event,
     #[cfg(all(unix, feature = "tachyon"))]
     deliveries: AtomicUsize,
-    destroyed: Mutex<bool>,
-    terminal_destroyed: Mutex<bool>,
-    loop_started: Mutex<bool>,
+    runloop: Mutex<crate::dispatch::Runloop>,
     active_event_ids: Mutex<HashSet<String>>,
     processing_event_ids: Mutex<HashSet<String>>,
     events: Mutex<HashMap<String, Arc<BaseEvent>>>,
@@ -531,7 +529,7 @@ impl EventBus {
 
     pub(crate) fn raise_if_terminal_destroyed(&self) {
         assert!(
-            !*self.runtime.terminal_destroyed.lock(),
+            !self.runtime.runloop.lock().destroyed(),
             "{} has been destroyed and cannot be used again",
             self.label()
         );
@@ -733,9 +731,7 @@ impl EventBus {
                 idle_notify: Event::new(),
                 #[cfg(all(unix, feature = "tachyon"))]
                 deliveries: AtomicUsize::new(0),
-                destroyed: Mutex::new(false),
-                terminal_destroyed: Mutex::new(false),
-                loop_started: Mutex::new(false),
+                runloop: Default::default(),
                 active_event_ids: Mutex::new(HashSet::new()),
                 processing_event_ids: Mutex::new(HashSet::new()),
                 events: Mutex::new(HashMap::new()),
@@ -807,21 +803,9 @@ impl EventBus {
     }
 
     fn ensure_loop_started(&self) {
-        if *self.runtime.terminal_destroyed.lock() {
-            return;
+        if self.runtime.runloop.lock().start() {
+            Self::start_loop(self.clone());
         }
-        let mut started = self.runtime.loop_started.lock();
-        if *started {
-            return;
-        }
-        if *self.runtime.terminal_destroyed.lock() {
-            return;
-        }
-        *self.runtime.destroyed.lock() = false;
-        *started = true;
-        let bus = self.clone();
-        drop(started);
-        Self::start_loop(bus);
     }
 
     fn start_loop(bus: Self) {
@@ -875,7 +859,7 @@ impl EventBus {
                         continue;
                     }
 
-                    if *bus.runtime.destroyed.lock() {
+                    if bus.runtime.runloop.lock().destroyed() {
                         break;
                     }
                     listener.await;
@@ -929,9 +913,7 @@ impl EventBus {
         if let Some(host) = &self.transport {
             let _ = host.request_sync(crate::protocol::HostToCoreMessage::CloseSession);
         }
-        *self.runtime.destroyed.lock() = true;
-        *self.runtime.terminal_destroyed.lock() = true;
-        *self.runtime.loop_started.lock() = false;
+        self.runtime.runloop.lock().destroy();
         self.unregister_instance();
         self.clear_runtime_state(options.clear);
         self.runtime.queue_notify.notify(usize::MAX);
@@ -1009,11 +991,11 @@ impl EventBus {
     }
 
     pub fn is_running_for_test(&self) -> bool {
-        *self.runtime.loop_started.lock() && !*self.runtime.destroyed.lock()
+        self.runtime.runloop.lock().running()
     }
 
     pub fn is_destroyed_for_test(&self) -> bool {
-        *self.runtime.terminal_destroyed.lock()
+        self.runtime.runloop.lock().destroyed()
     }
 
     pub fn runtime_payload_for_test(&self) -> HashMap<String, Arc<BaseEvent>> {

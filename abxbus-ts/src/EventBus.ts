@@ -217,13 +217,21 @@ export class EventBus {
     for (const event of events) this.queue.push(event)
   }
   in_flight_event_ids: Set<string> // set of event ids that are currently being processed by the bus
-  runloop_running: boolean
+  get runloop_running(): boolean {
+    return this.locks._running
+  }
+  set runloop_running(value: boolean) {
+    if (value) this.locks._startRunloop()
+    else this.locks._stopRunloop()
+  }
   locks: LockManager
   find_waiters: Set<EphemeralFindEventHandler> // set of EphemeralFindEventHandler objects that are waiting for a matching future event
   middlewares: EventBusMiddleware[]
   private ttl_deadline_queue: Array<[number, string]>
   private ttl_deadlines_by_event_id: Map<string, number>
-  private destroyed: boolean
+  private get destroyed(): boolean {
+    return this.locks._destroyed
+  }
 
   private static normalizeMiddlewares(middlewares?: EventBusMiddlewareInput[]): EventBusMiddleware[] {
     const normalized: EventBusMiddleware[] = []
@@ -258,7 +266,6 @@ export class EventBus {
     this.event_result_ttl = EventBus._validateOptionalSeconds(options.event_result_ttl, 'event_result_ttl')
 
     // initialize runtime state
-    this.runloop_running = false
     this.handlers = new Map()
     this.handlers_by_key = new Map()
     this.find_waiters = new Set()
@@ -266,12 +273,11 @@ export class EventBus {
       max_history_size: options.max_history_size === undefined ? 100 : options.max_history_size,
       max_history_drop: options.max_history_drop ?? false,
     })
-    this.in_flight_event_ids = new Set()
     this.locks = new LockManager(this)
+    this.in_flight_event_ids = this.locks._inFlight
     this.middlewares = EventBus.normalizeMiddlewares(options.middlewares)
     this.ttl_deadline_queue = []
     this.ttl_deadlines_by_event_id = new Map()
-    this.destroyed = false
     // Deno exposes process but denies ambient environment access. Only
     // the native Node host loads this addon.
     const path =
@@ -912,9 +918,8 @@ export class EventBus {
     }
     const finish = (): void => {
       this._session?.close(clear)
-      this.destroyed = true
+      this.locks._destroyRunloop()
       this.all_instances.discard(this)
-      this.runloop_running = false
       for (const waiter of Array.from(this.find_waiters)) {
         if (waiter.timeout_id) {
           clearTimeout(waiter.timeout_id)
@@ -1253,26 +1258,19 @@ export class EventBus {
 
   private _startRunloop(): void {
     this._raiseIfDestroyed()
-    if (this.runloop_running) {
-      return
-    }
-    this.runloop_running = true
+    if (!this.locks._startRunloop()) return
     this.scheduleMicrotask(() => {
       void this._runloop()
     })
   }
 
   private _startParallelEventTaskFromQueue(event: BaseEvent): void {
-    if (this.in_flight_event_ids.has(event.event_id)) {
-      return
-    }
     const queue_index = this.queue.indexOf(event)
+    if (queue_index < 0 && event.event_status === 'completed') return
+    if (!this.locks._inFlight.claim(event.event_id)) return
     if (queue_index >= 0) {
       this.queue.remove(queue_index)
-    } else if (event.event_status === 'completed') {
-      return
     }
-    this.in_flight_event_ids.add(event.event_id)
     this.scheduleMicrotask(() => {
       void this._processEvent(event)
     })
@@ -1361,11 +1359,10 @@ export class EventBus {
         if (
           queue_head_original === original_event &&
           !this.locks._isPaused() &&
-          !this.in_flight_event_ids.has(original_event.event_id) &&
-          !this._hasProcessedEvent(original_event)
+          !this._hasProcessedEvent(original_event) &&
+          this.locks._inFlight.claim(original_event.event_id)
         ) {
           this.queue.remove(0)
-          this.in_flight_event_ids.add(original_event.event_id)
           await this._processEvent(original_event, {
             bypass_event_locks: true,
             pre_acquired_lock,
@@ -1467,10 +1464,9 @@ export class EventBus {
           }
           // The JS runloop acquires its lock before dequeueing, so
           // in-flight work has already passed the reentry point.
-          if (!core.abxbus_claim_event(!bus._hasProcessedEvent(event), false, bus.in_flight_event_ids.has(event.event_id))) {
+          if (bus._hasProcessedEvent(event) || !bus.locks._inFlight.claim(event.event_id)) {
             continue
           }
-          bus.in_flight_event_ids.add(event.event_id)
           processed_bus = true
 
           // Bypass event lock on the initiating bus (we're already inside a handler
@@ -1538,13 +1534,12 @@ export class EventBus {
           continue
         }
         this.queue.remove(0)
-        if (this.in_flight_event_ids.has(original_event.event_id)) {
+        if (!this.locks._inFlight.claim(original_event.event_id)) {
           if (pre_acquired_lock) {
             pre_acquired_lock.release()
           }
           continue
         }
-        this.in_flight_event_ids.add(original_event.event_id)
         void this._processEvent(original_event, {
           bypass_event_locks: true,
           pre_acquired_lock,

@@ -1,5 +1,5 @@
 import type { BaseEvent } from './BaseEvent.js'
-import { core } from './core.js'
+import { core, InFlightEventIDs } from './core.js'
 import type { EventResult } from './EventResult.js'
 import { createAsyncLocalStorage, type AsyncLocalStorageLike } from './async_context.js'
 
@@ -194,7 +194,11 @@ export class LockManager {
   private auto_schedule_idle_checks: boolean
 
   readonly bus_event_lock: AsyncLock // Per-bus event lock; created with LockManager and never swapped.
-  private readonly id = core.abxbus_lock_manager_new()
+  private readonly owner = { id: core.abxbus_lock_manager_new() }
+  private get id(): number {
+    return this.owner.id
+  }
+  readonly _inFlight = new InFlightEventIDs(this.owner)
   private resumed?: Deferred<void>
   private readonly results = new Map<number, EventResult>()
 
@@ -206,9 +210,29 @@ export class LockManager {
     this.auto_schedule_idle_checks = options.auto_schedule_idle_checks ?? true
     this.bus_event_lock = new AsyncLock(1) // used for the bus-serial concurrency mode
 
-    managerHandles.register(this, this.id)
+    managerHandles.register(this.owner, this.id)
 
     this.idle_waiters = []
+  }
+
+  _startRunloop(): boolean {
+    return Boolean(core.abxbus_runloop_start(this.id))
+  }
+
+  _stopRunloop(): void {
+    core.abxbus_runloop_stop(this.id)
+  }
+
+  _destroyRunloop(): void {
+    core.abxbus_runloop_destroy(this.id)
+  }
+
+  get _running(): boolean {
+    return Boolean(core.abxbus_runloop_running(this.id))
+  }
+
+  get _destroyed(): boolean {
+    return Boolean(core.abxbus_runloop_destroyed(this.id))
   }
 
   _requestRunloopPause(): () => void {

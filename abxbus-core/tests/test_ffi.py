@@ -117,7 +117,7 @@ def test_embedded():
 
 @contextmanager
 def process(*args: str | Path, env: dict[str, str] | None = None, cwd: Path | None = None):
-    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True, env=env, cwd=cwd) as child:
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=cwd) as child:
         try:
             yield child
         finally:
@@ -219,15 +219,38 @@ async def test_python_typescript_go_rust_tachyon():
         # Results follow that order, even when callbacks finish out of order.
         assert worker.stdout is not None
         assert worker.stdout.readline().strip() == bus['bus_id']
+        seen: dict[str, str] = {}
+
+        async def quadruple(event: PyTsIntResultEvent) -> int:
+            assert isinstance(event, PyTsIntResultEvent)
+            assert event.bus is emitter
+            assert event.label not in seen
+            seen[event.label] = event.event_id
+            return event.value * 4
+
+        emitter.on(PyTsIntResultEvent, quadruple)
+        # Start each public emit only once every participant is registered. Read
+        # off-loop so Python can run its own handler for remote emissions.
+        for child, label, value in ((ts, 'typescript', 11), (worker, 'go', 13), (rust, 'rust', 19)):
+            assert child.stdin is not None and child.stdout is not None
+            print(label, file=child.stdin, flush=True)
+            event_id = (await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), timeout=15)).strip()
+            assert event_id and event_id == seen[label]
+            found = await emitter.find(PyTsIntResultEvent, event_id=event_id)
+            assert isinstance(found, PyTsIntResultEvent)
+            assert (found.label, found.value) == (label, value)
+            assert await found.event_results_list() == [value + 1, value * 3, value * 2, value * 4]
         event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency=EventHandlerConcurrencyMode.PARALLEL)
         completed = await emitter.emit(event).wait(timeout=10)
         assert completed is event
-        assert await completed.event_results_list() == [8, 21, 14]
+        assert seen['parent'] == event.event_id
+        assert len(set(seen.values())) == 4
+        assert await completed.event_results_list() == [8, 21, 14, 28]
         response = emit('wait_event_completed', event_id=event.event_id, options={'timeout': 10})
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert completed.event_id == event.event_id
-        assert await completed.event_results_list() == [8, 21, 14]
-        assert emit('event_results_list', event_id=event.event_id)['results'] == [8, 21, 14]
+        assert await completed.event_results_list() == [8, 21, 14, 28]
+        assert emit('event_results_list', event_id=event.event_id)['results'] == [8, 21, 14, 28]
         await emitter.destroy()
         for child in (ts, worker, rust):
             assert child.wait(timeout=10) == 0

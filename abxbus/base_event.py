@@ -1092,7 +1092,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                         # Fast path: event is still in the queue, claim and process it now.
                         # now() is intentionally active, so this bypasses the normal serial
                         # event lock instead of waiting behind unrelated queued/running work.
-                        bus.processing_event_ids.add(self.event_id)
+                        bus._runloop.begin(self.event_id)  # pyright: ignore[reportPrivateUsage]
                         try:
                             await bus._process_event(self)  # pyright: ignore[reportPrivateUsage]
                         finally:

@@ -60,10 +60,23 @@ fn main() {
         assert_eq!(results, [4, 9]);
     });
     println!("{}", bus.id);
+    let mut command = String::new();
+    std::io::stdin().read_line(&mut command).unwrap();
+    assert_eq!(command.trim(), "rust");
+    block_on(async {
+        let outbound = bus.emit(PyTsIntResultEvent {
+            value: 19,
+            label: "rust".into(),
+            ..Default::default()
+        });
+        let event = outbound.wait().await.unwrap();
+        assert_eq!(event.event_results_list().await.unwrap(), [20, 57, 38, 76]);
+        println!("{}", event.event_id);
+    });
     received.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(block_on(bus.wait_until_idle(Some(5.0))));
     let parent = block_on(bus.find("PyTsIntResultEvent", true, None, None)).expect("parent");
-    assert_eq!(parent.inner.lock().event_results.len(), 3);
+    assert_eq!(parent.inner.lock().event_results.len(), 4);
     let child = block_on(bus.find("ChildEvent", true, None, Some(parent))).expect("child");
     assert!(child.inner.lock().event_blocks_parent_completion);
     bus.destroy();

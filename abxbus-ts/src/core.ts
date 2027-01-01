@@ -1,7 +1,7 @@
 import { wasm } from './dispatch_wasm.js'
 
 // Instantiation is synchronous even in browsers, so EventBus construction
-// does not depend on I/O. Only Rust may read or mutate the module memory.
+// does not depend on I/O. Hosts only access the event ID transfer buffer.
 const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
   abxbus_monotonic_ns: (epoch_ns: bigint) => bigint
@@ -10,7 +10,14 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_event_lock: (event: number, defaultMode: number) => 0 | 1 | 2
   abxbus_parallel_handlers: (event: number, defaultMode: number) => number
   abxbus_bypass_event_lock: (manager: number, initiating: boolean, shared: boolean) => number
-  abxbus_claim_event: (available: boolean, reentrant: boolean, running: boolean) => number
+  memory: WebAssembly.Memory
+  abxbus_event_id: (size: number) => number
+  abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
+  abxbus_event_active: (id: number) => number
+  abxbus_event_finished: (id: number) => number
+  abxbus_active_count: (id: number) => number
+  abxbus_active_clear: (id: number) => void
+  abxbus_active_ids: (id: number) => number
   abxbus_queue_new: () => number
   abxbus_queue_free: (id: number) => void
   abxbus_queue_clear: (id: number) => void
@@ -19,6 +26,11 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_queue_get: (id: number, index: number) => number
   abxbus_queue_remove: (id: number, index: number) => number
   abxbus_lock_manager_new: () => number
+  abxbus_runloop_start: (id: number) => number
+  abxbus_runloop_stop: (id: number) => void
+  abxbus_runloop_destroy: (id: number) => number
+  abxbus_runloop_running: (id: number) => number
+  abxbus_runloop_destroyed: (id: number) => number
   abxbus_lock_manager_free: (id: number) => void
   abxbus_lock_manager_clear: (id: number) => void
   abxbus_check_idle: (id: number, idle: boolean) => number
@@ -45,6 +57,72 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_lock_acquire: (id: number, size: number, waiter: number) => number
   abxbus_lock_release: (id: number) => number
   abxbus_lock_in_use: (id: number) => number
+}
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+// The public Set is a view of the Rust claims. The owner stays reachable
+// while a caller retains the view, including after dropping the EventBus.
+export class InFlightEventIDs extends Set<string> {
+  constructor(private readonly owner: { readonly id: number }) {
+    super()
+  }
+
+  private transfer(value: string): number {
+    const length = value.length * 3
+    const addr = core.abxbus_event_id(length)
+    const { written } = encoder.encodeInto(value, new Uint8Array(core.memory.buffer, addr, length))
+    core.abxbus_event_id(written)
+    return this.owner.id
+  }
+  claim(value: string): boolean {
+    return Boolean(core.abxbus_claim_event(this.transfer(value), false, false))
+  }
+  override add(value: string): this {
+    this.claim(value)
+    return this
+  }
+  override has(value: string): boolean {
+    return Boolean(core.abxbus_event_active(this.transfer(value)))
+  }
+  override delete(value: string): boolean {
+    return Boolean(core.abxbus_event_finished(this.transfer(value)))
+  }
+  override clear(): void {
+    core.abxbus_active_clear(this.owner.id)
+  }
+  override get size(): number {
+    return core.abxbus_active_count(this.owner.id)
+  }
+  private snapshot(): Set<string> {
+    const size = core.abxbus_active_ids(this.owner.id)
+    const addr = core.abxbus_event_id(size)
+    const data = new DataView(core.memory.buffer, addr, size)
+    const ids = new Set<string>()
+    for (let offset = 0; offset < size;) {
+      const length = data.getUint32(offset, true)
+      offset += 4
+      ids.add(decoder.decode(new Uint8Array(data.buffer, addr + offset, length)))
+      offset += length
+    }
+    return ids
+  }
+  override values() {
+    return this.snapshot().values()
+  }
+  override keys() {
+    return this.values()
+  }
+  override entries() {
+    return this.snapshot().entries()
+  }
+  override [Symbol.iterator]() {
+    return this.values()
+  }
+  override forEach(callback: (value: string, key: string, set: Set<string>) => void, thisArg?: unknown): void {
+    for (const value of this) callback.call(thisArg, value, value, this)
+  }
 }
 
 const queueHandles = new FinalizationRegistry<number>((id) => core.abxbus_queue_free(id))

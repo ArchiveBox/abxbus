@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { z } from 'zod'
 import { BaseEvent, EventBus } from './src/index.ts'
 
@@ -21,6 +22,13 @@ try {
   // actual cross-process event as well as the callback that handles it.
   const incoming = bus.find(PyTsIntResultEvent, {past: false, future: 10, label: 'parent'})
   console.log(bus.id)
+  const [command] = await once(process.stdin, 'data')
+  process.stdin.pause()
+  assert.equal(command.toString().trim(), 'typescript')
+  const outbound = bus.emit(new PyTsIntResultEvent({ value: 11, label: 'typescript' }))
+  assert.equal(await outbound.wait({timeout: 10}), outbound)
+  assert.deepEqual(await outbound.eventResultsList(), [12,33,22,44])
+  console.log(outbound.event_id)
   const incomingParent = await incoming
   assert(incomingParent)
   await incomingParent.wait({ timeout: 10 })
@@ -28,7 +36,7 @@ try {
   assert(await bus.waitUntilIdle(5))
   const parent = await bus.find(PyTsIntResultEvent, {event_id})
   assert.equal(parent.label, 'parent')
-  assert.deepEqual((await parent.eventResultsList()).sort((a,b) => a-b), [8,14,21])
+  assert.deepEqual(await parent.eventResultsList(), [8,21,14,28])
 } finally {
   await bus.destroy()
 }

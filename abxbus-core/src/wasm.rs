@@ -48,11 +48,6 @@ pub extern "C" fn abxbus_parallel_handlers(event: u32, default: u32) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_claim_event(available: bool, reentrant: bool, running: bool) -> bool {
-    dispatch::claim_event(available, reentrant, running)
-}
-
-#[no_mangle]
 pub extern "C" fn abxbus_bypass_event_lock(
     manager: u32,
     initiating_bus: bool,
@@ -66,6 +61,9 @@ pub extern "C" fn abxbus_bypass_event_lock(
 
 #[derive(Default)]
 struct LockManager {
+    runloop: dispatch::Runloop,
+    in_flight: BTreeMap<Vec<u8>, u64>,
+    sequence: u64,
     ttl: dispatch::TTLBackfillPolicy,
     idle: dispatch::IdleCheck,
     pauses: RunloopPauses,
@@ -159,6 +157,9 @@ impl LockManager {
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
+    // One transfer buffer per instance; a call consumes it synchronously
+    // before any user code can run. IDs must not be reduced to hashes.
+    static EVENT_ID: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ENTERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static HANDLER_LOCKS: RefCell<(u32, BTreeMap<u32, HandlerExecutionState>)> = const { RefCell::new((0, BTreeMap::new())) };
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
@@ -274,6 +275,115 @@ pub extern "C" fn abxbus_queue_take(id: u32, event: u32) -> u32 {
             .take(|e| *e == event)
             .unwrap_or_default()
     })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_event_id(len: u32) -> *mut u8 {
+    EVENT_ID.with_borrow_mut(|buf| {
+        buf.resize(len as usize, 0);
+        buf.as_mut_ptr()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_claim_event(id: u32, reentrant: bool, running: bool) -> u32 {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let bus = entries.get_mut(&id).unwrap();
+        EVENT_ID.with_borrow(|key| {
+            let available = !bus.in_flight.contains_key(key);
+            if bus.runloop.destroyed()
+                || !dispatch::claim_event(available, reentrant, !available && running)
+            {
+                return 0;
+            }
+            // Reentry consumes no new claim. The original runner might
+            // still be suspended waiting to acquire the serial lock.
+            if !available {
+                return 2;
+            }
+            bus.sequence += 1;
+            bus.in_flight.insert(key.clone(), bus.sequence);
+            1
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_event_active(id: u32) -> bool {
+    MANAGERS.with_borrow(|(_, entries)| {
+        EVENT_ID.with_borrow(|key| entries[&id].in_flight.contains_key(key))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_event_finished(id: u32) -> bool {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        EVENT_ID.with_borrow(|key| {
+            entries
+                .get_mut(&id)
+                .unwrap()
+                .in_flight
+                .remove(key)
+                .is_some()
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_active_count(id: u32) -> usize {
+    MANAGERS.with_borrow(|(_, entries)| entries[&id].in_flight.len())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_active_clear(id: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().in_flight.clear())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_active_ids(id: u32) -> usize {
+    // Iteration is public in JS and follows insertion order. Only construct
+    // the enumeration when requested; the hot path uses point lookups.
+    MANAGERS.with_borrow(|(_, entries)| {
+        EVENT_ID.with_borrow_mut(|buf| {
+            let mut ids: Vec<_> = entries[&id].in_flight.iter().collect();
+            ids.sort_unstable_by_key(|(_, seq)| **seq);
+            buf.clear();
+            for (key, _) in ids {
+                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                buf.extend_from_slice(key);
+            }
+            buf.len()
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_runloop_start(id: u32) -> bool {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().runloop.start())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_runloop_stop(id: u32) {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().runloop.stop())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_runloop_destroy(id: u32) -> bool {
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        let manager = entries.get_mut(&id).unwrap();
+        manager.in_flight.clear();
+        manager.runloop.destroy()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_runloop_running(id: u32) -> bool {
+    MANAGERS.with_borrow(|(_, entries)| entries[&id].runloop.running())
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_runloop_destroyed(id: u32) -> bool {
+    MANAGERS.with_borrow(|(_, entries)| entries[&id].runloop.destroyed())
 }
 
 #[no_mangle]

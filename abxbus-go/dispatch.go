@@ -17,7 +17,7 @@ import (
 //go:embed dispatch.wasm
 var dispatchWasm []byte
 
-var dispatchModule = func() map[string]api.Function {
+var dispatchModule, dispatchMemory = func() (map[string]api.Function, api.Memory) {
 	ctx := context.Background()
 	module, err := wazero.NewRuntime(ctx).Instantiate(ctx, dispatchWasm)
 	if err != nil {
@@ -27,7 +27,7 @@ var dispatchModule = func() map[string]api.Function {
 	for name := range module.ExportedFunctionDefinitions() {
 		exports[name] = module.ExportedFunction(name)
 	}
-	return exports
+	return exports, module.Memory()
 }()
 
 // wasm32 has a single linear memory. Only hold this across synchronous
@@ -188,6 +188,21 @@ func dispatchCall(name string, args ...uint64) int32 {
 	wasmMemory.Lock()
 	defer wasmMemory.Unlock()
 	return int32(lockCall(name, args...))
+}
+
+// ID transfer and the operation use the same WASM memory. Do not release
+// that memory to another goroutine until Rust has consumed the bytes.
+func (l *LockManager) eventCall(name, id string, args ...uint64) uint64 {
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	addr := lockCall("abxbus_event_id", uint64(len(id)))
+	if !dispatchMemory.WriteString(uint32(addr), id) {
+		panic("invalid event id buffer")
+	}
+	var params [3]uint64
+	params[0] = l.id
+	copy(params[1:], args)
+	return lockCall(name, params[:]...)
 }
 
 func finishDispatch(id uint64, first bool, completed *EventResult) int32 {
