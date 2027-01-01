@@ -7,6 +7,34 @@ use crate::{
 use futures::future::{AbortHandle, Abortable};
 use std::path::Path;
 
+// The owner of the Arc can outlive history eviction. Only a daemon-issued
+// handle can direct a deletion to that exact Arc, never a reused event ID.
+static HANDLES: std::sync::LazyLock<Mutex<HashMap<String, Weak<BaseEvent>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct EventHandle(String);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        HANDLES.lock().remove(&self.0);
+    }
+}
+
+fn prune(changes: HashMap<String, Vec<String>>) {
+    for (handle, ids) in changes {
+        let event = HANDLES.lock().get(&handle).and_then(Weak::upgrade);
+        if let Some(event) = event {
+            let mut data = event.inner.lock();
+            for id in ids {
+                data.event_results.remove(&id);
+            }
+            let data = &mut *data;
+            data.event_result_order
+                .retain(|id| data.event_results.contains_key(id));
+        }
+    }
+}
+
 thread_local! {
     static INVOCATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -16,7 +44,8 @@ impl EventBus {
         let host = Arc::new(TachyonTransport::connect(path).expect("connect to abxbusd"));
         let Reply::BusRegistered { bus_id } = host
             .request_sync(Request::RegisterBus {
-                include_result_types: false,
+                process_id: Some(std::process::id()),
+                include_result_metadata: true,
                 first_result_snapshot: false,
                 name: name.clone(),
                 options: options.clone(),
@@ -221,14 +250,17 @@ impl TachyonTransport {
             if let Some(source) = event.event_bus().and_then(|b| b.transport.clone()) {
                 // The existing event already has an owner and a completion
                 // subscriber. Forward by reference, not by re-emitting JSON.
-                let Reply::EventSnapshot { event: payload } =
-                    source.request_sync(Request::ForwardEvent {
-                        bus_id: bus.id.clone(),
-                        event_id,
-                    })?
+                let Reply::EventSnapshot {
+                    event: payload,
+                    pruned_results,
+                } = source.request_sync(Request::ForwardEvent {
+                    bus_id: bus.id.clone(),
+                    event_id,
+                })?
                 else {
                     return Err("expected event_snapshot".into());
                 };
+                prune(pruned_results);
                 let snapshot = BaseEvent::try_from_json_value(payload)?;
                 let snapshot = snapshot.inner.lock();
                 let mut inner = event.inner.lock();
@@ -246,16 +278,20 @@ impl TachyonTransport {
         };
         let request = match (child, INVOCATION.get()) {
             (true, Some(invocation_id)) => Request::EmitChild {
+                integer_fields: vec![],
                 invocation_id,
                 event: payload,
             },
             _ => Request::EmitEvent {
+                integer_fields: vec![],
                 bus_id: bus.id.clone(),
                 event: payload,
             },
         };
         let Reply::EventEmitted {
             event_id,
+            handle,
+            pruned_results,
             event_parent_id,
             event_emitted_by_handler_id,
             ..
@@ -263,6 +299,11 @@ impl TachyonTransport {
         else {
             return Err("expected event_emitted".into());
         };
+        prune(pruned_results);
+        event.shared_handle.get_or_init(|| {
+            HANDLES.lock().insert(handle.clone(), Arc::downgrade(event));
+            EventHandle(handle)
+        });
         event.set_runtime_eventbus_id(Some(bus.id_ref.clone()));
         {
             let mut inner = event.inner.lock();
@@ -351,7 +392,7 @@ impl TachyonTransport {
     }
 
     fn apply(event: &Arc<BaseEvent>, reply: Reply) -> Result<(), String> {
-        let Reply::EventSnapshot { event: payload } = reply else {
+        let Reply::EventSnapshot { event: payload, .. } = reply else {
             return Err("expected event_snapshot".into());
         };
         let snapshot = BaseEvent::try_from_json_value(payload)?;

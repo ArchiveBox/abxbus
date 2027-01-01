@@ -23,29 +23,41 @@ use std::{
 // A live bus, including its history and execution claims, has exactly one
 // owner. Transport connections only attach to it; they never import replicas.
 pub trait EventStore: Send + Sync {
-    fn register_bus(&self, name: String, options: EventBusOptions)
-        -> Result<Arc<EventBus>, String>;
-    fn unregister_bus(&self, bus_id: &str);
-    fn forward_event(&self, bus_id: &str, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String>;
-    fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String>;
+    fn register_bus(
+        &self,
+        name: String,
+        options: EventBusOptions,
+        process_id: Option<u32>,
+    ) -> Result<Arc<EventBus>, String>;
+    fn unregister_bus(&self, bus_id: &str, process_id: Option<u32>);
+    fn forward_event(
+        &self,
+        bus_id: &str,
+        event: Arc<BaseEvent>,
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>;
+    fn emit_event(
+        &self,
+        bus: &EventBus,
+        event: Arc<BaseEvent>,
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>;
     fn emit_child(
         &self,
         bus: &EventBus,
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<Arc<BaseEvent>, String>;
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String>;
 }
 
 struct RegisteredBus {
     options: EventBusOptions,
     bus: Arc<EventBus>,
-    refs: usize,
+    hosts: Vec<Option<u32>>,
 }
 
 #[derive(Default)]
 pub struct InMemoryStore {
-    buses: Mutex<HashMap<String, RegisteredBus>>,
+    buses: Mutex<Vec<RegisteredBus>>,
 }
 
 impl EventStore for InMemoryStore {
@@ -53,59 +65,73 @@ impl EventStore for InMemoryStore {
         &self,
         name: String,
         options: EventBusOptions,
+        process_id: Option<u32>,
     ) -> Result<Arc<EventBus>, String> {
         let mut buses = self.buses.lock();
-        if let Some(existing) = buses.get_mut(&name) {
-            if existing.options != options {
+        // Names are not unique within one runtime. Join in creation order
+        // across processes, but never conflate two implicit local instances.
+        // Explicit IDs select a particular bus independent of creation order.
+        if let Some(existing) = buses.iter_mut().find(|entry| match &options.id {
+            Some(id) => &entry.bus.id == id,
+            None => {
+                entry.bus.name == name
+                    && (process_id.is_none() || !entry.hosts.contains(&process_id))
+            }
+        }) {
+            let mut expected = existing.options.clone();
+            expected.id.clone_from(&options.id);
+            if existing.bus.name != name || expected != options {
                 return Err("conflicting options for shared bus".into());
             }
-            existing.refs += 1;
+            existing.hosts.push(process_id);
             return Ok(existing.bus.clone());
         }
-        if options
-            .id
-            .as_ref()
-            .is_some_and(|id| buses.values().any(|entry| &entry.bus.id == id))
-        {
-            return Err("bus id already registered".into());
-        }
-        let bus = EventBus::new_embedded(Some(name.clone()), options.clone());
-        buses.insert(
-            name,
-            RegisteredBus {
-                options,
-                bus: bus.clone(),
-                refs: 1,
-            },
-        );
+        // The host has already resolved the public name. Renaming a bus again
+        // here would make its path disagree with the host's name#id label.
+        let bus = EventBus::new_embedded(Some(name), options.clone(), false);
+        buses.push(RegisteredBus {
+            options,
+            bus: bus.clone(),
+            hosts: vec![process_id],
+        });
         Ok(bus)
     }
 
-    fn unregister_bus(&self, bus_id: &str) {
+    fn unregister_bus(&self, bus_id: &str, process_id: Option<u32>) {
         let mut buses = self.buses.lock();
-        buses.retain(|_, entry| {
+        buses.retain_mut(|entry| {
             if entry.bus.id != bus_id {
                 return true;
             }
-            entry.refs -= 1;
-            if entry.refs == 0 {
+            if let Some(index) = entry.hosts.iter().position(|pid| *pid == process_id) {
+                entry.hosts.swap_remove(index);
+            }
+            if entry.hosts.is_empty() {
                 entry.bus.destroy();
             }
-            entry.refs != 0
+            !entry.hosts.is_empty()
         });
     }
 
-    fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+    fn emit_event(
+        &self,
+        bus: &EventBus,
+        event: Arc<BaseEvent>,
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         bus.emit_shared(event)
     }
 
-    fn forward_event(&self, bus_id: &str, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+    fn forward_event(
+        &self,
+        bus_id: &str,
+        event: Arc<BaseEvent>,
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         // The source and destination may have separate transports. Resolve
         // only the destination here: a source must already own the event.
         let target = self
             .buses
             .lock()
-            .values()
+            .iter()
             .find(|entry| entry.bus.id == bus_id)
             .map(|entry| entry.bus.clone())
             .ok_or("unknown bus")?;
@@ -118,7 +144,7 @@ impl EventStore for InMemoryStore {
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<Arc<BaseEvent>, String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         bus.emit_shared_child(event, parent, handler_id)
     }
 }
@@ -143,7 +169,7 @@ impl<S: EventStore + 'static> Core<S> {
     pub fn connect(self: &Arc<Self>) -> Arc<Session<S>> {
         let (tx, rx) = unbounded();
         Arc::new(Session {
-            include_result_types: AtomicBool::new(false),
+            include_result_metadata: AtomicBool::new(false),
             first_result_snapshot: AtomicBool::new(false),
             core: self.clone(),
             state: Mutex::default(),
@@ -169,6 +195,7 @@ enum Delivery {
 
 #[derive(Default)]
 struct State {
+    process_id: Option<u32>,
     buses: HashMap<String, Arc<EventBus>>,
     handlers: HashMap<(String, String), String>,
     // A caller can retain a BaseEvent after eviction (including max_history_size=0).
@@ -179,11 +206,16 @@ struct State {
 }
 
 impl State {
-    fn emitted(&mut self, event_id: String, event: Arc<BaseEvent>) -> Reply {
+    fn emitted(
+        &mut self,
+        event_id: String,
+        (event, pruned_results): (Arc<BaseEvent>, HashMap<String, Vec<String>>),
+    ) -> Reply {
         // Return lineage with the handle so the host sees the authoritative
         // parent immediately, even if the new event is still queued.
         let data = event.inner.lock();
         let reply = Reply::EventEmitted {
+            pruned_results,
             event_id: event_id.clone(),
             handle: event.handle(),
             event_parent_id: data.event_parent_id.clone(),
@@ -196,7 +228,7 @@ impl State {
 }
 
 pub struct Session<S: EventStore = InMemoryStore> {
-    include_result_types: AtomicBool,
+    include_result_metadata: AtomicBool,
     first_result_snapshot: AtomicBool,
     core: Arc<Core<S>>,
     state: Mutex<State>,
@@ -225,7 +257,7 @@ impl<S: EventStore> Session<S> {
         state
             .invocations
             .retain(|_, invocation| invocation.bus_id != bus_id);
-        self.core.store.unregister_bus(bus_id);
+        self.core.store.unregister_bus(bus_id, state.process_id);
         Ok(())
     }
 
@@ -259,7 +291,7 @@ impl<S: EventStore + 'static> Session<S> {
     }
 
     fn snapshot(&self, event: &BaseEvent) -> serde_json::Value {
-        event.snapshot(self.include_result_types.load(Ordering::Relaxed))
+        event.snapshot(self.include_result_metadata.load(Ordering::Relaxed))
     }
 
     fn history(&self, bus: &EventBus, mut event_ids: Vec<String>, ids_only: bool) -> Reply {
@@ -436,10 +468,14 @@ impl<S: EventStore + 'static> Session<S> {
             // sibling per call would make a 50k handler event quadratic.
             let mut payload = event.to_invocation_json();
             if let Some(result) = event.inner.lock().event_results.get(&handler_id) {
-                payload["event_results"] =
-                    serde_json::json!({(handler_id.clone()): result.to_flat_json_value()});
+                let mut value = result.to_flat_json_value();
+                if self.include_result_metadata.load(Ordering::Relaxed) {
+                    value["timeout"] = serde_json::json!(result.timeout);
+                }
+                payload["event_results"] = serde_json::json!({(handler_id.clone()): value});
             }
             return Ok(Reply::InvokeHandler {
+                integer_fields: event.integer_fields.get().cloned().unwrap_or_default(),
                 invocation_id: id,
                 handle: event.handle(),
                 event: payload,
@@ -472,22 +508,27 @@ impl<S: EventStore + 'static> Session<S> {
         match request {
             Request::RegisterBus {
                 name,
+                process_id,
                 options,
-                include_result_types,
+                include_result_metadata,
                 first_result_snapshot,
             } => {
                 self.first_result_snapshot
                     .store(first_result_snapshot, Ordering::Relaxed);
-                self.include_result_types
-                    .store(include_result_types, Ordering::Relaxed);
+                self.include_result_metadata
+                    .store(include_result_metadata, Ordering::Relaxed);
                 let mut state = self.state.lock();
                 if state.closed {
                     return Err("session closed".into());
                 }
-                let bus = self.core.store.register_bus(name, options)?;
+                if !state.buses.is_empty() && state.process_id != process_id {
+                    return Err("session process changed".into());
+                }
+                state.process_id = process_id;
+                let bus = self.core.store.register_bus(name, options, process_id)?;
                 let bus_id = bus.id.clone();
                 if state.buses.insert(bus_id.clone(), bus).is_some() {
-                    self.core.store.unregister_bus(&bus_id);
+                    self.core.store.unregister_bus(&bus_id, process_id);
                 }
                 Ok(Reply::BusRegistered { bus_id })
             }
@@ -551,9 +592,16 @@ impl<S: EventStore + 'static> Session<S> {
                 self.core.handlers.lock().remove(&(bus_id, handler_id));
                 Ok(Reply::Ok)
             }
-            Request::EmitEvent { bus_id, event } => {
+            Request::EmitEvent {
+                bus_id,
+                event,
+                integer_fields,
+            } => {
                 let bus = self.bus(&bus_id)?;
                 let event = BaseEvent::try_new("", event)?;
+                if !integer_fields.is_empty() {
+                    let _ = event.integer_fields.set(integer_fields);
+                }
                 let event_id = event.inner.lock().event_id.clone();
                 let mut state = self.state.lock();
                 if state.events.contains_key(&event_id) {
@@ -565,8 +613,12 @@ impl<S: EventStore + 'static> Session<S> {
             Request::EmitChild {
                 invocation_id,
                 event,
+                integer_fields,
             } => {
                 let child = BaseEvent::try_new("", event)?;
+                if !integer_fields.is_empty() {
+                    let _ = child.integer_fields.set(integer_fields);
+                }
                 let event_id = child.inner.lock().event_id.clone();
                 let mut state = self.state.lock();
                 let call = state
@@ -585,15 +637,17 @@ impl<S: EventStore + 'static> Session<S> {
                 Ok(state.emitted(event_id, child))
             }
             Request::ForwardEvent { bus_id, event_id } => {
-                let event = self
+                let (event, pruned_results) = self
                     .core
                     .store
                     .forward_event(&bus_id, self.event(&event_id)?)?;
                 Ok(Reply::EventSnapshot {
+                    pruned_results,
                     event: event.to_invocation_json(),
                 })
             }
             Request::GetEvent { event_id } => Ok(Reply::EventSnapshot {
+                pruned_results: HashMap::new(),
                 event: self.snapshot(self.event(&event_id)?.as_ref()),
             }),
             Request::EventHistory {
@@ -667,7 +721,7 @@ impl<S: EventStore + 'static> Session<S> {
                     && self.first_result_snapshot.load(Ordering::Relaxed))
                 .then(|| event.watch_first_result());
                 if let Request::AwaitEvent { invocation_id, .. } = request {
-                    if let Some(id) = invocation_id {
+                    let initiating = if let Some(id) = invocation_id {
                         let state = self.state.lock();
                         let call = state.invocations.get(&id).ok_or("stale invocation")?;
                         if !is_running(&call.event, &call.handler_id) {
@@ -677,13 +731,16 @@ impl<S: EventStore + 'static> Session<S> {
                             event.clone(),
                             &call.event,
                             &call.handler_id,
-                        );
-                    }
-                    event.now_with_options(options.clone()).await?;
+                        )
+                    } else {
+                        None
+                    };
+                    event.now_with_context(options.clone(), initiating).await?;
                 } else {
                     event.wait_with_options(options.clone()).await?;
                 }
                 Ok(Reply::EventSnapshot {
+                    pruned_results: HashMap::new(),
                     event: first
                         .as_ref()
                         .and_then(|r| r.get())
@@ -724,6 +781,7 @@ impl<S: EventStore + 'static> Session<S> {
                     )
                     .await;
                 Ok(Reply::EventSnapshot {
+                    pruned_results: HashMap::new(),
                     event: event.map_or(serde_json::Value::Null, |e| self.snapshot(&e)),
                 })
             }

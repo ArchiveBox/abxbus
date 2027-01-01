@@ -121,7 +121,13 @@ impl Reader {
             guard.commit().map_err(error)?;
             self.received += 1;
             if self.received == WINDOW {
-                self.control.write_all(&[CONSUMED])?;
+                // CloseSession may have already closed the peer's socket.
+                // A failed credit for the *next* window must not discard a
+                // complete reply already consumed from the ring.
+                if let Err(err) = self.control.write_all(&[CONSUMED]) {
+                    let _ = self.control.shutdown(Shutdown::Both);
+                    return reply.ok_or(err);
+                }
                 self.received = 0;
             }
             if let Some(reply) = reply {

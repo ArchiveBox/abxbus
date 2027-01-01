@@ -38,11 +38,21 @@ mod _core {
         fn new(py: Python<'_>, path: String) -> PyResult<Self> {
             let transport =
                 py.detach(|| crate::tachyon::TachyonTransport::connect(path.as_ref()))?;
-            let handles = py
-                .import("weakref")?
-                .getattr("WeakValueDictionary")?
-                .call0()?
-                .unbind();
+            // A result can expire on a forwarding target different from
+            // the emitter. Resolve the daemon's opaque handle in this
+            // interpreter, without retaining events or their histories.
+            let module = py.import("abxbus._core")?;
+            let handles = if module.hasattr("_event_handles")? {
+                module.getattr("_event_handles")?
+            } else {
+                let refs = py
+                    .import("weakref")?
+                    .getattr("WeakValueDictionary")?
+                    .call0()?;
+                module.setattr("_event_handles", &refs)?;
+                refs
+            }
+            .unbind();
             Ok(Self { transport, handles })
         }
 

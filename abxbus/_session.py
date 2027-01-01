@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 from collections.abc import Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
@@ -120,7 +121,14 @@ class Session:
             'event_handler_detect_file_paths': bus.event_handler_detect_file_paths,
             'max_handler_recursion_depth': bus.max_handler_recursion_depth,
         }
-        bus.id = self.request('register_bus', name=bus.name, options=options, first_result_snapshot=True)['bus_id']
+        bus.id = self.request(
+            'register_bus',
+            name=bus.name,
+            process_id=os.getpid(),
+            options=options,
+            first_result_snapshot=True,
+            include_result_metadata=True,
+        )['bus_id']
         bus.event_history = _EventHistory(self, bus.event_history)
 
     def hydrate(self, record: dict[str, Any]) -> BaseEvent[Any]:
@@ -145,7 +153,13 @@ class Session:
         return children
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
-        return _decode(self.transport.request(to_json({'type': operation, **fields})))
+        reply = _decode(self.transport.request(to_json({'type': operation, **fields})))
+        for handle, removed in reply.get('pruned_results', {}).items():
+            event = self.transport.resolve_event(handle)
+            if event is not None:
+                for handler_id in removed:
+                    event.event_results.pop(handler_id, None)
+        return reply
 
     def submit(self, operation: str, **fields: Any) -> asyncio.Future[dict[str, Any]]:
         loop = asyncio.get_running_loop()

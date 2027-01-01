@@ -6,6 +6,8 @@ import { createAsyncLocalStorage } from './async_context.js'
 import { normalizeEventPattern, type EventPattern, type FilterOptions } from './types.js'
 
 type Reply = {
+  handle: string
+  pruned_results?: Record<string, string[]>
   type: string
   bus_id: string
   handler_id: string
@@ -58,6 +60,19 @@ function hydrate<T extends BaseEvent>(event: T): T {
 // Load the addon only for a named, shared bus. The embedded module must
 // remain importable without a Node loader in browsers and other runtimes.
 export class Session {
+  // Weak handles address existing caller objects; they never answer history
+  // lookups. Only the core determines which results expired.
+  private static readonly handles = new Map<string, WeakRef<BaseEvent>>()
+  private static readonly cleanup = new FinalizationRegistry<string>((key) => Session.handles.delete(key))
+
+  private static prune(reply: Reply): void {
+    if (!reply.pruned_results) return
+    for (const [key, removed] of Object.entries(reply.pruned_results)) {
+      const event = Session.handles.get(key)?.deref()
+      if (event) for (const id of removed) event.event_results.delete(id)
+    }
+  }
+
   private readonly transport: Transport
   private readonly invocation = createAsyncLocalStorage()
   private readonly calls = new Map<number, EventResult>()
@@ -88,7 +103,7 @@ export class Session {
       event_result_ttl: bus.event_result_ttl,
       event_handler_slow_timeout: bus.event_handler_slow_timeout,
     }
-    bus.id = this.transport.request({ type: 'register_bus', name: bus.name, options }).bus_id
+    bus.id = this.transport.request({ type: 'register_bus', name: bus.name, process_id: process.pid, options }).bus_id
     bus.event_history._session = this
   }
 
@@ -203,22 +218,26 @@ export class Session {
     const source = event.event_bus?._session
     if (source && !source.closed && event.event_path.length) {
       // The original session owns the event through its final completion.
-      const { event: snapshot } = source.transport.request({
+      const reply = source.transport.request({
         type: 'forward_event',
         bus_id: this.bus.id,
         event_id: event.event_id,
-      }) as { event: Pick<BaseEvent, 'event_path' | 'event_pending_bus_count'> }
+      })
+      Session.prune(reply)
+      const snapshot = reply.event as Pick<BaseEvent, 'event_path' | 'event_pending_bus_count'>
       event.event_path = snapshot.event_path
       event.event_pending_bus_count = snapshot.event_pending_bus_count
       return
     }
     const invocation_id = this.invocation?.getStore()
     const payload = event.toJSON()
-    if (invocation_id && event.event_parent_id) {
-      this.transport.request({ type: 'emit_child', invocation_id, event: payload })
-    } else {
-      this.transport.request({ type: 'emit_event', bus_id: this.bus.id, event: payload })
-    }
+    const reply =
+      invocation_id && event.event_parent_id
+        ? this.transport.request({ type: 'emit_child', invocation_id, event: payload })
+        : this.transport.request({ type: 'emit_event', bus_id: this.bus.id, event: payload })
+    Session.prune(reply)
+    Session.handles.set(reply.handle, new WeakRef(event))
+    Session.cleanup.register(event, reply.handle)
     event.event_path.push(this.bus.label)
     event.event_pending_bus_count++
     // Release only after receiving the terminal snapshot. A first_result

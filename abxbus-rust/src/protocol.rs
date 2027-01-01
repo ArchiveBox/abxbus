@@ -37,8 +37,9 @@ impl FutureWait {
 pub enum HostToCoreMessage {
     RegisterBus {
         name: String,
+        process_id: Option<u32>,
         #[serde(default)]
-        include_result_types: bool,
+        include_result_metadata: bool,
         #[serde(default)]
         first_result_snapshot: bool,
         #[serde(default)]
@@ -59,10 +60,14 @@ pub enum HostToCoreMessage {
         handler_id: String,
     },
     EmitEvent {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        integer_fields: Vec<String>,
         bus_id: String,
         event: Map<String, Value>,
     },
     EmitChild {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        integer_fields: Vec<String>,
         invocation_id: u64,
         event: Map<String, Value>,
     },
@@ -168,12 +173,16 @@ pub enum CoreToHostMessage {
         handler_id: String,
     },
     EventEmitted {
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        pruned_results: HashMap<String, Vec<String>>,
         event_id: String,
         handle: String,
         event_parent_id: Option<String>,
         event_emitted_by_handler_id: Option<String>,
     },
     InvokeHandler {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        integer_fields: Vec<String>,
         invocation_id: u64,
         handler_id: String,
         bus_id: String,
@@ -185,6 +194,8 @@ pub enum CoreToHostMessage {
         error: String,
     },
     EventSnapshot {
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        pruned_results: HashMap<String, Vec<String>>,
         event: Value,
     },
     EventHistory {

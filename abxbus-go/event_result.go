@@ -271,6 +271,7 @@ func (r *EventResult) UnmarshalJSON(data []byte) error {
 	var parsed struct {
 		eventResultJSON
 		ResultType string          `json:"result_type"`
+		Timeout    *float64        `json:"timeout"`
 		Result     json.RawMessage `json:"result"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
@@ -292,6 +293,9 @@ func (r *EventResult) UnmarshalJSON(data []byte) error {
 	r.HandlerName = parsed.HandlerName
 	r.HandlerFilePath = parsed.HandlerFilePath
 	r.HandlerTimeout = parsed.HandlerTimeout
+	if parsed.Timeout != nil {
+		r.HandlerTimeout = parsed.Timeout
+	}
 	r.HandlerSlowTimeout = parsed.HandlerSlowTimeout
 	r.HandlerResultTTL = parsed.HandlerResultTTL
 	r.HandlerRegisteredAt = parsed.HandlerRegisteredAt

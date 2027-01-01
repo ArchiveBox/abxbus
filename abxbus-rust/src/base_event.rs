@@ -62,6 +62,10 @@ pub struct BaseEvent {
     // Distinguish two independent live objects with the same user-supplied
     // event_id. Never include process handles in the public event JSON.
     handle: std::sync::OnceLock<uuid::Uuid>,
+    #[doc(hidden)]
+    pub integer_fields: std::sync::OnceLock<Vec<String>>,
+    #[cfg(all(unix, feature = "tachyon"))]
+    pub(crate) shared_handle: std::sync::OnceLock<crate::event_bus::shared::EventHandle>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -337,6 +341,9 @@ impl BaseEvent {
             result_ready: Event::new(),
             first_snapshot: Default::default(),
             handle: Default::default(),
+            integer_fields: Default::default(),
+            #[cfg(all(unix, feature = "tachyon"))]
+            shared_handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         }))
     }
@@ -412,6 +419,15 @@ impl BaseEvent {
         self: &Arc<Self>,
         options: EventWaitOptions,
     ) -> Result<Arc<Self>, String> {
+        self.now_with_context(options, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn now_with_context(
+        self: &Arc<Self>,
+        options: EventWaitOptions,
+        initiating: Option<(String, String, String)>,
+    ) -> Result<Arc<Self>, String> {
         self.ensure_attached_or_completed()?;
         if options.timeout.is_some_and(|timeout| timeout < 0.0) {
             return Err("timeout must be >= 0 or None".to_string());
@@ -430,8 +446,11 @@ impl BaseEvent {
             // The waiting task may itself read the handler's response (for
             // example on a multiplexed transport). Never block its executor
             // on the queue jump. A caller timeout does not cancel the work.
-            let context =
-                crate::event_bus::EventBus::mark_blocks_parent_completion_if_awaited(self.clone());
+            // A forwarded event's most recent bus is not necessarily the
+            // one whose lock is held by the awaiting invocation.
+            let context = initiating.or_else(|| {
+                crate::event_bus::EventBus::mark_blocks_parent_completion_if_awaited(self.clone())
+            });
             crate::event_bus::EventBus::spawn_queue_jump_if_waited_with_context(
                 self.clone(),
                 context,
@@ -829,6 +848,9 @@ impl BaseEvent {
             result_ready: Event::new(),
             first_snapshot: Default::default(),
             handle: Default::default(),
+            integer_fields: Default::default(),
+            #[cfg(all(unix, feature = "tachyon"))]
+            shared_handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         })
     }
@@ -867,8 +889,8 @@ impl BaseEvent {
     }
 
     #[doc(hidden)]
-    pub fn snapshot(&self, include_result_types: bool) -> Value {
-        Self::snapshot_locked(&self.inner.lock(), include_result_types)
+    pub fn snapshot(&self, include_result_metadata: bool) -> Value {
+        Self::snapshot_locked(&self.inner.lock(), include_result_metadata)
     }
 
     #[doc(hidden)]
@@ -884,7 +906,7 @@ impl BaseEvent {
             .values()
             .any(|r| Self::default_result_include(r.result.as_ref(), r))
         {
-            waiter.get_or_init(|| Self::snapshot_locked(&event, false));
+            waiter.get_or_init(|| Self::snapshot_locked(&event, true));
         } else {
             *slot = Arc::downgrade(&waiter);
         }
@@ -896,12 +918,12 @@ impl BaseEvent {
         // handlers. Detach the slot now so later waits see the current state.
         if let Some(slot) = self.first_snapshot.get() {
             if let Some(waiter) = std::mem::take(&mut *slot.lock()).upgrade() {
-                waiter.get_or_init(|| Self::snapshot_locked(event, false));
+                waiter.get_or_init(|| Self::snapshot_locked(event, true));
             }
         }
     }
 
-    fn snapshot_locked(event: &BaseEventData, include_result_types: bool) -> Value {
+    fn snapshot_locked(event: &BaseEventData, include_result_metadata: bool) -> Value {
         let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
         if let Value::Object(ref mut object) = value {
             if let Some(schema) = object.get_mut("event_result_type") {
@@ -914,7 +936,10 @@ impl BaseEvent {
                     .into_iter()
                     .map(|result| {
                         let mut value = result.to_flat_json_value();
-                        if include_result_types && value["result"].is_i64() {
+                        if include_result_metadata {
+                            value["timeout"] = serde_json::json!(result.timeout);
+                        }
+                        if include_result_metadata && value["result"].is_i64() {
                             if let Some(kind) = &result.result_type {
                                 value["result_type"] = Value::String(kind.clone());
                             }
@@ -1193,6 +1218,9 @@ impl BaseEvent {
             result_ready: Event::new(),
             first_snapshot: Default::default(),
             handle: Default::default(),
+            integer_fields: Default::default(),
+            #[cfg(all(unix, feature = "tachyon"))]
+            shared_handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         }))
     }

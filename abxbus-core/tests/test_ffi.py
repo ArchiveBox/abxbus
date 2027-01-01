@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
@@ -140,96 +141,40 @@ def shared_bus(path: Path, name: str) -> EventBus:
 def test_shared_dispatch(runtime: str):
     # Reuse the public API tests verbatim. Each process starts with the same
     # bus names, so give each its own daemon even when pytest runs in parallel.
-    cases = [
-        'events_forward_between_buses_without_duplication',
-        'circular_forwarding_from_first_peer',
-        'await_event_now_waits_for_handlers_on_forwarded_buses',
-        'completed_event_first_emitted_to_new_bus',
-        'completed_forwarded_event_with_pruned_target_results',
-        'forwarded_event_ttl_',
-    ]
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
+    suites = ('eventbus_forwarding', 'eventbus_dispatch_parent_tracking', 'event_handler_first')
     if runtime == 'python':
-        args = [
-            sys.executable,
-            '-m',
-            'pytest',
-            'tests/test_eventbus_forwarding.py',
-            '-k',
-            ' or '.join(cases),
-        ]
-        dispatch = [
-            sys.executable,
-            '-m',
-            'pytest',
-            'tests/test_eventbus_dispatch_parent_tracking.py',
-            'tests/test_event_handler_first.py',
-        ]
+        args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
         args = [
             'node',
             '--import',
             'tsx',
             '--test',
-            '--test-name-pattern=' + '|'.join(cases),
             'tests/EventBus_forwarding.test.ts',
-        ]
-        dispatch = [
-            'node',
-            '--import',
-            'tsx',
-            '--test',
             'tests/EventBus_dispatch_parent_tracking.test.ts',
             'tests/EventHandler_first.test.ts',
         ]
     elif runtime == 'go':
-        args = [
-            'go',
-            'test',
-            '-count=1',
-            '-v',
-            '-run',
-            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL',
-            './tests',
-        ]
-        dispatch = [
-            'go',
-            'test',
-            '-count=1',
-            '-v',
-            './tests/eventbus_dispatch_parent_tracking_test.go',
-            './tests/event_handler_first_test.go',
-        ]
+        # Build the whole package so file-local selections still have access
+        # to helpers defined in other test files.
+        names = []
+        for suite in suites:
+            source = (cwd / 'tests' / f'{suite}_test.go').read_text()
+            tests = re.findall(r'^func (Test\w+)\(', source, re.MULTILINE)
+            assert tests, suite
+            names.extend(tests)
+        args = ['go', 'test', '-count=1', '-v', '-run', '^(' + '|'.join(names) + ')$', './tests']
     else:
-        args = [
-            'cargo',
-            'test',
-            '--locked',
-            '--features',
-            'tachyon',
-            '--test',
-            'test_eventbus_forwarding',
-            '--',
-            *cases,
-        ]
-        dispatch = [
-            'cargo',
-            'test',
-            '--locked',
-            '--features',
-            'tachyon',
-            '--test',
-            'test_eventbus_dispatch_parent_tracking',
-            '--test',
-            'test_event_handler_first',
-        ]
+        args = ['cargo', 'test', '--locked', '--features', 'tachyon']
+        for suite in suites:
+            args.extend(['--test', f'test_{suite}'])
     with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
         assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
         subprocess.run(args, cwd=cwd, env=env, check=True)
-        subprocess.run(dispatch, cwd=cwd, env=env, check=True)
 
 
 async def test_python_typescript_go_rust_tachyon():

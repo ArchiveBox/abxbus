@@ -12,7 +12,8 @@ fn attach(core: &Arc<Core>, name: &str) -> (Arc<Session>, String) {
     let host = core.connect();
     let Reply::BusRegistered { bus_id } = host
         .dispatch(Request::RegisterBus {
-            include_result_types: false,
+            process_id: None,
+            include_result_metadata: false,
             first_result_snapshot: false,
             name: name.into(),
             options: EventBusOptions {
@@ -46,6 +47,7 @@ fn register(host: &Arc<Session>, bus_id: &str, name: &str) -> String {
 fn emit(host: &Arc<Session>, bus_id: &str) -> String {
     let Reply::EventEmitted { event_id, .. } = host
         .dispatch(Request::EmitEvent {
+            integer_fields: vec![],
             bus_id: bus_id.into(),
             event: json!({"event_type":"PyTsIntResultEvent","event_result_type":{"type":"integer"},
                       "value":7,"label":"parent"})
@@ -88,7 +90,7 @@ fn outcome(invocation_id: u64, result: i32) -> Request {
 }
 
 fn wait(host: &Arc<Session>, id: &str, first_result: bool) -> Value {
-    let Reply::EventSnapshot { event } = host
+    let Reply::EventSnapshot { event, .. } = host
         .dispatch(Request::WaitEventCompleted {
             event_id: id.into(),
             options: EventWaitOptions {
@@ -129,12 +131,13 @@ fn multiple_hosts_reference_one_event_on_an_attached_bus() {
     let get = || Request::GetEvent {
         event_id: event_id.clone(),
     };
-    let Reply::EventSnapshot { event } = worker.dispatch(get()).unwrap() else {
+    let Reply::EventSnapshot { event, .. } = worker.dispatch(get()).unwrap() else {
         panic!("missing event")
     };
     assert_eq!(event["event_status"], "started");
     assert!(other.dispatch(get()).is_err());
     let duplicate = Request::EmitEvent {
+        integer_fields: vec![],
         bus_id: id,
         event: json!({
             "event_type":"PyTsIntResultEvent", "event_id":event_id, "value":9, "label":"parent"

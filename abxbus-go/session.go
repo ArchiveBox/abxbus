@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -24,18 +25,20 @@ type session struct {
 }
 
 type coreReply struct {
-	Type         string       `json:"type"`
-	BusID        string       `json:"bus_id"`
-	HandlerID    string       `json:"handler_id"`
-	InvocationID uint64       `json:"invocation_id"`
-	Event        *BaseEvent   `json:"event"`
-	Events       []*BaseEvent `json:"events"`
-	EventIDs     []string     `json:"event_ids"`
-	Handle       string       `json:"handle"`
-	Handles      []string     `json:"handles"`
-	Idle         bool         `json:"idle"`
-	Message      string       `json:"message"`
-	Error        string       `json:"error"`
+	Type          string              `json:"type"`
+	BusID         string              `json:"bus_id"`
+	HandlerID     string              `json:"handler_id"`
+	InvocationID  uint64              `json:"invocation_id"`
+	Event         *BaseEvent          `json:"event"`
+	Events        []*BaseEvent        `json:"events"`
+	EventIDs      []string            `json:"event_ids"`
+	Handle        string              `json:"handle"`
+	Handles       []string            `json:"handles"`
+	PrunedResults map[string][]string `json:"pruned_results"`
+	IntegerFields []string            `json:"integer_fields"`
+	Idle          bool                `json:"idle"`
+	Message       string              `json:"message"`
+	Error         string              `json:"error"`
 }
 
 var replies sync.Map
@@ -54,6 +57,19 @@ func bindEvent(handle string, event *BaseEvent) {
 func (s *session) call(operation map[string]any) (coreReply, error) {
 	defer runtime.KeepAlive(s)
 	var reply coreReply
+	if event, ok := operation["event"].(*BaseEvent); ok {
+		// Keep native int fields distinct from untyped JSON numbers. The
+		// schema and public payload remain identical for other runtimes.
+		var fields []string
+		for name, value := range event.EventExtraPayload {
+			if _, ok := value.(int); ok {
+				fields = append(fields, name)
+			}
+		}
+		if len(fields) != 0 {
+			operation["integer_fields"] = fields
+		}
+	}
 	msg, err := json.Marshal(operation)
 	if err != nil {
 		return reply, err
@@ -71,13 +87,60 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 	defer s.release(ptr)
 	// The borrowed bytes live only until release. JSON decoding copies
 	// the fields retained by native events and handlers.
-	if err := json.Unmarshal(unsafe.Slice(ptr, s.length(ptr)), &reply); err != nil {
+	data := unsafe.Slice(ptr, s.length(ptr))
+	if err := json.Unmarshal(data, &reply); err != nil {
 		return reply, err
 	}
 	if reply.Type == "error" {
 		return reply, errors.New(reply.Message)
 	}
+	// Native Go handlers expose errors as strings. Decode the shared error
+	// object only at this boundary, leaving public JSON round trips alone.
+	if reply.Event != nil {
+		reply.Event.decodeErrors()
+	}
+	for _, event := range reply.Events {
+		event.decodeErrors()
+	}
+	if len(reply.IntegerFields) != 0 && reply.Event != nil {
+		var raw struct {
+			Event map[string]json.RawMessage `json:"event"`
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return reply, err
+		}
+		for _, key := range reply.IntegerFields {
+			var value int
+			if _, ok := reply.Event.EventExtraPayload[key]; ok && json.Unmarshal(raw.Event[key], &value) == nil {
+				reply.Event.EventExtraPayload[key] = value
+			}
+		}
+	}
+	for handle, removed := range reply.PrunedResults {
+		if ref, ok := eventHandles.Load(handle); ok {
+			if event := ref.(weak.Pointer[BaseEvent]).Value(); event != nil {
+				event.mu.Lock()
+				for _, id := range removed {
+					delete(event.EventResults, id)
+				}
+				event.mu.Unlock()
+			}
+		}
+	}
 	return reply, nil
+}
+
+func (event *BaseEvent) decodeErrors() {
+	for _, result := range event.EventResults {
+		if detail, ok := result.Error.(map[string]any); ok {
+			if message, ok := detail["message"].(string); ok {
+				if detail["type"] == "EventHandlerAbortedError" && message == "timeout" {
+					message = "Aborted running handler due to event timeout"
+				}
+				result.Error = message
+			}
+		}
+	}
 }
 
 func (s *session) must(operation map[string]any) coreReply {
@@ -101,7 +164,7 @@ func connectSession(bus *EventBus, path, id string) *session {
 	if id != "" {
 		options["id"] = id
 	}
-	bus.ID = s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options, "include_result_types": true}).BusID
+	bus.ID = s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options, "include_result_metadata": true, "process_id": os.Getpid()}).BusID
 	return s
 }
 

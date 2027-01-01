@@ -40,12 +40,37 @@ fn start() -> (tempfile::TempDir, Daemon, std::path::PathBuf) {
 }
 
 #[test]
+fn close_session_at_flow_control_boundary() {
+    let (_dir, _daemon, path) = start();
+    // Each small request and response fits one frame. Exercise either side
+    // of the credit window as well as closing on its last frame.
+    for count in 14..=17 {
+        let host = TachyonTransport::connect(&path).unwrap();
+        for n in 0..count {
+            host.request(Request::RegisterBus {
+                process_id: None,
+                include_result_metadata: false,
+                first_result_snapshot: false,
+                name: format!("CrossRuntime{n}"),
+                options: Default::default(),
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            host.request(Request::CloseSession).unwrap(),
+            Reply::Ok
+        ));
+    }
+}
+
+#[test]
 fn emitting_and_handling_on_the_same_connection() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
-            include_result_types: false,
+            process_id: None,
+            include_result_metadata: false,
             first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
@@ -67,6 +92,7 @@ fn emitting_and_handling_on_the_same_connection() {
     };
     let Reply::EventEmitted { event_id, .. } = host
         .request(Request::EmitEvent {
+            integer_fields: vec![],
             bus_id,
             event: json!({"event_type":"PyTsIntResultEvent", "value":7, "label":"parent"})
                 .as_object()
@@ -110,7 +136,7 @@ fn emitting_and_handling_on_the_same_connection() {
         })
         .unwrap();
         for waiter in [a, b] {
-            let Reply::EventSnapshot { event } = futures::executor::block_on(waiter).unwrap()
+            let Reply::EventSnapshot { event, .. } = futures::executor::block_on(waiter).unwrap()
             else {
                 panic!("no snapshot")
             };
@@ -128,7 +154,8 @@ fn future_find_and_filter_share_the_emitting_connection() {
     let host = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
-            include_result_types: false,
+            process_id: None,
+            include_result_metadata: false,
             first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
@@ -148,6 +175,7 @@ fn future_find_and_filter_share_the_emitting_connection() {
     for value in [7, 8] {
         let Reply::EventEmitted { event_id, .. } = host
             .request(Request::EmitEvent {
+                integer_fields: vec![],
                 bus_id: bus_id.clone(),
                 event: json!({"event_type":"PyTsIntResultEvent", "value":value})
                     .as_object()
@@ -160,7 +188,7 @@ fn future_find_and_filter_share_the_emitting_connection() {
         };
         emitted.push(event_id);
     }
-    let Reply::EventSnapshot { event } = futures::executor::block_on(find).unwrap() else {
+    let Reply::EventSnapshot { event, .. } = futures::executor::block_on(find).unwrap() else {
         panic!("no match")
     };
     assert_eq!(event["event_id"], emitted[1]);
@@ -185,7 +213,8 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let host = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
-            include_result_types: false,
+            process_id: None,
+            include_result_metadata: false,
             first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
@@ -204,6 +233,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let emit = |value| {
         let Reply::EventEmitted { event_id, .. } = host
             .request(Request::EmitEvent {
+                integer_fields: vec![],
                 bus_id: bus_id.clone(),
                 event: json!({"event_type":"PyTsIntResultEvent", "value":value})
                     .as_object()
@@ -256,7 +286,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let (jump, event) = next();
     assert_eq!(event["event_id"], second);
     finish(jump, json!(16));
-    let Reply::EventSnapshot { event } = futures::executor::block_on(wait).unwrap() else {
+    let Reply::EventSnapshot { event, .. } = futures::executor::block_on(wait).unwrap() else {
         panic!("no event")
     };
     assert_eq!(event["event_status"], "completed");
@@ -278,7 +308,8 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     let other = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
-            include_result_types: false,
+            process_id: None,
+            include_result_metadata: false,
             first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
@@ -300,6 +331,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     };
     let Reply::EventEmitted { event_id, .. } = host
         .request(Request::EmitEvent {
+            integer_fields: vec![],
             bus_id,
             event: json!({"event_type":"PyTsIntResultEvent","value":7,"label":"parent"})
                 .as_object()
@@ -317,6 +349,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
         panic!("no invocation")
     };
     let emit_child = || Request::EmitChild {
+        integer_fields: vec![],
         invocation_id,
         event: json!({"event_type":"PyTsIntResultEvent","value":14,"label":"child"})
             .as_object()
@@ -358,7 +391,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
         },
     })
     .unwrap();
-    let Reply::EventSnapshot { event } = futures::executor::block_on(wait).unwrap() else {
+    let Reply::EventSnapshot { event, .. } = futures::executor::block_on(wait).unwrap() else {
         panic!("no child snapshot")
     };
     assert_eq!(event["event_blocks_parent_completion"], true);
@@ -371,7 +404,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     })
     .unwrap();
     assert!(host.request(emit_child()).is_err());
-    let Reply::EventSnapshot { event } = host
+    let Reply::EventSnapshot { event, .. } = host
         .request(Request::WaitEventCompleted {
             event_id,
             options: EventWaitOptions {
@@ -396,7 +429,8 @@ fn shared_bus_large_event_and_disconnect() {
         let host = TachyonTransport::connect(&path).unwrap();
         let Reply::BusRegistered { bus_id } = host
             .request(Request::RegisterBus {
-                include_result_types: false,
+                process_id: None,
+                include_result_metadata: false,
                 first_result_snapshot: false,
                 name: "CrossRuntime".into(),
                 options: Default::default(),
@@ -428,6 +462,7 @@ fn shared_bus_large_event_and_disconnect() {
         });
         let Reply::EventEmitted { event_id, .. } = caller
             .request(Request::EmitEvent {
+                integer_fields: vec![],
                 bus_id: bus_id.clone(),
                 event: event.as_object().unwrap().clone(),
             })
@@ -450,7 +485,7 @@ fn shared_bus_large_event_and_disconnect() {
         (event_id, invocation_id, event["value"].as_i64().unwrap())
     };
     let wait = |event_id| {
-        let Reply::EventSnapshot { event } = caller
+        let Reply::EventSnapshot { event, .. } = caller
             .request(Request::WaitEventCompleted {
                 event_id,
                 options: EventWaitOptions {

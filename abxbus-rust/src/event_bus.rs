@@ -11,7 +11,7 @@ use std::{
 use event_listener::Event;
 #[cfg(all(unix, feature = "tachyon"))]
 #[path = "shared.rs"]
-mod shared;
+pub(crate) mod shared;
 use futures::{
     executor::{block_on, ThreadPool},
     FutureExt, StreamExt,
@@ -616,18 +616,22 @@ impl EventBus {
                 return Self::connect(name.clone(), options, path.as_ref());
             }
         }
-        Self::new_embedded(name, options)
+        Self::new_embedded(name, options, true)
     }
 
     // The daemon owns the actual runner. It must never recursively attach
     // to a socket inherited from the launching process.
     #[doc(hidden)]
-    pub fn new_embedded(name: Option<String>, options: EventBusOptions) -> Arc<Self> {
+    pub fn new_embedded(
+        name: Option<String>,
+        options: EventBusOptions,
+        enforce_unique_name: bool,
+    ) -> Arc<Self> {
         Self::new_with_options_and_loop(
             name,
             options,
             false,
-            true,
+            enforce_unique_name,
             #[cfg(all(unix, feature = "tachyon"))]
             None,
         )
@@ -974,7 +978,7 @@ impl EventBus {
     pub fn event_by_id(&self, event_id: &str) -> Option<Arc<BaseEvent>> {
         #[cfg(all(unix, feature = "tachyon"))]
         if let Some(host) = &self.transport {
-            let crate::protocol::CoreToHostMessage::EventSnapshot { event } = host
+            let crate::protocol::CoreToHostMessage::EventSnapshot { event, .. } = host
                 .request_sync(crate::protocol::HostToCoreMessage::GetEvent {
                     event_id: event_id.into(),
                 })
@@ -1759,7 +1763,10 @@ impl EventBus {
     // one event. Fence identity and insertion on the actual native bus, not
     // its name (which can be disambiguated when several cores coexist).
     #[doc(hidden)]
-    pub fn emit_shared(&self, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+    pub fn emit_shared(
+        &self,
+        event: Arc<BaseEvent>,
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         self.emit_shared_with_relation(event, false)
     }
 
@@ -1769,7 +1776,7 @@ impl EventBus {
         event: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) -> Result<Arc<BaseEvent>, String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         let (parent_id, mode) = {
             let inner = parent.inner.lock();
             if !inner.event_results.get(handler_id).is_some_and(|result| {
@@ -1803,7 +1810,7 @@ impl EventBus {
         &self,
         event: Arc<BaseEvent>,
         child: bool,
-    ) -> Result<Arc<BaseEvent>, String> {
+    ) -> Result<(Arc<BaseEvent>, HashMap<String, Vec<String>>), String> {
         let _guard = self.runtime.shared_emit.lock();
         let id = event.inner.lock().event_id.clone();
         if self
@@ -1812,7 +1819,9 @@ impl EventBus {
         {
             return Err("duplicate event id".into());
         }
-        Ok(self.enqueue_base_with_relation(event, false, child))
+        let mut pruned = HashMap::new();
+        let event = self.enqueue_base_with_relation(event, false, child, Some(&mut pruned));
+        Ok((event, pruned))
     }
 
     pub fn emit_child_base(&self, event: Arc<BaseEvent>) -> Arc<BaseEvent> {
@@ -1829,7 +1838,7 @@ impl EventBus {
         event: Arc<BaseEvent>,
         queue_jump: bool,
     ) -> Arc<BaseEvent> {
-        self.enqueue_base_with_relation(event, queue_jump, false)
+        self.enqueue_base_with_relation(event, queue_jump, false, None)
     }
 
     pub(crate) fn enqueue_child_base(&self, event: Arc<BaseEvent>) -> Arc<BaseEvent> {
@@ -1841,7 +1850,7 @@ impl EventBus {
         event: Arc<BaseEvent>,
         queue_jump: bool,
     ) -> Arc<BaseEvent> {
-        self.enqueue_base_with_relation(event, queue_jump, true)
+        self.enqueue_base_with_relation(event, queue_jump, true, None)
     }
 
     fn validate_event_execution_timeout_fields(event: &BaseEvent) {
@@ -1870,6 +1879,7 @@ impl EventBus {
         event: Arc<BaseEvent>,
         queue_jump: bool,
         track_child: bool,
+        pruned: Option<&mut HashMap<String, Vec<String>>>,
     ) -> Arc<BaseEvent> {
         self.raise_if_terminal_destroyed();
         if Self::current_handler_context_is_stale() {
@@ -1914,7 +1924,7 @@ impl EventBus {
         }
         if already_in_event_path {
             if should_skip_handler_execution {
-                self.register_in_history(event.clone());
+                self.register_in_history(event.clone(), pruned);
                 self.notify_find_waiters(event.clone());
                 self.settle_skipped_handler_execution(&event, 0);
             }
@@ -1922,7 +1932,7 @@ impl EventBus {
         }
         event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
 
-        if !self.register_in_history(event.clone()) {
+        if !self.register_in_history(event.clone(), pruned) {
             panic!(
                 "EventBus history limit reached: max_history_size={} and max_history_drop=false",
                 self.runtime.max_history_size.unwrap_or(0)
@@ -2181,9 +2191,9 @@ impl EventBus {
         child: Arc<BaseEvent>,
         parent: &Arc<BaseEvent>,
         handler_id: &str,
-    ) {
+    ) -> Option<(String, String, String)> {
         let parent_id = parent.inner.lock().event_id.clone();
-        Self::mark_awaited_child(child, (self.id.clone(), parent_id, handler_id.to_owned()));
+        Self::mark_awaited_child(child, (self.id.clone(), parent_id, handler_id.to_owned()))
     }
 
     async fn process_event_immediately_if_queued(
@@ -2261,9 +2271,13 @@ impl EventBus {
         self.runtime.queue_notify.notify(usize::MAX);
     }
 
-    fn register_in_history(&self, event: Arc<BaseEvent>) -> bool {
+    fn register_in_history(
+        &self,
+        event: Arc<BaseEvent>,
+        pruned: Option<&mut HashMap<String, Vec<String>>>,
+    ) -> bool {
         let event_id = event.inner.lock().event_id.clone();
-        self.trim_event_history(false);
+        self.trim_event_history(false, None);
 
         if self.runtime.events.lock().contains_key(&event_id) {
             self.runtime
@@ -2311,7 +2325,7 @@ impl EventBus {
             .lock()
             .insert(event_id.clone(), event.clone());
         self.runtime.history_order.lock().push_back(event_id);
-        self.trim_event_history(true);
+        self.trim_event_history(true, pruned);
         true
     }
 
@@ -2482,7 +2496,11 @@ impl EventBus {
         }
     }
 
-    fn trim_event_history(&self, include_ttl: bool) {
+    fn trim_event_history(
+        &self,
+        include_ttl: bool,
+        mut pruned: Option<&mut HashMap<String, Vec<String>>>,
+    ) {
         if let Some(max_size) = self.runtime.max_history_size {
             self.trim_history_to_capacity(max_size, false);
         }
@@ -2536,9 +2554,17 @@ impl EventBus {
                     (result_ttl >= 0.0 && age_seconds >= result_ttl).then(|| result_id.clone())
                 })
                 .collect();
-            for result_id in result_ids {
-                inner.event_results.remove(&result_id);
-                inner.event_result_order.retain(|id| id != &result_id);
+            if !result_ids.is_empty() {
+                for result_id in &result_ids {
+                    inner.event_results.remove(result_id);
+                }
+                // Filter the order once, even when all 50k results expire.
+                let data = &mut *inner;
+                data.event_result_order
+                    .retain(|id| data.event_results.contains_key(id));
+                if let Some(changes) = pruned.as_deref_mut() {
+                    changes.insert(event.handle(), result_ids);
+                }
             }
             let event_ttl = self.resolve_event_ttl(&inner);
             drop(inner);
@@ -3367,7 +3393,7 @@ impl EventBus {
                 .lock()
                 .retain(|id| id != &event_id);
         } else if self.runtime.max_history_size.is_some() {
-            self.trim_event_history(false);
+            self.trim_event_history(false, None);
         }
 
         if should_complete {
