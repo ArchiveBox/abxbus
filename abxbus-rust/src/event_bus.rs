@@ -2081,10 +2081,11 @@ impl EventBus {
         }
 
         for bus in ordered {
-            let should_bypass_event_lock = initiating_bus
+            let initiating = initiating_bus
                 .as_ref()
-                .is_some_and(|initiating| Arc::ptr_eq(&bus, initiating))
-                || initiating_event_lock
+                .is_some_and(|initiating| Arc::ptr_eq(&bus, initiating));
+            let shared = !initiating
+                && initiating_event_lock
                     .as_ref()
                     .is_some_and(|initiating_lock| {
                         bus.locks
@@ -2092,8 +2093,11 @@ impl EventBus {
                             .as_ref()
                             .is_some_and(|bus_lock| Arc::ptr_eq(bus_lock, initiating_lock))
                     });
-            bus.process_event_immediately_if_queued(event.clone(), should_bypass_event_lock)
-                .await;
+            bus.process_event_immediately_if_queued(
+                event.clone(),
+                crate::dispatch::bypass_event_lock(initiating, shared),
+            )
+            .await;
         }
     }
 
@@ -3272,16 +3276,14 @@ impl EventBus {
                 .collect()
         };
 
-        let handler_concurrency = event
-            .inner
-            .lock()
-            .event_handler_concurrency
-            .unwrap_or(self.event_handler_concurrency);
+        let parallel = crate::dispatch::parallel_handlers(
+            event.inner.lock().event_handler_concurrency,
+            self.event_handler_concurrency,
+        );
         let handler_completion = self.handler_completion_for_event(&event);
 
         self.create_pending_handler_results(&event, &handlers, event_timeout);
 
-        let parallel = handler_concurrency == EventHandlerConcurrencyMode::Parallel;
         let first = handler_completion == EventHandlerCompletionMode::First;
         let mut dispatch = HandlerDispatch::new(parallel, first, handlers.len());
         match dispatch.start() {

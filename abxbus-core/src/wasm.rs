@@ -3,6 +3,8 @@
 
 #[path = "../../abxbus-rust/src/dispatch.rs"]
 mod dispatch;
+#[path = "../../abxbus-rust/src/types.rs"]
+mod types;
 
 use dispatch::{
     AsyncLockState, HandlerDispatch, HandlerExecutionState, PendingEventQueue, RunloopPauses,
@@ -10,8 +12,44 @@ use dispatch::{
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+#[no_mangle]
+pub extern "C" fn abxbus_event_lock(event: u32, default: u32) -> u32 {
+    use types::EventConcurrencyMode::*;
+    let mode = |value| match value {
+        1 => Some(GlobalSerial),
+        2 => Some(BusSerial),
+        3 => Some(Parallel),
+        _ => None,
+    };
+    dispatch::event_lock(mode(event), mode(default).unwrap_or(BusSerial), || 1, || 2).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_parallel_handlers(event: u32, default: u32) -> bool {
+    use types::EventHandlerConcurrencyMode::*;
+    let mode = |value| match value {
+        1 => Some(Serial),
+        2 => Some(Parallel),
+        _ => None,
+    };
+    dispatch::parallel_handlers(mode(event), mode(default).unwrap_or(Serial))
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_bypass_event_lock(
+    manager: u32,
+    initiating_bus: bool,
+    shared_lock: bool,
+) -> bool {
+    // A queue jump can run on another goroutine. Inspect the initiating
+    // bus, not the stack or context of the task doing the actual work.
+    (manager == 0 || abxbus_active_handler(manager, 0) != 0)
+        && dispatch::bypass_event_lock(initiating_bus, shared_lock)
+}
+
 #[derive(Default)]
 struct LockManager {
+    idle: dispatch::IdleCheck,
     pauses: RunloopPauses,
     next: u32,
     first: u32,
@@ -225,11 +263,17 @@ pub extern "C" fn abxbus_lock_manager_clear(id: u32) {
     MANAGERS.with_borrow_mut(|(_, entries)| {
         let manager = entries.get_mut(&id).unwrap();
         manager.pauses.clear();
+        manager.idle = dispatch::IdleCheck::default();
         manager.active.clear();
         manager.current.clear();
         manager.first = 0;
         manager.last = 0;
     });
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_check_idle(id: u32, idle: bool) -> bool {
+    MANAGERS.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().idle.observe(idle))
 }
 
 #[no_mangle]

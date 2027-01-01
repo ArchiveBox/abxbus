@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p abxbus-core/target
 wasm=abxbus-core/target/dispatch.wasm
-rustc --edition 2021 --crate-type cdylib --target wasm32-unknown-unknown \
+rustc --edition 2021 --crate-type cdylib --target wasm32-unknown-unknown --cfg abxbus_dispatch \
     -C opt-level=z -C lto=yes -C panic=abort -C strip=symbols \
     abxbus-core/src/wasm.rs -o "$wasm"
 # Go embeds the module with go:embed. Inline the same bytes in TS so its

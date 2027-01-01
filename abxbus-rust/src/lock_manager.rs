@@ -9,10 +9,11 @@ use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 use crate::{
     base_event::BaseEvent,
-    dispatch::{AsyncLockState, HandlerExecutionState, RunloopPauses},
+    dispatch::{
+        event_lock, parallel_handlers, AsyncLockState, HandlerExecutionState, RunloopPauses,
+    },
     event_bus::EventBus,
     event_result::EventResult,
-    types::{EventConcurrencyMode, EventHandlerConcurrencyMode},
 };
 
 #[derive(Clone)]
@@ -376,16 +377,13 @@ impl LockManager {
         bus: &EventBus,
         event: &Arc<BaseEvent>,
     ) -> Option<Arc<ReentrantLock>> {
-        let resolved = event
-            .inner
-            .lock()
-            .event_concurrency
-            .unwrap_or(bus.event_concurrency);
-        match resolved {
-            EventConcurrencyMode::Parallel => None,
-            EventConcurrencyMode::GlobalSerial => Some(EventBus::global_serial_lock()),
-            EventConcurrencyMode::BusSerial => Some(bus.event_bus_serial_lock()),
-        }
+        let mode = event.inner.lock().event_concurrency;
+        event_lock(
+            mode,
+            bus.event_concurrency,
+            EventBus::global_serial_lock,
+            || bus.event_bus_serial_lock(),
+        )
     }
 
     pub fn get_lock_for_event_handler(
@@ -394,18 +392,16 @@ impl LockManager {
         event: &Arc<BaseEvent>,
         _event_result: &EventResult,
     ) -> Option<Arc<ReentrantLock>> {
-        let resolved = event
-            .inner
-            .lock()
-            .event_handler_concurrency
-            .unwrap_or(_bus.event_handler_concurrency);
-        match resolved {
-            EventHandlerConcurrencyMode::Parallel => None,
-            EventHandlerConcurrencyMode::Serial => {
-                let event_id = event.inner.lock().event_id.clone();
-                Some(self.get_lock(&format!("handler:{event_id}")))
-            }
+        let inner = event.inner.lock();
+        if parallel_handlers(
+            inner.event_handler_concurrency,
+            _bus.event_handler_concurrency,
+        ) {
+            return None;
         }
+        let key = format!("handler:{}", inner.event_id);
+        drop(inner);
+        Some(self.get_lock(&key))
     }
 
     pub fn request_runloop_pause(&self) -> RunloopPauseGuard<'_> {
@@ -438,15 +434,10 @@ impl LockManager {
         mut is_idle_and_queue_empty: impl FnMut() -> bool,
     ) -> bool {
         let start = Instant::now();
-        let mut consecutive_idle_checks = 0;
+        let mut check = crate::dispatch::IdleCheck::default();
         loop {
-            if is_idle_and_queue_empty() {
-                consecutive_idle_checks += 1;
-                if consecutive_idle_checks >= 2 {
-                    return true;
-                }
-            } else {
-                consecutive_idle_checks = 0;
+            if check.observe(is_idle_and_queue_empty()) {
+                return true;
             }
 
             if timeout.is_some_and(|timeout| start.elapsed() >= timeout) {

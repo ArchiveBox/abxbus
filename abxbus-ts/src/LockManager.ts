@@ -32,6 +32,17 @@ export type EventConcurrencyMode = (typeof EVENT_CONCURRENCY_MODES)[number]
 export const EVENT_HANDLER_CONCURRENCY_MODES = ['serial', 'parallel'] as const
 export type EventHandlerConcurrencyMode = (typeof EVENT_HANDLER_CONCURRENCY_MODES)[number]
 
+// Mode codes follow the public lists above, with zero reserved for an
+// absent event override. Rust resolves the bus default in both cases.
+export function parallelHandlers(event?: EventHandlerConcurrencyMode | null, defaultMode?: EventHandlerConcurrencyMode): boolean {
+  return Boolean(
+    core.abxbus_parallel_handlers(
+      event ? EVENT_HANDLER_CONCURRENCY_MODES.indexOf(event) + 1 : 0,
+      defaultMode ? EVENT_HANDLER_CONCURRENCY_MODES.indexOf(defaultMode) + 1 : 0
+    )
+  )
+}
+
 export const EVENT_HANDLER_COMPLETION_MODES = ['all', 'first'] as const
 export type EventHandlerCompletionMode = (typeof EVENT_HANDLER_COMPLETION_MODES)[number]
 
@@ -184,8 +195,7 @@ export class LockManager {
   private readonly results = new Map<number, EventResult>()
 
   private idle_waiters: Array<(became_idle: boolean) => void> // Resolvers waiting for stable idle; cleared when idle confirmed.
-  private idle_check_pending: boolean // Debounce flag to avoid scheduling redundant idle checks.
-  private idle_check_streak: number // Counts consecutive idle checks; used to require two ticks of idle.
+  private idleTimer?: ReturnType<typeof setTimeout>
 
   constructor(bus: EventBusInterfaceForLockManager, options: LockManagerOptions = {}) {
     this.bus = bus
@@ -195,8 +205,6 @@ export class LockManager {
     managerHandles.register(this, this.id)
 
     this.idle_waiters = []
-    this.idle_check_pending = false
-    this.idle_check_streak = 0
   }
 
   _requestRunloopPause(): () => void {
@@ -289,6 +297,7 @@ export class LockManager {
         const index = this.idle_waiters.indexOf(finish)
         if (index >= 0) {
           this.idle_waiters.splice(index, 1)
+          if (this.idle_waiters.length === 0) core.abxbus_check_idle(this.id, false)
         }
         finish(false)
       }, timeout_ms)
@@ -300,28 +309,12 @@ export class LockManager {
   _notifyIdleListeners(): void {
     // Fast-path: most completions have no waitUntilIdle() callers waiting,
     // so skip expensive idle snapshot scans in that common case.
-    if (this.idle_waiters.length === 0) {
-      this.idle_check_streak = 0
+    if (!this.idle_waiters.length) return
+    if (!core.abxbus_check_idle(this.id, this.bus.isIdleAndQueueEmpty())) {
+      this.scheduleIdleCheck()
       return
     }
 
-    if (!this.bus.isIdleAndQueueEmpty()) {
-      this.idle_check_streak = 0
-      if (this.idle_waiters.length > 0) {
-        this.scheduleIdleCheck()
-      }
-      return
-    }
-
-    this.idle_check_streak += 1
-    if (this.idle_check_streak < 2) {
-      if (this.idle_waiters.length > 0) {
-        this.scheduleIdleCheck()
-      }
-      return
-    }
-
-    this.idle_check_streak = 0
     const waiters = this.idle_waiters
     this.idle_waiters = []
     for (const resolve of waiters) {
@@ -331,14 +324,12 @@ export class LockManager {
 
   // get the bus-level lock that prevents/allows multiple events to be processed concurrently on the same bus
   getLockForEvent(event: BaseEvent): AsyncLock | null {
-    const resolved = event.event_concurrency ?? this.bus.event_concurrency
-    if (resolved === 'parallel') {
-      return null
-    }
-    if (resolved === 'global-serial') {
-      return this.bus._lock_for_event_global_serial
-    }
-    return this.bus_event_lock
+    const mode = event.event_concurrency
+    const lock = core.abxbus_event_lock(
+      mode ? EVENT_CONCURRENCY_MODES.indexOf(mode) + 1 : 0,
+      EVENT_CONCURRENCY_MODES.indexOf(this.bus.event_concurrency) + 1
+    )
+    return [null, this.bus._lock_for_event_global_serial, this.bus_event_lock][lock]
   }
 
   async _runWithEventLock<T>(
@@ -375,12 +366,11 @@ export class LockManager {
     if (!this.auto_schedule_idle_checks) {
       return
     }
-    if (this.idle_check_pending) {
+    if (this.idleTimer !== undefined) {
       return
     }
-    this.idle_check_pending = true
-    setTimeout(() => {
-      this.idle_check_pending = false
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
       this._notifyIdleListeners()
     }, 0)
   }
@@ -393,8 +383,8 @@ export class LockManager {
     this.resumed = undefined
     this.results.clear()
     this.idle_waiters = []
-    this.idle_check_pending = false
-    this.idle_check_streak = 0
+    clearTimeout(this.idleTimer)
+    this.idleTimer = undefined
     for (const resolve of idle_waiters) {
       resolve(true)
     }

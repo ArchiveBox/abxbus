@@ -2,7 +2,49 @@
 //! crosses this boundary: the host reports the validated outcome of a call.
 //! A first-result *wait* never changes which handlers may run.
 
+use crate::types::{EventConcurrencyMode, EventHandlerConcurrencyMode};
 use std::collections::{HashSet, VecDeque};
+
+// Resolve overrides before touching a lock. Native hosts pass lazy lock
+// accessors; WASM returns an index into the host's native wakeup handles.
+pub fn event_lock<T>(
+    event: Option<EventConcurrencyMode>,
+    default: EventConcurrencyMode,
+    global: impl FnOnce() -> T,
+    bus: impl FnOnce() -> T,
+) -> Option<T> {
+    match event.unwrap_or(default) {
+        EventConcurrencyMode::GlobalSerial => Some(global()),
+        EventConcurrencyMode::BusSerial => Some(bus()),
+        EventConcurrencyMode::Parallel => None,
+    }
+}
+
+pub fn parallel_handlers(
+    event: Option<EventHandlerConcurrencyMode>,
+    default: EventHandlerConcurrencyMode,
+) -> bool {
+    event.unwrap_or(default) == EventHandlerConcurrencyMode::Parallel
+}
+
+// The initiating bus can make progress through its own serial section.
+// A forwarded bus can reenter only when it uses that same physical lock.
+pub fn bypass_event_lock(initiating_bus: bool, shared_lock: bool) -> bool {
+    initiating_bus || shared_lock
+}
+
+// Runloop hosts can briefly observe an empty queue between dispatch and
+// a child emit. Require a second idle observation for those waiters.
+#[derive(Default)]
+pub struct IdleCheck(bool);
+
+impl IdleCheck {
+    pub fn observe(&mut self, idle: bool) -> bool {
+        let ready = self.0 && idle;
+        self.0 = idle && !ready;
+        ready
+    }
+}
 
 // A warning at or beyond the hard deadline cannot fire while the call
 // is still running. Zero disables a deadline in every runtime.
@@ -57,7 +99,7 @@ impl<T> PendingEventQueue<T> {
         self.0.iter()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(abxbus_dispatch))]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

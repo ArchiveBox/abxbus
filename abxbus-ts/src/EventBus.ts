@@ -1,6 +1,6 @@
 import { BaseEvent, validateOptionalSecondsAtLeastMinusOne, type BaseEventJSON } from './BaseEvent.js'
 import { EventHistory } from './EventHistory.js'
-import { PendingEventQueue } from './core.js'
+import { core, PendingEventQueue } from './core.js'
 import { Session } from './Session.js'
 import { EventResult } from './EventResult.js'
 import { captureAsyncContext } from './async_context.js'
@@ -1531,7 +1531,9 @@ export class EventBus {
           // that acquired it). For other buses, only bypass if they resolve to the same
           // lock instance (global-serial shares one lock across all buses).
           const bus_event_lock = bus.locks.getLockForEvent(event)
-          const should_bypass_event_lock = bus === this || (initiating_event_lock !== null && bus_event_lock === initiating_event_lock)
+          const should_bypass_event_lock = Boolean(
+            core.abxbus_bypass_event_lock(0, bus === this, initiating_event_lock !== null && bus_event_lock === initiating_event_lock)
+          )
 
           await bus._processEvent(event, {
             bypass_event_locks: should_bypass_event_lock,

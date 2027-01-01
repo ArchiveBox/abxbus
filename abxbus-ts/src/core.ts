@@ -5,6 +5,9 @@ import { wasm } from './dispatch_wasm.js'
 const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
   abxbus_should_warn: (slow: number, timeout: number) => number
+  abxbus_event_lock: (event: number, defaultMode: number) => 0 | 1 | 2
+  abxbus_parallel_handlers: (event: number, defaultMode: number) => number
+  abxbus_bypass_event_lock: (manager: number, initiating: boolean, shared: boolean) => number
   abxbus_queue_new: () => number
   abxbus_queue_free: (id: number) => void
   abxbus_queue_clear: (id: number) => void
@@ -15,6 +18,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_lock_manager_new: () => number
   abxbus_lock_manager_free: (id: number) => void
   abxbus_lock_manager_clear: (id: number) => void
+  abxbus_check_idle: (id: number, idle: boolean) => number
   abxbus_handler_enter: (id: number, context: bigint) => number
   abxbus_handler_exit: (id: number, token: number) => void
   abxbus_active_handler: (id: number, context: bigint) => number

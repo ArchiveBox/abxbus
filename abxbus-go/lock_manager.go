@@ -5,7 +5,7 @@ import (
 	"context"
 	"runtime"
 	"strconv"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -108,8 +108,7 @@ type LockManager struct {
 
 	refs map[uint64]handlerContextRef
 
-	idle_mu      sync.Mutex
-	idle_waiters []chan struct{}
+	idle atomic.Pointer[chan struct{}]
 }
 
 func NewLockManager(bus *EventBus) *LockManager {
@@ -130,19 +129,33 @@ func NewLockManager(bus *EventBus) *LockManager {
 	return l
 }
 
-func (l *LockManager) getLockForEvent(event *BaseEvent) *AsyncLock {
-	mode := event.EventConcurrency
-	if mode == "" {
-		mode = l.bus.EventConcurrency
-	}
+func eventMode(mode EventConcurrencyMode) uint64 {
 	switch mode {
 	case EventConcurrencyGlobalSerial:
-		return shared_global_event_lock
+		return 1
 	case EventConcurrencyBusSerial:
-		return l.bus_event_lock
+		return 2
+	case EventConcurrencyParallel:
+		return 3
 	default:
-		return nil
+		return 0
 	}
+}
+
+func handlerMode(mode EventHandlerConcurrencyMode) uint64 {
+	switch mode {
+	case EventHandlerConcurrencySerial:
+		return 1
+	case EventHandlerConcurrencyParallel:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func (l *LockManager) getLockForEvent(event *BaseEvent) *AsyncLock {
+	index := dispatchCall("abxbus_event_lock", eventMode(event.EventConcurrency), eventMode(l.bus.EventConcurrency))
+	return [...]*AsyncLock{nil, shared_global_event_lock, l.bus_event_lock}[index]
 }
 
 func (l *LockManager) requestRunloopPause() func() {
@@ -241,58 +254,40 @@ func (l *LockManager) hasAnyActiveHandlerResult() bool {
 }
 
 func (l *LockManager) waitForIdle(timeout *float64) bool {
-	deadline := time.Time{}
+	var deadline <-chan time.Time
 	if timeout != nil && *timeout > 0 {
-		deadline = time.Now().Add(time.Duration(*timeout * float64(time.Second)))
+		timer := time.NewTimer(time.Duration(*timeout * float64(time.Second)))
+		defer timer.Stop()
+		deadline = timer.C
 	}
 	for {
-		if l.bus.IsDestroyed() || l.bus.IsIdleAndQueueEmpty() {
-			return true
-		}
-		waiter := make(chan struct{})
-		l.idle_mu.Lock()
-		if l.bus.IsDestroyed() || l.bus.IsIdleAndQueueEmpty() {
-			l.idle_mu.Unlock()
-			return true
-		}
-		l.idle_waiters = append(l.idle_waiters, waiter)
-		l.idle_mu.Unlock()
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			l.removeIdleWaiter(waiter)
-			return false
-		}
-		if deadline.IsZero() {
-			<-waiter
-			continue
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			l.removeIdleWaiter(waiter)
-			return false
-		}
-		timer := time.NewTimer(remaining)
-		select {
-		case <-waiter:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
+		// Subscribe before inspecting the bus, as in the Rust idle wait.
+		// All concurrent waits can use one wakeup. A cancelled wait leaves
+		// no waiter list entry and cannot consume another task's signal.
+		changed := l.idle.Load()
+		if changed == nil {
+			wake := make(chan struct{})
+			if !l.idle.CompareAndSwap(nil, &wake) {
+				continue
 			}
-		case <-timer.C:
-			l.removeIdleWaiter(waiter)
+			changed = &wake
+		}
+		if l.bus.IsDestroyed() || l.bus.IsIdleAndQueueEmpty() {
+			return true
+		}
+		select {
+		case <-*changed:
+		case <-deadline:
 			return l.bus.IsDestroyed() || l.bus.IsIdleAndQueueEmpty()
 		}
 	}
 }
 
 func (l *LockManager) notifyIdleListeners() {
-	l.idle_mu.Lock()
-	waiters := l.idle_waiters
-	l.idle_waiters = nil
-	l.idle_mu.Unlock()
-	for _, waiter := range waiters {
-		close(waiter)
+	if l.idle.Load() != nil {
+		if changed := l.idle.Swap(nil); changed != nil {
+			close(*changed)
+		}
 	}
 }
 
@@ -305,16 +300,6 @@ func (l *LockManager) clear() {
 	l.notifyIdleListeners()
 }
 
-func (l *LockManager) removeIdleWaiter(waiter chan struct{}) {
-	l.idle_mu.Lock()
-	defer l.idle_mu.Unlock()
-	for i, candidate := range l.idle_waiters {
-		if candidate == waiter {
-			l.idle_waiters = append(l.idle_waiters[:i], l.idle_waiters[i+1:]...)
-			return
-		}
-	}
-}
 
 func currentGoroutineID() uint64 {
 	var buf [64]byte

@@ -7,6 +7,7 @@ import { EventHandler, EventHandlerAbortedError, EventHandlerCancelledError, Eve
 import type { EventConcurrencyMode, EventHandlerConcurrencyMode, EventHandlerCompletionMode, Deferred } from './LockManager.js'
 import {
   AsyncLock,
+  parallelHandlers,
   EVENT_CONCURRENCY_MODES,
   EVENT_HANDLER_CONCURRENCY_MODES,
   EVENT_HANDLER_COMPLETION_MODES,
@@ -1173,10 +1174,8 @@ export class BaseEvent {
     if (!this.event_bus) {
       throw new Error('event has no bus attached')
     }
-    return this.event_bus.locks._runWithHandlerLock(
-      original,
-      original.event_handler_concurrency ?? this.event_bus.event_handler_concurrency,
-      (handler_lock) => entry.runHandler(handler_lock)
+    return this.event_bus.locks._runWithHandlerLock(original, this.event_bus.event_handler_concurrency, (handler_lock) =>
+      entry.runHandler(handler_lock)
     )
   }
 
@@ -1192,7 +1191,7 @@ export class BaseEvent {
     if (pending_results.length === 0) {
       return
     }
-    const parallel = (original.event_handler_concurrency ?? this.event_bus?.event_handler_concurrency) === 'parallel'
+    const parallel = parallelHandlers(original.event_handler_concurrency, this.event_bus?.event_handler_concurrency)
     const first = (original.event_handler_completion ?? this.event_bus?.event_handler_completion) === 'first'
     const dispatch = core.abxbus_dispatch_new(parallel, first, pending_results.length)
     try {
@@ -1233,8 +1232,7 @@ export class BaseEvent {
 
   _getHandlerLock(default_concurrency?: EventHandlerConcurrencyMode): AsyncLock | null {
     const original = this._event_original ?? this
-    const resolved = original.event_handler_concurrency ?? default_concurrency ?? 'serial'
-    if (resolved === 'parallel') {
+    if (parallelHandlers(original.event_handler_concurrency, default_concurrency)) {
       return null
     }
     if (!original._lock_for_event_handler) {

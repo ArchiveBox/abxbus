@@ -148,8 +148,7 @@ type EventBus struct {
 	ttlDeadlinesByID  map[string]float64
 	destroyed         bool
 
-	mu          sync.Mutex
-	global_lock *AsyncLock
+	mu sync.Mutex
 }
 
 var ErrEventBusDestroyed = errors.New("event bus has been destroyed")
@@ -245,7 +244,6 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		middlewares:                 append([]EventBusMiddleware{}, options.Middlewares...),
 		ttlDeadlineQueue:            []ttlDeadlineEntry{},
 		ttlDeadlinesByID:            map[string]float64{},
-		global_lock:                 shared_global_event_lock,
 	}
 	if bus.EventConcurrency == "" {
 		bus.EventConcurrency = EventConcurrencyBusSerial
@@ -1432,12 +1430,9 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 	if completion == "" {
 		completion = bus.EventHandlerCompletion
 	}
-	concurrency := e.EventHandlerConcurrency
-	if concurrency == "" {
-		concurrency = bus.EventHandlerConcurrency
-	}
+	parallel := dispatchCall("abxbus_parallel_handlers", handlerMode(e.EventHandlerConcurrency), handlerMode(bus.EventHandlerConcurrency))
 	first := completion == EventHandlerCompletionFirst
-	id := uint64(uint32(dispatchCall("abxbus_dispatch_new", flag(concurrency == EventHandlerConcurrencyParallel), flag(first), uint64(len(handlers)))))
+	id := uint64(uint32(dispatchCall("abxbus_dispatch_new", uint64(parallel), flag(first), uint64(len(handlers)))))
 	defer dispatchCall("abxbus_dispatch_free", id)
 	action := dispatchCall("abxbus_dispatch_start", id)
 	if action >= 0 {
@@ -1656,36 +1651,6 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 	return nil
 }
 
-func (b *EventBus) processEventImmediately(ctx context.Context, event *BaseEvent, handler_result *EventResult) (*BaseEvent, error) {
-	original_event := event
-	b.mu.Lock()
-	removed := b.pendingEventQueue.remove(original_event, false, false)
-	if b.inFlightEventIDs[original_event.EventID] {
-		b.mu.Unlock()
-		if _, err := original_event.waitWithContext(ctx); err != nil {
-			return nil, err
-		}
-		return original_event, nil
-	}
-	if original_event.status() == "completed" && !removed {
-		b.mu.Unlock()
-		_, err := original_event.waitWithContext(ctx)
-		return original_event, err
-	}
-	b.inFlightEventIDs[original_event.EventID] = true
-	b.mu.Unlock()
-	bypass_event_locks := b.locks.hasAnyActiveHandlerResult()
-	if err := b.processEvent(ctx, original_event, bypass_event_locks, nil, nil); err != nil {
-		return nil, err
-	}
-	if original_event.status() != "completed" {
-		if _, err := original_event.waitWithContext(ctx); err != nil {
-			return nil, err
-		}
-	}
-	return original_event, nil
-}
-
 func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event *BaseEvent) (*BaseEvent, error) {
 	originalEvent := event
 	if originalEvent.status() == "completed" && !eventQueuedOrInFlightAcrossBuses(originalEvent) {
@@ -1732,10 +1697,6 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 		}
 
 		initiatingLock := b.locks.getLockForEvent(originalEvent)
-		activeHandlerResult := b.locks.currentHandler().result
-		if activeHandlerResult == nil {
-			activeHandlerResult = b.locks.getAnyActiveHandlerResult()
-		}
 		releases := []func(){}
 		for _, bus := range ordered {
 			if bus != b {
@@ -1749,14 +1710,11 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 				continue
 			}
 			busEventLock := bus.locks.getLockForEvent(originalEvent)
-			bypassEventLocks := activeHandlerResult != nil && (bus == b || (initiatingLock != nil && busEventLock == initiatingLock))
+			bypassEventLocks := dispatchCall("abxbus_bypass_event_lock", b.locks.id, flag(bus == b), flag(initiatingLock != nil && busEventLock == initiatingLock)) != 0
 			bus.mu.Lock()
 			bus.pendingEventQueue.remove(originalEvent, true, true)
 			alreadyInFlight := bus.inFlightEventIDs[originalEvent.EventID]
-			canQueueJumpInFlight := alreadyInFlight &&
-				activeHandlerResult != nil &&
-				(bus == b || (initiatingLock != nil && busEventLock == initiatingLock)) &&
-				!bus.eventHasLocalActiveResults(originalEvent)
+			canQueueJumpInFlight := alreadyInFlight && bypassEventLocks && !bus.eventHasLocalActiveResults(originalEvent)
 			if !alreadyInFlight || canQueueJumpInFlight {
 				bus.inFlightEventIDs[originalEvent.EventID] = true
 			}

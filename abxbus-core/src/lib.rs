@@ -82,6 +82,37 @@ mod _core {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (event, default, global_lock, bus_lock))]
+    fn event_lock(
+        event: Option<&str>,
+        default: &str,
+        global_lock: Py<PyAny>,
+        bus_lock: Py<PyAny>,
+    ) -> Option<Py<PyAny>> {
+        use abxbus::EventConcurrencyMode::*;
+        let mode = |value: &str| match value {
+            "global-serial" => GlobalSerial,
+            "parallel" => Parallel,
+            _ => BusSerial,
+        };
+        abxbus::dispatch::event_lock(event.map(mode), mode(default), || global_lock, || bus_lock)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (event, default))]
+    fn parallel_handlers(event: Option<&str>, default: &str) -> bool {
+        use abxbus::EventHandlerConcurrencyMode::*;
+        let mode = |value: &str| {
+            if value == "parallel" {
+                Parallel
+            } else {
+                Serial
+            }
+        };
+        abxbus::dispatch::parallel_handlers(event.map(mode), mode(default))
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (slow, timeout))]
     fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {
         abxbus::dispatch::should_warn(slow.unwrap_or_default(), timeout.unwrap_or_default())

@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from abxbus import _core
-from abxbus.base_event import BaseEvent, EventConcurrencyMode, EventHandlerConcurrencyMode, EventResult
+from abxbus.base_event import BaseEvent, EventResult
 
 if TYPE_CHECKING:
     from abxbus.event_bus import EventBus
@@ -109,12 +109,9 @@ class LockManager:
         - Returns the shared class lock for `'global-serial'`.
         - Returns `bus.event_bus_serial_lock` for `'bus-serial'`.
         """
-        resolved = event.event_concurrency or bus.event_concurrency
-        if resolved == EventConcurrencyMode.PARALLEL:
-            return None
-        if resolved == EventConcurrencyMode.GLOBAL_SERIAL:
-            return bus.event_global_serial_lock
-        return bus.event_bus_serial_lock
+        return _core.event_lock(
+            event.event_concurrency, bus.event_concurrency, bus.event_global_serial_lock, bus.event_bus_serial_lock
+        )
 
     def get_lock_for_event_handler(
         self,
@@ -130,8 +127,7 @@ class LockManager:
         - Returns and lazily initializes the event handler lock for `'serial'`.
         """
         del event_result  # reserved for future mode-specific rules
-        resolved = event.event_handler_concurrency or bus.event_handler_concurrency
-        if resolved == EventHandlerConcurrencyMode.PARALLEL:
+        if _core.parallel_handlers(event.event_handler_concurrency, bus.event_handler_concurrency):
             return None
         current_lock = event._get_handler_lock()  # pyright: ignore[reportPrivateUsage]
         if current_lock is None:
