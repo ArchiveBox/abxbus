@@ -14,7 +14,74 @@ use std::sync::Arc;
 #[cfg(feature = "python")]
 #[pyo3::pymodule]
 mod _core {
+    use pyo3::class::gc::{PyTraverseError, PyVisit};
     use pyo3::prelude::*;
+
+    #[pyclass]
+    #[derive(Default)]
+    struct PendingEventQueue(abxbus::dispatch::PendingEventQueue<Py<PyAny>>);
+
+    #[pymethods]
+    impl PendingEventQueue {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn append(&mut self, item: Py<PyAny>) {
+            self.0.enqueue(item, false);
+        }
+
+        fn popleft(&mut self) -> PyResult<Py<PyAny>> {
+            self.0
+                .next_event()
+                .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("empty queue"))
+        }
+
+        fn remove_item(&mut self, item: &Bound<'_, PyAny>) -> bool {
+            // Queue jumps claim a live object, not another event comparing
+            // equal after deserialization. Never invoke Python equality under
+            // the mutable queue borrow.
+            self.0.take(|queued| queued.is(item)).is_some()
+        }
+
+        fn items(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyTuple>> {
+            Ok(pyo3::types::PyTuple::new(py, self.0.iter())?.unbind())
+        }
+
+        fn __len__(&self) -> usize {
+            self.0.iter().len()
+        }
+
+        fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Py<PyAny>> {
+            let index = if index < 0 {
+                self.__len__() as isize + index
+            } else {
+                index
+            };
+            self.0
+                .get(index as usize)
+                .map(|item| item.clone_ref(py))
+                .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("queue index out of range"))
+        }
+
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            // An event can hold a reference to its own bus. Expose native
+            // references to cyclic GC just like asyncio's deque does.
+            for event in self.0.iter() {
+                visit.call(event)?;
+            }
+            Ok(())
+        }
+
+        fn __clear__(&mut self) {
+            self.clear();
+        }
+    }
 
     #[pyclass]
     #[derive(Default)]
@@ -65,7 +132,9 @@ mod _core {
     impl HandlerDispatch {
         #[new]
         fn new(parallel: bool, first: bool, count: usize) -> Self {
-            Self(abxbus::dispatch::HandlerDispatch::new(parallel, first, count))
+            Self(abxbus::dispatch::HandlerDispatch::new(
+                parallel, first, count,
+            ))
         }
 
         fn start(&self) -> i32 {

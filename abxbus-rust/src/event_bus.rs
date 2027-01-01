@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     base_event::{now_iso, BaseEvent, BaseEventData},
-    dispatch::{Dispatch, HandlerDispatch},
+    dispatch::{Dispatch, HandlerDispatch, PendingEventQueue},
     event_handler::{
         validate_optional_seconds_nonnegative, EventHandler, EventHandlerCallable,
         EventHandlerOptions,
@@ -61,7 +61,7 @@ struct TTLDeadlineEntry {
 }
 
 struct BusRuntime {
-    queue: Mutex<VecDeque<Arc<BaseEvent>>>,
+    queue: Mutex<PendingEventQueue<Arc<BaseEvent>>>,
     queue_notify: Event,
     // Completion wakes before runner bookkeeping is cleared. Keep idle
     // notifications separate so now() can await that boundary without polling.
@@ -638,7 +638,7 @@ impl EventBus {
             locks: Arc::new(LockManager::default()),
             handlers: Arc::new(Mutex::new(HashMap::new())),
             runtime: Arc::new(BusRuntime {
-                queue: Mutex::new(VecDeque::new()),
+                queue: Mutex::default(),
                 queue_notify: Event::new(),
                 idle_notify: Event::new(),
                 destroyed: Mutex::new(false),
@@ -752,7 +752,7 @@ impl EventBus {
                             drop(listener);
                             continue;
                         }
-                        let next_event = queue.pop_front();
+                        let next_event = queue.next_event();
                         if let Some(event) = &next_event {
                             let event_id = event.inner.lock().event_id.clone();
                             bus.runtime.active_event_ids.lock().insert(event_id);
@@ -803,11 +803,12 @@ impl EventBus {
         let event_id = event.inner.lock().event_id.clone();
         let removed = {
             let mut queue = self.runtime.queue.lock();
-            if let Some(index) = queue
-                .iter()
-                .position(|queued| queued.inner.lock().event_id == event_id)
+            if queue
+                .take(|queued| {
+                    Arc::ptr_eq(queued, &event) || queued.inner.lock().event_id == event_id
+                })
+                .is_some()
             {
-                queue.remove(index);
                 self.runtime
                     .active_event_ids
                     .lock()
@@ -1443,7 +1444,7 @@ impl EventBus {
         if let Some(Value::Array(raw_pending_ids)) = payload.get("pending_event_queue") {
             for event_id in raw_pending_ids.iter().filter_map(Value::as_str) {
                 if let Some(event) = bus.runtime.events.lock().get(event_id).cloned() {
-                    bus.runtime.queue.lock().push_back(event);
+                    bus.runtime.queue.lock().enqueue(event, false);
                 }
             }
         }
@@ -1787,14 +1788,7 @@ impl EventBus {
             return event;
         }
 
-        {
-            let mut queue = self.runtime.queue.lock();
-            if queue_jump {
-                queue.push_front(event.clone());
-            } else {
-                queue.push_back(event.clone());
-            }
-        }
+        self.runtime.queue.lock().enqueue(event.clone(), queue_jump);
 
         self.notify_find_waiters(event.clone());
         let event_concurrency = event
@@ -1999,12 +1993,13 @@ impl EventBus {
         let mut runloop_pause = None;
         let removed = {
             let mut queue = self.runtime.queue.lock();
-            if let Some(index) = queue
-                .iter()
-                .position(|queued| queued.inner.lock().event_id == event_id)
+            if queue
+                .take(|queued| {
+                    Arc::ptr_eq(queued, &event) || queued.inner.lock().event_id == event_id
+                })
+                .is_some()
             {
                 runloop_pause = Some(self.locks.request_runloop_pause());
-                queue.remove(index);
                 self.runtime
                     .active_event_ids
                     .lock()

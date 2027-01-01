@@ -1,5 +1,6 @@
 import { BaseEvent, validateOptionalSecondsAtLeastMinusOne, type BaseEventJSON } from './BaseEvent.js'
 import { EventHistory } from './EventHistory.js'
+import { PendingEventQueue } from './core.js'
 import { EventResult } from './EventResult.js'
 import { captureAsyncContext } from './async_context.js'
 import { _runWithSlowMonitor, _runWithTimeout } from './timing.js'
@@ -203,7 +204,17 @@ export class EventBus {
   event_history: EventHistory<BaseEvent> // map of event uuidv7 ids to processed BaseEvent objects
 
   // internal runtime state
-  pending_event_queue: BaseEvent[] // queue of events that have been emitted to the bus but not yet processed
+  private readonly queue = new PendingEventQueue<BaseEvent>()
+
+  get pending_event_queue(): BaseEvent[] {
+    return this.queue.items
+  }
+
+  set pending_event_queue(events: BaseEvent[]) {
+    if (events === this.queue.items) return
+    this.queue.clear()
+    for (const event of events) this.queue.push(event)
+  }
   in_flight_event_ids: Set<string> // set of event ids that are currently being processed by the bus
   runloop_running: boolean
   locks: LockManager
@@ -253,7 +264,6 @@ export class EventBus {
       max_history_size: options.max_history_size === undefined ? 100 : options.max_history_size,
       max_history_drop: options.max_history_drop ?? false,
     })
-    this.pending_event_queue = []
     this.in_flight_event_ids = new Set()
     this.locks = new LockManager(this)
     this.middlewares = EventBus.normalizeMiddlewares(options.middlewares)
@@ -669,7 +679,7 @@ export class EventBus {
       if (bus.event_history.get(event.event_id) !== event) {
         continue
       }
-      if (bus.in_flight_event_ids.has(event.event_id) || bus.pending_event_queue.includes(event)) {
+      if (bus.in_flight_event_ids.has(event.event_id) || bus.queue.indexOf(event) >= 0) {
         return true
       }
     }
@@ -891,7 +901,7 @@ export class EventBus {
       if (queued_original.event_id !== original_event.event_id) {
         continue
       }
-      this.pending_event_queue.splice(index, 1)
+      this.queue.remove(index)
       removed_count += 1
     }
     return removed_count
@@ -951,7 +961,7 @@ export class EventBus {
         this.find_waiters.delete(waiter)
         waiter.resolve(null)
       }
-      this.pending_event_queue.length = 0
+      this.queue.clear()
       this.in_flight_event_ids.clear()
       this.locks.clear()
       if (!clear) {
@@ -1110,7 +1120,7 @@ export class EventBus {
     }
 
     original_event.event_pending_bus_count += 1
-    this.pending_event_queue.push(original_event)
+    this.queue.push(original_event)
     if (this.locks.getLockForEvent(original_event) === null) {
       this._startParallelEventTaskFromQueue(original_event)
     } else {
@@ -1275,9 +1285,9 @@ export class EventBus {
     if (this.in_flight_event_ids.has(event.event_id)) {
       return
     }
-    const queue_index = this.pending_event_queue.indexOf(event)
+    const queue_index = this.queue.indexOf(event)
     if (queue_index >= 0) {
-      this.pending_event_queue.splice(queue_index, 1)
+      this.queue.remove(queue_index)
     } else if (event.event_status === 'completed') {
       return
     }
@@ -1351,10 +1361,9 @@ export class EventBus {
     const proxy_result = handler_result?.status === 'started' ? handler_result : undefined
     const currently_active_event_result = proxy_result ?? this.locks._getActiveHandlerResultForCurrentAsyncContext()
     if (!currently_active_event_result) {
-      const queue_index = this.pending_event_queue.indexOf(original_event)
       const event_lock = this.locks.getLockForEvent(original_event)
       const can_process_queue_head_normally =
-        queue_index === 0 &&
+        this.queue.get(0) === original_event &&
         !this.locks._isPaused() &&
         !this.in_flight_event_ids.has(original_event.event_id) &&
         !this._hasProcessedEvent(original_event) &&
@@ -1373,7 +1382,7 @@ export class EventBus {
           !this.in_flight_event_ids.has(original_event.event_id) &&
           !this._hasProcessedEvent(original_event)
         ) {
-          this.pending_event_queue.shift()
+          this.queue.remove(0)
           this.in_flight_event_ids.add(original_event.event_id)
           await this._processEvent(original_event, {
             bypass_event_locks: true,
@@ -1470,9 +1479,9 @@ export class EventBus {
         }
 
         for (const bus of ordered) {
-          const index = bus.pending_event_queue.indexOf(event)
+          const index = bus.queue.indexOf(event)
           if (index >= 0) {
-            bus.pending_event_queue.splice(index, 1)
+            bus.queue.remove(index)
           }
           if (bus._hasProcessedEvent(event)) {
             continue
@@ -1510,19 +1519,19 @@ export class EventBus {
 
   private async _runloop(): Promise<void> {
     for (;;) {
-      while (this.pending_event_queue.length > 0) {
+      while (this.queue.length > 0) {
         await Promise.resolve()
         if (this.locks._isPaused()) {
           await this.locks._waitUntilRunloopResumed()
           continue
         }
-        const next_event = this.pending_event_queue[0]
+        const next_event = this.queue.get(0)
         if (!next_event) {
           continue
         }
         const original_event = next_event._event_original ?? next_event
         if (this._hasProcessedEvent(original_event)) {
-          this.pending_event_queue.shift()
+          this.queue.remove(0)
           this._settleSkippedHandlerExecution(original_event, 1)
           continue
         }
@@ -1535,7 +1544,7 @@ export class EventBus {
         // Queue head may have changed while waiting for the lock
         // (e.g. now() processing the head immediately). Revalidate
         // before mutating the queue to avoid removing the wrong event.
-        const current_head = this.pending_event_queue[0]
+        const current_head = this.queue.get(0)
         const current_head_original = current_head?._event_original ?? current_head
         if (current_head_original !== original_event) {
           if (pre_acquired_lock) {
@@ -1543,7 +1552,7 @@ export class EventBus {
           }
           continue
         }
-        this.pending_event_queue.shift()
+        this.queue.remove(0)
         if (this.in_flight_event_ids.has(original_event.event_id)) {
           if (pre_acquired_lock) {
             pre_acquired_lock.release()

@@ -4,6 +4,13 @@ import { wasm } from './dispatch_wasm.js'
 // does not depend on I/O. Only Rust may read or mutate the module memory.
 const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
+  abxbus_queue_new: () => number
+  abxbus_queue_free: (id: number) => void
+  abxbus_queue_clear: (id: number) => void
+  abxbus_queue_len: (id: number) => number
+  abxbus_queue_push: (id: number, event: number) => void
+  abxbus_queue_get: (id: number, index: number) => number
+  abxbus_queue_remove: (id: number, index: number) => number
   abxbus_pauses_new: () => number
   abxbus_pauses_free: (id: number) => void
   abxbus_pauses_clear: (id: number) => void
@@ -19,4 +26,97 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_lock_acquire: (id: number, size: number, waiter: number) => number
   abxbus_lock_release: (id: number) => number
   abxbus_lock_in_use: (id: number) => number
+}
+
+const queueHandles = new FinalizationRegistry<number>((id) => core.abxbus_queue_free(id))
+
+// The public queue is a mutable Array. Expose indices directly from Rust
+// rather than synchronizing a second JavaScript array after each queue jump.
+export class PendingEventQueue<T extends object> {
+  private readonly id = core.abxbus_queue_new()
+  private next = 0
+  private readonly refs = new Map<number, T>()
+  readonly items: T[]
+
+  constructor() {
+    queueHandles.register(this, this.id)
+    const index = (key: PropertyKey) => (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) ? Number(key) : -1)
+    this.items = new Proxy<T[]>([], {
+      get: (target, key, receiver) => {
+        if (key === 'length') return this.length
+        const i = index(key)
+        return i >= 0 ? this.get(i) : Reflect.get(target, key, receiver)
+      },
+      has: (target, key) => {
+        const i = index(key)
+        return i >= 0 ? this.get(i) !== undefined : Reflect.has(target, key)
+      },
+      set: (target, key, value) => {
+        if (key === 'length') {
+          const length = Number(value)
+          if (length !== length >>> 0) throw new RangeError('Invalid array length')
+          if (!length) this.clear()
+          while (this.length > length) this.remove(this.length - 1)
+          while (this.length < length) core.abxbus_queue_push(this.id, this.token())
+          return true
+        }
+        const i = index(key)
+        if (i < 0) return Reflect.set(target, key, value)
+        while (this.length <= i) core.abxbus_queue_push(this.id, this.token())
+        this.refs.set(core.abxbus_queue_get(this.id, i), value)
+        return true
+      },
+      deleteProperty: (target, key) => {
+        const i = index(key)
+        if (i < 0) return Reflect.deleteProperty(target, key)
+        this.refs.delete(core.abxbus_queue_get(this.id, i))
+        return true
+      },
+      ownKeys: (target) => [...Array.from({ length: this.length }, (_, i) => String(i)), ...Reflect.ownKeys(target)],
+      getOwnPropertyDescriptor: (target, key) => {
+        if (key === 'length') return { ...Reflect.getOwnPropertyDescriptor(target, key), value: this.length }
+        const i = index(key)
+        if (i < 0) return Reflect.getOwnPropertyDescriptor(target, key)
+        const value = this.get(i)
+        return value === undefined ? undefined : { value, enumerable: true, writable: true, configurable: true }
+      },
+    })
+  }
+
+  private token(): number {
+    do {
+      this.next = (this.next + 1) | 0
+    } while (!this.next || this.refs.has(this.next))
+    return this.next
+  }
+
+  get length(): number {
+    return core.abxbus_queue_len(this.id)
+  }
+
+  get(index: number): T | undefined {
+    return this.refs.get(core.abxbus_queue_get(this.id, index))
+  }
+
+  indexOf(event: T): number {
+    for (let index = 0, length = this.length; index < length; index++) {
+      if (this.get(index) === event) return index
+    }
+    return -1
+  }
+
+  push(event: T): void {
+    const token = this.token()
+    this.refs.set(token, event)
+    core.abxbus_queue_push(this.id, token)
+  }
+
+  remove(index: number): void {
+    this.refs.delete(core.abxbus_queue_remove(this.id, index))
+  }
+
+  clear(): void {
+    core.abxbus_queue_clear(this.id)
+    this.refs.clear()
+  }
 }

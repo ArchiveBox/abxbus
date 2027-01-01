@@ -3,25 +3,30 @@ package abxbus
 import (
 	"context"
 	_ "embed"
+	"runtime"
 	"sync"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 )
 
-// The Rust module has no host imports. Each dispatch gets a distinct
-// stack because wazero functions cannot be called concurrently.
+// The Rust module has no host imports. Bind its exports at instantiation:
+// ExportedFunction constructs a new WASM call stack on every lookup.
 //
 //go:embed dispatch.wasm
 var dispatchWasm []byte
 
-var dispatchModule = func() api.Module {
+var dispatchModule = func() map[string]api.Function {
 	ctx := context.Background()
 	module, err := wazero.NewRuntime(ctx).Instantiate(ctx, dispatchWasm)
 	if err != nil {
 		panic(err)
 	}
-	return module
+	exports := make(map[string]api.Function)
+	for name := range module.ExportedFunctionDefinitions() {
+		exports[name] = module.ExportedFunction(name)
+	}
+	return exports
 }()
 
 // wasm32 has a single linear memory. Only hold this across synchronous
@@ -30,20 +35,113 @@ var dispatchModule = func() api.Module {
 var wasmMemory sync.Mutex
 
 func lockCall(name string, args ...uint64) uint64 {
-	values, err := dispatchModule.ExportedFunction(name).Call(context.Background(), args...)
-	if err != nil {
+	var stack [3]uint64
+	copy(stack[:], args)
+	if err := dispatchModule[name].CallWithStack(context.Background(), stack[:]); err != nil {
 		panic(err)
 	}
-	if len(values) == 0 {
-		return 0
-	}
-	return values[0]
+	return stack[0]
 }
 
 func freeLock(id uint64) {
 	wasmMemory.Lock()
 	lockCall("abxbus_lock_free", id)
 	wasmMemory.Unlock()
+}
+
+// Go references cannot be placed in WASM memory. Only Rust stores the
+// ordering; the bus mutex already protects the lifetime of these references.
+type pendingEventQueue struct {
+	id     uint64
+	next   uint32
+	events map[uint32]*BaseEvent
+}
+
+func newPendingEventQueue() *pendingEventQueue {
+	wasmMemory.Lock()
+	id := lockCall("abxbus_queue_new")
+	wasmMemory.Unlock()
+	q := &pendingEventQueue{id: id, events: make(map[uint32]*BaseEvent)}
+	runtime.AddCleanup(q, func(id uint64) {
+		wasmMemory.Lock()
+		lockCall("abxbus_queue_free", id)
+		wasmMemory.Unlock()
+	}, id)
+	return q
+}
+
+func (q *pendingEventQueue) push(event *BaseEvent) {
+	q.next++
+	for q.next == 0 || q.events[q.next] != nil {
+		q.next++
+	}
+	wasmMemory.Lock()
+	lockCall("abxbus_queue_push", q.id, uint64(q.next))
+	wasmMemory.Unlock()
+	q.events[q.next] = event
+}
+
+func (q *pendingEventQueue) pop() *BaseEvent {
+	wasmMemory.Lock()
+	token := uint32(lockCall("abxbus_queue_remove", q.id, 0))
+	wasmMemory.Unlock()
+	event := q.events[token]
+	delete(q.events, token)
+	return event
+}
+
+func (q *pendingEventQueue) remove(event *BaseEvent, byID, all bool) bool {
+	// A restored queue may contain the same event more than once. Only in
+	// that case must we ask Rust which matching handle is first.
+	var match uint32
+	for token, queued := range q.events {
+		if queued != event && (!byID || queued.EventID != event.EventID) {
+			continue
+		}
+		if all {
+			wasmMemory.Lock()
+			lockCall("abxbus_queue_take", q.id, uint64(token))
+			wasmMemory.Unlock()
+			delete(q.events, token)
+		} else if match != 0 {
+			wasmMemory.Lock()
+			defer wasmMemory.Unlock()
+			for i := 0; i < len(q.events); i++ {
+				t := uint32(lockCall("abxbus_queue_get", q.id, uint64(i)))
+				if q.events[t] == event || (byID && q.events[t].EventID == event.EventID) {
+					lockCall("abxbus_queue_remove", q.id, uint64(i))
+					delete(q.events, t)
+					return true
+				}
+			}
+		}
+		match = token
+	}
+	if !all && match != 0 {
+		wasmMemory.Lock()
+		lockCall("abxbus_queue_take", q.id, uint64(match))
+		wasmMemory.Unlock()
+		delete(q.events, match)
+	}
+	return match != 0
+}
+
+func (q *pendingEventQueue) ids() []string {
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	ids := make([]string, len(q.events))
+	for i := range ids {
+		token := uint32(lockCall("abxbus_queue_get", q.id, uint64(i)))
+		ids[i] = q.events[token].EventID
+	}
+	return ids
+}
+
+func (q *pendingEventQueue) clear() {
+	wasmMemory.Lock()
+	lockCall("abxbus_queue_clear", q.id)
+	wasmMemory.Unlock()
+	clear(q.events)
 }
 
 const (

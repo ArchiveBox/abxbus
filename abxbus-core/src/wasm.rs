@@ -4,13 +4,14 @@
 #[path = "../../abxbus-rust/src/dispatch.rs"]
 mod dispatch;
 
-use dispatch::{AsyncLockState, HandlerDispatch, RunloopPauses};
+use dispatch::{AsyncLockState, HandlerDispatch, PendingEventQueue, RunloopPauses};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 // A WASM instance runs on one thread at a time. Integer handles avoid
 // exposing Rust pointers to the host or allowing duplicate frees.
 thread_local! {
+    static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static PAUSES: RefCell<(u32, BTreeMap<u32, RunloopPauses>)> = const { RefCell::new((0, BTreeMap::new())) };
     static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
     static LOCKS: RefCell<(u32,BTreeMap<u32, AsyncLockState<u32>>)> = const { RefCell::new((0,BTreeMap::new())) };
@@ -24,6 +25,67 @@ fn insert<T>((next, entries): &mut (u32, BTreeMap<u32, T>), value: T) -> u32 {
             return *next;
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_new() -> u32 {
+    QUEUES.with_borrow_mut(|entries| insert(entries, PendingEventQueue::default()))
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_free(id: u32) {
+    QUEUES.with_borrow_mut(|(_, entries)| {
+        entries.remove(&id);
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_clear(id: u32) {
+    QUEUES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().clear());
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_len(id: u32) -> u32 {
+    QUEUES.with_borrow(|(_, entries)| entries[&id].iter().len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_push(id: u32, event: u32) {
+    QUEUES.with_borrow_mut(|(_, entries)| entries.get_mut(&id).unwrap().enqueue(event, false));
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_get(id: u32, index: u32) -> u32 {
+    QUEUES.with_borrow(|(_, entries)| {
+        entries[&id]
+            .get(index as usize)
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_remove(id: u32, index: u32) -> u32 {
+    QUEUES.with_borrow_mut(|(_, entries)| {
+        let queue = entries.get_mut(&id).unwrap();
+        if index == 0 {
+            queue.next_event()
+        } else {
+            queue.remove(index as usize)
+        }
+        .unwrap_or_default()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_take(id: u32, event: u32) -> u32 {
+    QUEUES.with_borrow_mut(|(_, entries)| {
+        entries
+            .get_mut(&id)
+            .unwrap()
+            .take(|e| *e == event)
+            .unwrap_or_default()
+    })
 }
 
 #[no_mangle]

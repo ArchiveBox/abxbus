@@ -4,6 +4,56 @@
 
 use std::collections::{HashSet, VecDeque};
 
+// Native callers store the actual event reference. WASM callers supply an
+// opaque reference into their runtime's object table. Only this queue has
+// ordering information; a queue jump consumes the same entry as a normal pop.
+pub struct PendingEventQueue<T>(VecDeque<T>);
+
+impl<T> Default for PendingEventQueue<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> PendingEventQueue<T> {
+    pub fn enqueue(&mut self, event: T, immediate: bool) {
+        if immediate {
+            self.0.push_front(event);
+        } else {
+            self.0.push_back(event);
+        }
+    }
+
+    pub fn next_event(&mut self) -> Option<T> {
+        self.0.pop_front()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.0.get(index)
+    }
+
+    pub fn remove(&mut self, index: usize) -> Option<T> {
+        self.0.remove(index)
+    }
+
+    pub fn take(&mut self, matches: impl FnMut(&T) -> bool) -> Option<T> {
+        let index = self.0.iter().position(matches)?;
+        self.0.remove(index)
+    }
+
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 // A pause may outlive the bus being cleared. A counter alone would let a
 // stale release consume a new pause, or a repeated release resume early.
 #[derive(Default)]

@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar, cast
 
+from abxbus import _core
+
 # Define generic type variables for return type and parameters
 R = TypeVar('R')
 P = ParamSpec('P')
@@ -126,20 +128,22 @@ class CleanShutdownQueue(asyncio.Queue[QueueEntryType]):
     """asyncio.Queue subclass that handles shutdown cleanly without warnings."""
 
     _is_shutdown: bool = False
-    _queue: deque[QueueEntryType]
+    _queue: _core.PendingEventQueue[QueueEntryType]
     _getters: deque[asyncio.Future[QueueEntryType]]
     _putters: deque[asyncio.Future[QueueEntryType]]
 
+    def _init(self, maxsize: int) -> None:
+        # asyncio manages native Future wakeups and unfinished-task accounting;
+        # both get_nowait and queue jumps consume the same Rust queue.
+        self._queue = _core.PendingEventQueue()
+
     def iter_items(self) -> tuple[QueueEntryType, ...]:
         """Return a snapshot of queued items in FIFO order."""
-        return tuple(self._queue)
+        return self._queue.items()
 
     def remove_item(self, item: QueueEntryType) -> bool:
         """Remove one matching queued item if present."""
-        if item not in self._queue:
-            return False
-        self._queue.remove(item)
-        return True
+        return self._queue.remove_item(item)
 
     def shutdown(self, immediate: bool = True):
         """Shutdown the queue and clean up all pending futures."""

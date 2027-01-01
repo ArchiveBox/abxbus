@@ -125,8 +125,10 @@ def _check_system_overload() -> tuple[bool, str]:
 
     assert psutil is not None
     try:
-        # Get system stats
-        cpu_percent = psutil.cpu_percent(interval=0.1)
+        # This runs on the event loop before the attempt starts. A blocking
+        # sample can consume the entire parent event deadline. Use the CPU
+        # delta since the previous check instead.
+        cpu_percent = psutil.cpu_percent(interval=None)
         memory = psutil.virtual_memory()
 
         # Check thresholds

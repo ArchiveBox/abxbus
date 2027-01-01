@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -136,7 +135,7 @@ type EventBus struct {
 	handlers          map[string]*EventHandler
 	handlersByKey     map[string][]string
 	EventHistory      *EventHistory
-	pendingEventQueue []*BaseEvent
+	pendingEventQueue *pendingEventQueue
 	inFlightEventIDs  map[string]bool
 	runloopRunning    bool
 	locks             *LockManager
@@ -236,7 +235,7 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		handlers:                    map[string]*EventHandler{},
 		handlersByKey:               map[string][]string{},
 		EventHistory:                NewEventHistory(max_history_size, options.MaxHistoryDrop),
-		pendingEventQueue:           []*BaseEvent{},
+		pendingEventQueue:           newPendingEventQueue(),
 		inFlightEventIDs:            map[string]bool{},
 		findWaiters:                 []*findWaiter{},
 		middlewares:                 append([]EventBusMiddleware{}, options.Middlewares...),
@@ -639,7 +638,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		settleSkippedHandlerExecution(original_event, 1)
 		return original_event
 	}
-	b.pendingEventQueue = append(b.pendingEventQueue, original_event)
+	b.pendingEventQueue.push(original_event)
 	b.mu.Unlock()
 	b.trimEventHistory(true)
 	b.notifyEventChange(original_event, "pending")
@@ -978,14 +977,7 @@ func (b *EventBus) startParallelEventTaskFromQueue(event *BaseEvent) {
 		b.mu.Unlock()
 		return
 	}
-	removed := false
-	for i, queued := range b.pendingEventQueue {
-		if queued.EventID == event.EventID {
-			b.pendingEventQueue = slices.Delete(b.pendingEventQueue, i, i+1)
-			removed = true
-			break
-		}
-	}
+	removed := b.pendingEventQueue.remove(event, true, false)
 	if !removed && event.shouldSkipHandlerExecution() {
 		b.mu.Unlock()
 		return
@@ -1191,7 +1183,7 @@ func eventQueuedOrInFlightAcrossBuses(event *BaseEvent) bool {
 			bus.mu.Unlock()
 			return true
 		}
-		for _, queued := range bus.pendingEventQueue {
+		for _, queued := range bus.pendingEventQueue.events {
 			if queued.EventID == event.EventID {
 				bus.mu.Unlock()
 				return true
@@ -1639,14 +1631,7 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 func (b *EventBus) processEventImmediately(ctx context.Context, event *BaseEvent, handler_result *EventResult) (*BaseEvent, error) {
 	original_event := event
 	b.mu.Lock()
-	removed := false
-	for i, queued := range b.pendingEventQueue {
-		if queued == original_event {
-			b.pendingEventQueue = slices.Delete(b.pendingEventQueue, i, i+1)
-			removed = true
-			break
-		}
-	}
+	removed := b.pendingEventQueue.remove(original_event, false, false)
 	if b.inFlightEventIDs[original_event.EventID] {
 		b.mu.Unlock()
 		if _, err := original_event.waitWithContext(ctx); err != nil {
@@ -1738,11 +1723,7 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			busEventLock := bus.locks.getLockForEvent(originalEvent)
 			bypassEventLocks := activeHandlerResult != nil && (bus == b || (initiatingLock != nil && busEventLock == initiatingLock))
 			bus.mu.Lock()
-			for i := len(bus.pendingEventQueue) - 1; i >= 0; i-- {
-				if bus.pendingEventQueue[i].EventID == originalEvent.EventID {
-					bus.pendingEventQueue = slices.Delete(bus.pendingEventQueue, i, i+1)
-				}
-			}
+			bus.pendingEventQueue.remove(originalEvent, true, true)
 			alreadyInFlight := bus.inFlightEventIDs[originalEvent.EventID]
 			canQueueJumpInFlight := alreadyInFlight &&
 				activeHandlerResult != nil &&
@@ -1810,20 +1791,17 @@ func (b *EventBus) runloop(ctx context.Context) {
 			_ = b.locks.waitUntilRunloopResumed(ctx)
 		}
 		b.mu.Lock()
-		if len(b.pendingEventQueue) == 0 {
+		if len(b.pendingEventQueue.events) == 0 {
 			b.runloopRunning = false
 			b.mu.Unlock()
 			b.locks.notifyIdleListeners()
 			return
 		}
-		next_event := b.pendingEventQueue[0]
-		b.pendingEventQueue[0] = nil
-		b.pendingEventQueue = b.pendingEventQueue[1:]
 		if b.locks.isPaused() {
-			b.pendingEventQueue = append([]*BaseEvent{next_event}, b.pendingEventQueue...)
 			b.mu.Unlock()
 			continue
 		}
+		next_event := b.pendingEventQueue.pop()
 		if b.inFlightEventIDs[next_event.EventID] {
 			b.mu.Unlock()
 			continue
@@ -1881,7 +1859,7 @@ func (b *EventBus) IsIdle() bool {
 func (b *EventBus) IsIdleAndQueueEmpty() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.pendingEventQueue) == 0 && len(b.inFlightEventIDs) == 0 && b.IsIdle() && !b.runloopRunning
+	return len(b.pendingEventQueue.events) == 0 && len(b.inFlightEventIDs) == 0 && b.IsIdle() && !b.runloopRunning
 }
 
 func (b *EventBus) ToJSON() ([]byte, error) {
@@ -1971,10 +1949,7 @@ func (b *EventBus) ToJSON() ([]byte, error) {
 		return nil, err
 	}
 
-	pending := make([]string, 0, len(b.pendingEventQueue))
-	for _, event := range b.pendingEventQueue {
-		pending = append(pending, event.EventID)
-	}
+	pending := b.pendingEventQueue.ids()
 	return marshalOrderedObject([]jsonObjectEntry{
 		{key: "id", value: b.ID},
 		{key: "name", value: b.Name},
@@ -2119,10 +2094,10 @@ func EventBusFromJSON(data []byte) (*EventBus, error) {
 			}
 		}
 	}
-	bus.pendingEventQueue = []*BaseEvent{}
+	bus.pendingEventQueue.clear()
 	for _, event_id := range parsed.PendingEventQueue {
 		if event := bus.EventHistory.GetEvent(event_id); event != nil {
-			bus.pendingEventQueue = append(bus.pendingEventQueue, event)
+			bus.pendingEventQueue.push(event)
 		}
 	}
 	return bus, nil
@@ -2542,7 +2517,7 @@ func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 		b.ttlDeadlineQueue = []ttlDeadlineEntry{}
 		b.ttlDeadlinesByID = map[string]float64{}
 	}
-	b.pendingEventQueue = []*BaseEvent{}
+	b.pendingEventQueue.clear()
 	b.inFlightEventIDs = map[string]bool{}
 	b.runloopRunning = false
 	b.mu.Unlock()
