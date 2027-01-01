@@ -4,6 +4,7 @@ import contextvars
 import inspect
 import json
 import logging
+import os
 import warnings
 import weakref
 from collections import defaultdict
@@ -20,6 +21,7 @@ from uuid_extensions import uuid7str
 uuid7str: Callable[[], str] = uuid7str
 
 from abxbus import _core
+from abxbus._session import Session
 from abxbus.base_event import (
     ABXBUS_LOGGING_LEVEL,
     BaseEvent,
@@ -374,6 +376,8 @@ class EventBus:
         self._pending_handler_changes = []
         self.find_waiters = set()
         self._destroyed = False
+        path = os.environ.get('ABXBUS_CORE_SOCKET') if name else None
+        self._session = Session(path, self, id) if path else None
 
         # Register this instance
         type(self).all_instances.add(self)
@@ -1165,6 +1169,8 @@ class EventBus:
             handler_result_ttl=handler_result_ttl,
         )
         assert handler_entry.id is not None
+        if self._session is not None:
+            self._session.register(handler_entry, event_pattern)
         self.handlers[handler_entry.id] = handler_entry
         self.handlers_by_key[event_key].append(handler_entry.id)
         if logger.isEnabledFor(logging.DEBUG):
@@ -1226,6 +1232,8 @@ class EventBus:
                 should_remove = True
 
             if should_remove:
+                if self._session is not None:
+                    self._session.unregister(handler_id)
                 self.handlers.pop(handler_id, None)
                 self._remove_indexed_handler(event_key, handler_id)
                 self._notify_handler_change(entry, registered=False)
@@ -1261,6 +1269,10 @@ class EventBus:
         self._validate_event_execution_timeout_fields(event)
 
         if current_handler_context_is_stale():
+            return event
+
+        if self._session is not None:
+            self._session.emit(event)
             return event
 
         # Capture emit-time context for propagation to handlers (GitHub issue #20)
@@ -1551,6 +1563,33 @@ class EventBus:
         additional ``limit`` argument to cap the number of results.
         """
         self._raise_if_destroyed()
+        if self._session is not None:
+            self._session.start()
+            if limit is not None and limit <= 0:
+                return []
+            window = past.total_seconds() if isinstance(past, timedelta) else past
+            reply = await self._session.submit(
+                'filter',
+                bus_id=self.id,
+                event_pattern=EventHistory.normalize_event_pattern(event_type),
+                past=past is not False,
+                past_window=None if window is None or isinstance(window, bool) else max(0.0, window),
+                future=future if future is None or isinstance(future, bool) else max(0.0, future),
+                child_of=child_of.event_id if child_of is not None else None,
+                where_filter=event_fields,
+                # A Python predicate must run on the typed object, before
+                # applying the caller's result limit.
+                limit=limit if where is None else None,
+            )
+            model = BaseEvent[Any] if isinstance(event_type, str) else event_type
+            matches: list[BaseEvent[Any]] = []
+            for record in reply['events']:
+                matched = model.model_validate(record)
+                if where is None or where(matched):
+                    matches.append(matched)
+                    if limit is not None and len(matches) >= limit:
+                        break
+            return matches
         return await self.event_history.filter(
             event_type,
             where=where,
@@ -1705,6 +1744,8 @@ class EventBus:
         # Signal shutdown
         self._is_running = False
         self._destroyed = True
+        if self._session is not None:
+            await self._session.close()
 
         # Shutdown the queue to unblock any pending get() operations
         if self.pending_event_queue:
@@ -1785,6 +1826,12 @@ class EventBus:
     async def wait_until_idle(self, timeout: float | None = None) -> None:
         """Wait until the event bus is idle (no events being processed and all handlers completed)"""
 
+        if self._session is not None:
+            self._session.start()
+            reply = await self._session.submit('wait_bus_idle', bus_id=self.id, timeout=timeout)
+            if not reply['idle']:
+                raise TimeoutError(f'Timed out waiting for {self} to become idle')
+            return
         self._start()
         assert self._on_idle and self.pending_event_queue, 'EventBus._start() must be called before wait_until_idle() is reached'
 
@@ -2454,6 +2501,10 @@ class EventBus:
         current_handler_token = EventBus.current_handler_id_context.set(handler_id)
         current_eventbus_token = EventBus.current_eventbus_context.set(self)
         try:
+            if self._session is not None:
+                # The shared Rust runner owns this invocation's lock.
+                yield
+                return
             with self.locks._run_with_handler_dispatch_context(self, event):  # pyright: ignore[reportPrivateUsage]
                 yield
         finally:

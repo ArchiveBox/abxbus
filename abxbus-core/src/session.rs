@@ -536,7 +536,7 @@ impl<S: EventStore + 'static> Session<S> {
                 child_of,
                 where_filter,
             } => {
-                future.map(duration).transpose()?;
+                let future = crate::protocol::FutureWait::timeout(future)?;
                 let event = self
                     .bus(&bus_id)?
                     .find_with_options(
@@ -565,7 +565,7 @@ impl<S: EventStore + 'static> Session<S> {
                 where_filter,
                 limit,
             } => {
-                future.map(duration).transpose()?;
+                let future = crate::protocol::FutureWait::timeout(future)?;
                 let events = self
                     .bus(&bus_id)?
                     .filter_with_options(

@@ -17,6 +17,67 @@ mod _core {
     use pyo3::class::gc::{PyTraverseError, PyVisit};
     use pyo3::prelude::*;
 
+    #[cfg(feature = "tachyon")]
+    #[pyclass(frozen)]
+    struct TachyonTransport(crate::tachyon::TachyonTransport);
+
+    #[cfg(feature = "tachyon")]
+    #[pymethods]
+    impl TachyonTransport {
+        #[new]
+        fn new(py: Python<'_>, path: String) -> PyResult<Self> {
+            py.detach(|| crate::tachyon::TachyonTransport::connect(path.as_ref()))
+                .map(Self)
+                .map_err(Into::into)
+        }
+
+        fn request(&self, py: Python<'_>, request: &[u8]) -> PyResult<Vec<u8>> {
+            use crate::Transport;
+            let operation = serde_json::from_slice(request)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            py.detach(|| {
+                self.0
+                    .request(operation)
+                    .and_then(|reply| serde_json::to_vec(&reply).map_err(|e| e.to_string()))
+            })
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        }
+
+        fn request_async(
+            &self,
+            py: Python<'_>,
+            request: &[u8],
+            callback: Py<PyAny>,
+        ) -> PyResult<()> {
+            use pyo3::exceptions::PyValueError;
+            static POOL: std::sync::OnceLock<futures::executor::ThreadPool> =
+                std::sync::OnceLock::new();
+            let operation = serde_json::from_slice(request)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            // Submit before returning so the next sync operation cannot
+            // overtake this one. Never occupy a Python executor thread per
+            // wait: a full executor would deadlock on nested handler calls.
+            let reply = py.detach(|| self.0.request_async(operation));
+            let pool =
+                POOL.get_or_init(|| futures::executor::ThreadPool::new().expect("reply pool"));
+            pool.spawn_ok(async move {
+                let value = reply
+                    .await
+                    .and_then(|reply| serde_json::to_vec(&reply).map_err(|e| e.to_string()));
+                let _ = Python::try_attach(|py| {
+                    let args = match value {
+                        Ok(bytes) => (Some(bytes), None),
+                        Err(error) => (None, Some(error)),
+                    };
+                    if let Err(error) = callback.call1(py, args) {
+                        error.write_unraisable(py, Some(callback.bind(py)));
+                    }
+                });
+            });
+            Ok(())
+        }
+    }
+
     #[pyfunction]
     #[pyo3(signature = (slow, timeout))]
     fn should_warn(slow: Option<f64>, timeout: Option<f64>) -> bool {

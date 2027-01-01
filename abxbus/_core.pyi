@@ -1,7 +1,13 @@
 import asyncio
+from collections.abc import Callable
 from typing import Generic, TypeVar
 
 T = TypeVar('T')
+
+class TachyonTransport:
+    def __init__(self, path: str) -> None: ...
+    def request(self, request: bytes) -> bytes: ...
+    def request_async(self, request: bytes, callback: Callable[[bytes | None, str | None], None]) -> None: ...
 
 def should_warn(slow: float | None, timeout: float | None) -> bool: ...
 

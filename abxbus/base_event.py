@@ -48,6 +48,7 @@ from abxbus.jsonschema import (
 )
 
 if TYPE_CHECKING:
+    from abxbus._session import Session
     from abxbus.event_bus import EventBus
     from abxbus.lock_manager import ReentrantLock
 
@@ -893,6 +894,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     # Dispatch-time context for ContextVar propagation to handlers
     # Captured when emit() is called, used when executing handlers via ctx.run()
     _event_dispatch_context: contextvars.Context | None = PrivateAttr(default=None)
+    _session: 'Session | None' = PrivateAttr(default=None)
+    _completion_task: asyncio.Task[None] | None = PrivateAttr(default=None)
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -1220,6 +1223,9 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         if self._is_unattached_pending_event():
             raise RuntimeError('event has no bus attached')
         if self.event_status != EventStatus.COMPLETED and not self._event_is_complete_flag:
+            if self._session is not None:
+                await self._session.wait(self, True, timeout, first_result)
+                return self
             self._mark_blocks_parent_completion_if_awaited_from_emitting_handler()
             processing_task = asyncio.create_task(self._process_self_on_all_buses())
             if first_result:
@@ -1261,6 +1267,15 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         if self._is_unattached_pending_event():
             raise RuntimeError('event has no bus attached')
         if self.event_status == EventStatus.COMPLETED or self._event_is_complete_flag:
+            return self
+        if self._session is not None and first_result:
+            await self._session.wait(self, False, timeout, first_result)
+            return self
+        if self._completion_task is not None:
+            # Multiple callers await the same delivery. A timeout belongs
+            # to the caller; a broken connection must reach every waiter.
+            async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
+                await asyncio.shield(self._completion_task)
             return self
         if first_result:
             await self._wait_for_first_included_result_or_completion(
@@ -1892,6 +1907,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         self._event_results_changed_signal = None
         self._lock_for_event_handler = None
         self._event_dispatch_context = None
+        self._session = None
+        self._completion_task = None
         try:
             asyncio.get_running_loop()
             self._event_completed_signal = asyncio.Event()

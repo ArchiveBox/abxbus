@@ -90,7 +90,7 @@ cache-keys = [
 module-name = "abxbus._core"
 manifest-path = "abxbus-core/Cargo.toml"
 python-source = "."
-features = ["python"]
+features = ["python", "tachyon"]
 bindings = "pyo3"
 
 [tool.codespell]

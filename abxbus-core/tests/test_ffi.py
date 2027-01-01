@@ -10,6 +10,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pytest
+
+from abxbus import EventBus
 from abxbus.lock_manager import ReentrantLock
 from tests.test_cross_runtime_roundtrip import PyTsIntResultEvent
 
@@ -104,11 +107,24 @@ def process(*args, **kwargs):
                 child.kill()
 
 
-def test_python_typescript_go_tachyon():
+def shared_bus(path: Path, name: str) -> EventBus:
+    previous = os.environ.get('ABXBUS_CORE_SOCKET')
+    os.environ['ABXBUS_CORE_SOCKET'] = str(path)
+    try:
+        return EventBus(name)
+    finally:
+        if previous is None:
+            del os.environ['ABXBUS_CORE_SOCKET']
+        else:
+            os.environ['ABXBUS_CORE_SOCKET'] = previous
+
+
+async def test_python_typescript_go_tachyon():
     with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         path = Path(tmp) / 'abxbus'
         go = Path(tmp) / 'handler'
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             ['go', 'build', '-o', go, ROOT / 'abxbus-core/tests/handler.go'],
             cwd=ROOT / 'abxbus-go',
             env={**os.environ, 'CGO_LDFLAGS': f'-L{TARGET} -Wl,-rpath,{TARGET} -labxbus_core'},
@@ -118,6 +134,8 @@ def test_python_typescript_go_tachyon():
         assert 'listening' in daemon.stdout.readline()
         emit = stack.enter_context(connect(path))
         bus = emit('register_bus', name='CrossRuntime')
+        emitter = shared_bus(path, 'CrossRuntime')
+        assert emitter.id == bus['bus_id']
         ts = stack.enter_context(
             process(
                 'node',
@@ -138,12 +156,119 @@ def test_python_typescript_go_tachyon():
         for child in (ts, worker):
             assert child.stdout.readline().strip() == bus['bus_id']
         event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency='parallel')
-        emitted = emit('emit_event', bus_id=bus['bus_id'], event=event.model_dump(mode='json'))
-        assert emitted['event_id'] == event.event_id
+        completed = await emitter.emit(event).wait(timeout=10)
+        assert completed is event
+        assert sorted(await completed.event_results_list()) == [8, 14]
         response = emit('wait_event_completed', event_id=event.event_id, options={'timeout': 10})
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert completed.event_id == event.event_id
-        assert sorted(asyncio.run(completed.event_results_list())) == [8, 14]
+        assert sorted(await completed.event_results_list()) == [8, 14]
         assert sorted(emit('event_results_list', event_id=event.event_id)['results']) == [8, 14]
+        await emitter.destroy()
         for child in (ts, worker):
             assert child.wait(timeout=10) == 0
+
+
+async def test_shared_event_bus():
+    with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
+        path = Path(tmp) / 'abxbus'
+        daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert 'listening' in daemon.stdout.readline()
+        peer = stack.enter_context(connect(path))
+        bus_id = peer('register_bus', name='Shared')['bus_id']
+        bus = shared_bus(path, 'Shared')
+
+        async def increment(event: PyTsIntResultEvent) -> int:
+            assert isinstance(event, PyTsIntResultEvent)
+            assert event.bus is bus
+            return event.value + 1
+
+        try:
+            assert bus.id == bus_id
+            handler = bus.on(PyTsIntResultEvent, increment)
+            event = bus.emit(PyTsIntResultEvent(value=7, label='parent'))
+            assert await event.now(timeout=5) is event
+            assert await event.event_result() == 8
+            assert peer('event_results_list', event_id=event.event_id)['results'] == [8]
+            other = PyTsIntResultEvent(value=10, label='child')
+            peer('emit_event', bus_id=bus_id, event=other.model_dump(mode='json'))
+            reply = await asyncio.to_thread(peer, 'wait_event_completed', event_id=other.event_id, options={'timeout': 5})
+            assert await PyTsIntResultEvent.model_validate(reply['event']).event_result() == 11
+            found = await bus.find(PyTsIntResultEvent, label='child')
+            assert isinstance(found, PyTsIntResultEvent)
+            assert found.event_id == other.event_id
+            assert await found.event_result() == 11
+            assert [item.value for item in await bus.filter(PyTsIntResultEvent)] == [10, 7]
+            bus.off(PyTsIntResultEvent, handler)
+            empty = await bus.emit(PyTsIntResultEvent(value=4, label='parent')).wait(timeout=5)
+            assert await empty.event_results_list() == []
+            release = asyncio.Event()
+            finished = asyncio.Event()
+
+            async def slow(event: PyTsIntResultEvent) -> int:
+                await release.wait()
+                finished.set()
+                return event.value * 2
+
+            bus.on(PyTsIntResultEvent, increment)
+            bus.on(PyTsIntResultEvent, slow)
+            parallel = bus.emit(
+                PyTsIntResultEvent(value=5, label='parent', event_handler_completion='all', event_handler_concurrency='parallel')
+            )
+            assert await parallel.wait(timeout=5, first_result=True) is parallel
+            assert await parallel.event_result() == 6
+            assert not finished.is_set()
+            release.set()
+            await parallel.wait(timeout=5)
+            assert finished.is_set()
+            assert sorted(await parallel.event_results_list()) == [6, 10]
+            bus.off(PyTsIntResultEvent)
+
+            async def nested(event: PyTsIntResultEvent) -> int:
+                if event.label == 'child':
+                    assert event.event_parent_id is not None
+                    return event.value + 1
+                child = event.emit(PyTsIntResultEvent(value=event.value, label='child'))
+                await child.now(timeout=5)
+                return await child.event_result()
+
+            bus.on(PyTsIntResultEvent, nested)
+            parent = await bus.emit(PyTsIntResultEvent(value=10, label='parent')).wait(timeout=10)
+            assert await parent.event_result() == 11
+            child = await bus.find(PyTsIntResultEvent, child_of=parent)
+            assert child is not None and child.event_parent_id == parent.event_id
+            assert child.event_blocks_parent_completion
+            await bus.wait_until_idle(timeout=5)
+        finally:
+            await bus.destroy()
+
+
+async def test_shared_bus_disconnect():
+    with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
+        path = Path(tmp) / 'abxbus'
+        daemon = stack.enter_context(process(TARGET / 'abxbusd', path))
+        assert 'listening' in daemon.stdout.readline()
+        bus = shared_bus(path, 'Disconnect')
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def hold(event: PyTsIntResultEvent) -> int:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+            return event.value
+
+        bus.on(PyTsIntResultEvent, hold)
+        event = bus.emit(PyTsIntResultEvent(value=7, label='parent'))
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                daemon.kill()
+                daemon.wait(timeout=3)
+                with pytest.raises(RuntimeError, match='session closed'):
+                    await event.wait()
+        finally:
+            await bus.destroy()
+        assert cancelled.is_set()

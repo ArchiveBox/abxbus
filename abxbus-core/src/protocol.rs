@@ -9,6 +9,27 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+// Python distinguishes future=True (no deadline) from future=1.0.
+// Keep that distinction on the wire, including for MessagePack peers.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FutureWait {
+    Enabled(bool),
+    Seconds(f64),
+}
+
+impl FutureWait {
+    pub fn timeout(value: Option<Self>) -> Result<Option<f64>, String> {
+        match value {
+            None | Some(Self::Enabled(false)) => Ok(None),
+            Some(Self::Enabled(true)) => Ok(Some(f64::INFINITY)),
+            Some(Self::Seconds(seconds)) => std::time::Duration::try_from_secs_f64(seconds)
+                .map(|_| Some(seconds))
+                .map_err(|_| "invalid timeout".into()),
+        }
+    }
+}
+
 // A transport binds one connection to one session. The caller cannot choose
 // another session's identity by changing a field in a request.
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,7 +99,7 @@ pub enum HostToCoreMessage {
         #[serde(default)]
         past: bool,
         past_window: Option<f64>,
-        future: Option<f64>,
+        future: Option<FutureWait>,
         child_of: Option<String>,
         where_filter: Option<HashMap<String, Value>>,
     },
@@ -87,7 +108,7 @@ pub enum HostToCoreMessage {
         event_pattern: String,
         past: Option<bool>,
         past_window: Option<f64>,
-        future: Option<f64>,
+        future: Option<FutureWait>,
         child_of: Option<String>,
         where_filter: Option<HashMap<String, Value>>,
         limit: Option<usize>,

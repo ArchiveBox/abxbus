@@ -104,6 +104,9 @@ impl Drop for FindRegistration<'_> {
 
 impl FindRegistration<'_> {
     async fn wait(mut self, timeout: f64) -> Option<Arc<BaseEvent>> {
+        if timeout == f64::INFINITY {
+            return (&mut self.receiver).await.ok();
+        }
         let timer = Delay::new(Duration::from_secs_f64(timeout));
         match futures::future::select(&mut self.receiver, timer).await {
             futures::future::Either::Left((result, _)) => result.ok(),
@@ -2973,18 +2976,23 @@ impl EventBus {
 
     pub async fn wait_until_idle(&self, timeout: Option<f64>) -> bool {
         self.raise_if_terminal_destroyed();
-        let start = Instant::now();
+        let mut deadline = timeout.map(|seconds| Delay::new(Duration::from_secs_f64(seconds)));
         loop {
+            // A handler can finish between checking the queue and sleeping.
+            // Subscribe first and keep one deadline across every wakeup.
+            let changed = self.runtime.idle_notify.listen();
             if self.is_idle_and_queue_empty() {
                 return true;
             }
-
-            if let Some(timeout) = timeout {
-                if start.elapsed() > Duration::from_secs_f64(timeout) {
-                    return false;
+            if let Some(timer) = deadline.as_mut() {
+                if let futures::future::Either::Right(_) =
+                    futures::future::select(changed, timer).await
+                {
+                    return self.is_idle_and_queue_empty();
                 }
+            } else {
+                changed.await;
             }
-            Delay::new(Duration::from_millis(5)).await;
         }
     }
 
