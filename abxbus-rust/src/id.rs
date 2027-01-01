@@ -1,3 +1,4 @@
+use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 pub fn uuid_v7_string() -> String {
@@ -17,10 +18,21 @@ pub fn compute_handler_id(
     handler_registered_at: &str,
     event_pattern: &str,
 ) -> String {
-    let file_path = handler_file_path.unwrap_or("unknown");
-    let seed = format!(
-        "{}|{}|{}|{}|{}",
-        eventbus_id, handler_name, file_path, handler_registered_at, event_pattern
-    );
-    Uuid::new_v5(&handler_id_namespace(), seed.as_bytes()).to_string()
+    // Stream the protocol's UUIDv5 name instead of allocating the joined
+    // seed. RustCrypto selects hardware acceleration where available.
+    let digest = Sha1::new()
+        .chain_update(handler_id_namespace().as_bytes())
+        .chain_update(eventbus_id)
+        .chain_update(b"|")
+        .chain_update(handler_name)
+        .chain_update(b"|")
+        .chain_update(handler_file_path.unwrap_or("unknown"))
+        .chain_update(b"|")
+        .chain_update(handler_registered_at)
+        .chain_update(b"|")
+        .chain_update(event_pattern)
+        .finalize();
+    uuid::Builder::from_sha1_bytes(digest[..16].try_into().unwrap())
+        .into_uuid()
+        .to_string()
 }
