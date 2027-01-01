@@ -2,6 +2,7 @@ use crate::{
     protocol::{CoreToHostMessage, HostToCoreMessage, PROTOCOL_VERSION},
     Core, InMemoryStore, Transport,
 };
+use futures::FutureExt;
 use std::{
     ffi::{c_char, CStr, CString},
     ptr,
@@ -49,11 +50,49 @@ pub unsafe extern "C" fn abxbus_request(
         client.0.request(message)
     }))
     .unwrap_or_else(|_| Err("invalid operation".into()));
+    encode(result)
+}
+
+fn encode(result: Result<CoreToHostMessage, String>) -> *mut c_char {
     let reply = result.unwrap_or_else(|message| CoreToHostMessage::Error { message });
     serde_json::to_vec(&reply)
         .ok()
         .and_then(|bytes| CString::new(bytes).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn abxbus_request_async(
+    client: *const Client,
+    request: *const c_char,
+    token: usize,
+    callback: extern "C" fn(usize, *mut c_char),
+) {
+    // Poll the first step inline so the host can mix synchronous and
+    // asynchronous operations without reordering emit, wait and close.
+    // Only the token and callback survive submission, never host pointers.
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if client.is_null() || request.is_null() {
+            return Err("invalid operation".to_string());
+        }
+        let request = unsafe { CStr::from_ptr(request) };
+        let operation = serde_json::from_slice(request.to_bytes()).map_err(|e| e.to_string())?;
+        Ok(unsafe { &*client }.0.submit(operation))
+    }))
+    .unwrap_or_else(|_| Err("invalid operation".into()));
+    let response = std::panic::AssertUnwindSafe(async move { submitted?.await }).catch_unwind();
+    let mut response = Box::pin(response);
+    let deliver = move |result: std::thread::Result<_>| {
+        callback(
+            token,
+            encode(result.unwrap_or_else(|_| Err("invalid operation".into()))),
+        )
+    };
+    if let Some(result) = response.as_mut().now_or_never() {
+        deliver(result);
+    } else {
+        crate::reply_pool().spawn_ok(async move { deliver(response.await) });
+    }
 }
 
 #[no_mangle]

@@ -5,9 +5,19 @@ package abxbus
 import (
 	"os"
 	"runtime"
+	"sync"
 
 	"github.com/ebitengine/purego"
 )
+
+// purego callback slots are permanent. Reuse one entry point and pass
+// integer handles, never a Go pointer that Rust could retain after return.
+var replyCallback = sync.OnceValue(func() uintptr {
+	return purego.NewCallback(func(token uintptr, reply *byte) {
+		ch, _ := replies.LoadAndDelete(token)
+		ch.(chan *byte) <- reply
+	})
+})
 
 func openSession(path string) *session {
 	name := os.Getenv("ABXBUS_CORE_LIBRARY")
@@ -23,10 +33,10 @@ func openSession(path string) *session {
 	}
 	var connect func(uint16, string) uintptr
 	var disconnect func(uintptr)
-	s := &session{}
+	s := &session{callback: replyCallback()}
 	purego.RegisterLibFunc(&connect, lib, "abxbus_connect")
 	purego.RegisterLibFunc(&disconnect, lib, "abxbus_disconnect")
-	purego.RegisterLibFunc(&s.request, lib, "abxbus_request")
+	purego.RegisterLibFunc(&s.request, lib, "abxbus_request_async")
 	purego.RegisterLibFunc(&s.length, lib, "abxbus_reply_len")
 	purego.RegisterLibFunc(&s.release, lib, "abxbus_release")
 	s.client = connect(1, path)

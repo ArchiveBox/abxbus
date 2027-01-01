@@ -148,9 +148,7 @@ async def test_python_typescript_go_rust_tachyon():
             )
         )
         assert ts.stdout.readline().strip() == bus['bus_id']
-        rust = stack.enter_context(
-            process(TARGET / 'examples/handler', env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path)})
-        )
+        rust = stack.enter_context(process(TARGET / 'examples/handler', env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path)}))
         assert rust.stdout.readline().strip() == bus['bus_id']
         worker = stack.enter_context(
             process(go, env={**os.environ, 'ABXBUS_CORE_SOCKET': str(path), 'ABXBUS_CORE_LIBRARY': str(LIBRARY)})

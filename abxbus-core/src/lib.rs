@@ -13,7 +13,6 @@ pub use session::{Core, EventStore, InMemoryStore, Session};
 use protocol::{CoreToHostMessage, HostToCoreMessage};
 use std::sync::Arc;
 
-#[cfg(all(unix, feature = "tachyon", any(feature = "node", feature = "python")))]
 fn reply_pool() -> &'static futures::executor::ThreadPool {
     static POOL: std::sync::OnceLock<futures::executor::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| futures::executor::ThreadPool::new().expect("reply pool"))
@@ -235,6 +234,10 @@ mod _core {
 /// socket between an embedded Rust host and the scheduler.
 pub trait Transport: Send + Sync {
     fn request(&self, operation: HostToCoreMessage) -> Result<CoreToHostMessage, String>;
+    fn submit(
+        &self,
+        operation: HostToCoreMessage,
+    ) -> futures::future::BoxFuture<'static, Result<CoreToHostMessage, String>>;
 }
 
 #[cfg(all(unix, feature = "tachyon"))]
@@ -242,10 +245,25 @@ impl Transport for tachyon::TachyonTransport {
     fn request(&self, operation: HostToCoreMessage) -> Result<CoreToHostMessage, String> {
         self.request_sync(operation)
     }
+
+    fn submit(
+        &self,
+        operation: HostToCoreMessage,
+    ) -> futures::future::BoxFuture<'static, Result<CoreToHostMessage, String>> {
+        Box::pin(self.request_async(operation))
+    }
 }
 
 impl<S: EventStore + 'static> Transport for Arc<Session<S>> {
     fn request(&self, operation: HostToCoreMessage) -> Result<CoreToHostMessage, String> {
         self.dispatch(operation)
+    }
+
+    fn submit(
+        &self,
+        operation: HostToCoreMessage,
+    ) -> futures::future::BoxFuture<'static, Result<CoreToHostMessage, String>> {
+        let session = self.clone();
+        Box::pin(async move { session.dispatch_async(operation).await })
     }
 }

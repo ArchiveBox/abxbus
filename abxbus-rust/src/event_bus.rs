@@ -12,7 +12,10 @@ use event_listener::Event;
 #[cfg(all(unix, feature = "tachyon"))]
 #[path = "shared.rs"]
 mod shared;
-use futures::executor::block_on;
+use futures::{
+    executor::{block_on, ThreadPool},
+    FutureExt, StreamExt,
+};
 use futures_timer::Delay;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -35,13 +38,12 @@ use crate::{
 };
 
 pub(crate) static GLOBAL_SERIAL_LOCK: OnceLock<Arc<ReentrantLock>> = OnceLock::new();
-static HANDLER_EXECUTOR: OnceLock<HandlerExecutor> = OnceLock::new();
-static HANDLER_CALL_EXECUTOR: OnceLock<HandlerExecutor> = OnceLock::new();
+static HANDLER_CALL_EXECUTOR: OnceLock<ThreadPool> = OnceLock::new();
 static QUEUE_JUMP_EXECUTOR: OnceLock<HandlerExecutor> = OnceLock::new();
 static SLOW_WARNING_SCHEDULER: OnceLock<SlowWarningScheduler> = OnceLock::new();
-static STALE_HANDLER_CONTEXTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static ALL_INSTANCES: OnceLock<Mutex<Vec<Weak<EventBus>>>> = OnceLock::new();
 thread_local! {
+    static CURRENT_TIMEOUT: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
     static CURRENT_BUS_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CURRENT_EVENT_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CURRENT_HANDLER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -51,6 +53,7 @@ thread_local! {
 // Workers and the transport reader are shared by unrelated handlers. Restore
 // the previous context on nested calls and unwinding, not just normal return.
 struct HandlerContext {
+    timeout: Option<Arc<std::sync::atomic::AtomicBool>>,
     bus: Option<String>,
     event: Option<String>,
     handler: Option<String>,
@@ -65,6 +68,7 @@ impl HandlerContext {
         concurrency: EventConcurrencyMode,
     ) -> Self {
         Self {
+            timeout: CURRENT_TIMEOUT.take(),
             bus: CURRENT_BUS_ID.replace(Some(bus)),
             event: CURRENT_EVENT_ID.replace(Some(event)),
             handler: CURRENT_HANDLER_ID.replace(Some(handler)),
@@ -75,6 +79,7 @@ impl HandlerContext {
 
 impl Drop for HandlerContext {
     fn drop(&mut self) {
+        CURRENT_TIMEOUT.set(self.timeout.take());
         CURRENT_BUS_ID.set(self.bus.take());
         CURRENT_EVENT_ID.set(self.event.take());
         CURRENT_HANDLER_ID.set(self.handler.take());
@@ -387,12 +392,16 @@ impl Default for DestroyOptions {
 }
 
 impl EventBus {
-    fn handler_executor() -> &'static HandlerExecutor {
-        HANDLER_EXECUTOR.get_or_init(HandlerExecutor::new)
-    }
-
-    fn handler_call_executor() -> &'static HandlerExecutor {
-        HANDLER_CALL_EXECUTOR.get_or_init(HandlerExecutor::new)
+    fn handler_call_executor() -> &'static ThreadPool {
+        // A sync callback may block. Keep the same concurrency for those
+        // handlers, but let futures waiting for children or IPC yield.
+        HANDLER_CALL_EXECUTOR.get_or_init(|| {
+            let threads = thread::available_parallelism().map_or(4, |n| n.get());
+            ThreadPool::builder()
+                .pool_size((threads * 4).max(32))
+                .create()
+                .expect("handler pool")
+        })
     }
 
     fn queue_jump_executor() -> &'static HandlerExecutor {
@@ -401,14 +410,6 @@ impl EventBus {
 
     fn slow_warning_scheduler() -> &'static SlowWarningScheduler {
         SLOW_WARNING_SCHEDULER.get_or_init(SlowWarningScheduler::new)
-    }
-
-    fn stale_handler_contexts() -> &'static Mutex<HashSet<String>> {
-        STALE_HANDLER_CONTEXTS.get_or_init(|| Mutex::new(HashSet::new()))
-    }
-
-    fn handler_context_key(event_id: &str, handler_id: &str) -> String {
-        format!("{event_id}\0{handler_id}")
     }
 
     fn has_completed_on_bus(&self, event: &Arc<BaseEvent>) -> bool {
@@ -420,18 +421,6 @@ impl EventBus {
             .event_results
             .values()
             .any(|result| result.handler.eventbus_id == self.id)
-    }
-
-    fn mark_handler_context_stale(event_id: &str, handler_id: &str) {
-        Self::stale_handler_contexts()
-            .lock()
-            .insert(Self::handler_context_key(event_id, handler_id));
-    }
-
-    fn clear_handler_context_stale(event_id: &str, handler_id: &str) {
-        Self::stale_handler_contexts()
-            .lock()
-            .remove(&Self::handler_context_key(event_id, handler_id));
     }
 
     pub fn global_serial_lock() -> Arc<ReentrantLock> {
@@ -448,12 +437,8 @@ impl EventBus {
         let Some((current_event_id, current_handler_id)) = Self::current_handler_context() else {
             return false;
         };
-        if Self::stale_handler_contexts()
-            .lock()
-            .contains(&Self::handler_context_key(
-                &current_event_id,
-                &current_handler_id,
-            ))
+        if CURRENT_TIMEOUT
+            .with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)))
         {
             return true;
         }
@@ -821,13 +806,6 @@ impl EventBus {
         let bus = self.clone();
         drop(started);
         Self::start_loop(bus);
-    }
-
-    fn notify_all_queues() {
-        for bus in Self::live_instances() {
-            bus.ensure_loop_started();
-            bus.runtime.queue_notify.notify(usize::MAX);
-        }
     }
 
     fn start_loop(bus: Self) {
@@ -1970,9 +1948,6 @@ impl EventBus {
             return event;
         }
 
-        self.runtime.queue.lock().enqueue(event.clone(), queue_jump);
-
-        self.notify_find_waiters(event.clone());
         let event_concurrency = event
             .inner
             .lock()
@@ -1982,15 +1957,19 @@ impl EventBus {
             || (emitted_inside_active_handler
                 && self.current_handler_event_shares_event_lock_with(&event));
         if defer_for_handler_queue_jump && event_concurrency != EventConcurrencyMode::Parallel {
+            // Acquire the target pause before publishing the child. Otherwise
+            // an already running consumer can take it before now() claims it.
             self.pause_current_handler_queue_jumps();
         }
+        self.runtime.queue.lock().enqueue(event.clone(), queue_jump);
+        self.notify_find_waiters(event.clone());
         if event_concurrency == EventConcurrencyMode::Parallel {
             self.start_parallel_event_task_from_queue(event.clone());
         }
-        if !defer_for_handler_queue_jump || event_concurrency == EventConcurrencyMode::Parallel {
-            self.ensure_loop_started();
-            self.runtime.queue_notify.notify(1);
-        }
+        // Only the target needs a wakeup. A paused consumer waits on its
+        // lock manager until the last handler or queue jump releases it.
+        self.ensure_loop_started();
+        self.runtime.queue_notify.notify(1);
         event
     }
 
@@ -3301,13 +3280,7 @@ impl EventBus {
             mut action @ Dispatch::Invoke(_) => {
                 while let Dispatch::Invoke(index) = action {
                     let timed_out = self
-                        .run_handler_with_context(
-                            event.clone(),
-                            handlers[index].clone(),
-                            started_at,
-                            event_timeout,
-                            false,
-                        )
+                        .run_handler(event.clone(), &handlers[index], started_at, event_timeout)
                         .await;
                     if timed_out {
                         self.cancel_remaining_timeout_results(&event, &handlers[index + 1..]);
@@ -3322,66 +3295,32 @@ impl EventBus {
                 }
             }
             action @ (Dispatch::Parallel | Dispatch::Race) => {
-                if action == Dispatch::Race {
-                    let (tx, rx) = std_mpsc::channel();
-                    let handler_count = handlers.len();
-                    for handler in handlers {
-                        let bus = self.clone();
-                        let event_clone = event.clone();
-                        let handler_id = handler.id.clone();
-                        let tx = tx.clone();
-                        Self::handler_executor().spawn(move || {
-                            let timed_out = block_on(bus.run_handler_with_context(
-                                event_clone,
-                                handler,
-                                started_at,
-                                event_timeout,
-                                true,
-                            ));
-                            let _ = tx.send((handler_id, timed_out));
-                        });
-                    }
-                    drop(tx);
-
-                    for _ in 0..handler_count {
-                        let Ok((handler_id, timed_out)) = rx.recv() else {
-                            break;
-                        };
+                // The event owner polls all completion receivers. A blocked
+                // callback cannot reserve the slot needed by its sibling.
+                let mut pending = futures::stream::FuturesUnordered::new();
+                for handler in &handlers {
+                    let event = &event;
+                    pending.push(async move {
+                        let timed_out = self
+                            .run_handler(event.clone(), handler, started_at, event_timeout)
+                            .await;
+                        (handler, timed_out)
+                    });
+                }
+                while let Some((handler, timed_out)) = pending.next().await {
+                    if action == Dispatch::Race {
                         if timed_out {
-                            break;
+                            // Other calls also need to commit their timeout.
+                            continue;
                         }
-                        if dispatch.finish(Self::included_result(&event, &handler_id))
+                        if dispatch.finish(Self::included_result(&event, &handler.id))
                             == Dispatch::Cancel
                         {
-                            // Multiple workers can complete before the receiver wakes.
-                            // Resolve that tie by completion timestamp, not channel order.
                             if let Some(winner_id) = self.winning_handler_id(&event) {
                                 self.cancel_parallel_first_mode_losers(&event, &winner_id);
                             }
                             break;
                         }
-                    }
-                } else {
-                    let (tx, rx) = std_mpsc::channel();
-                    let handler_count = handlers.len();
-                    for handler in handlers {
-                        let bus = self.clone();
-                        let event_clone = event.clone();
-                        let tx = tx.clone();
-                        Self::handler_executor().spawn(move || {
-                            let timed_out = block_on(bus.run_handler_with_context(
-                                event_clone,
-                                handler,
-                                started_at,
-                                event_timeout,
-                                true,
-                            ));
-                            let _ = tx.send(timed_out);
-                        });
-                    }
-                    drop(tx);
-                    for _ in 0..handler_count {
-                        let _ = rx.recv();
                     }
                 }
             }
@@ -3680,6 +3619,7 @@ impl EventBus {
             }
             result.status = EventResultStatus::Error;
             result.result = None;
+            result.release_queue_jump_pauses();
             if result.started_at.is_none() {
                 result.started_at = Some(now_iso());
             }
@@ -3744,44 +3684,12 @@ impl EventBus {
         Self::handler_dispatched_ancestor_inner(&parent_event, handler_id, visited, next_depth)
     }
 
-    async fn run_handler_with_context(
-        &self,
-        event: Arc<BaseEvent>,
-        handler: EventHandler,
-        event_started_at: Instant,
-        event_timeout: Option<f64>,
-        inline_call: bool,
-    ) -> bool {
-        let handler_id = handler.id.clone();
-        let context_snapshot = self.context_for_event(&event);
-        let (event_id, event_concurrency) = {
-            let inner = event.inner.lock();
-            (
-                inner.event_id.clone(),
-                inner.event_concurrency.unwrap_or(self.event_concurrency),
-            )
-        };
-        let _guard =
-            HandlerContext::enter(self.id.clone(), event_id, handler_id, event_concurrency);
-        self.run_handler(
-            event,
-            handler,
-            event_started_at,
-            event_timeout,
-            context_snapshot,
-            inline_call,
-        )
-        .await
-    }
-
     async fn run_handler(
         &self,
         event: Arc<BaseEvent>,
-        handler: EventHandler,
-        _event_started_at: Instant,
+        handler: &EventHandler,
+        event_started_at: Instant,
         event_timeout: Option<f64>,
-        context_snapshot: Option<dcontext::ContextSnapshot>,
-        inline_call: bool,
     ) -> bool {
         let event_handler_timeout = event.inner.lock().event_handler_timeout;
         let mut explicit_handler_timeout = handler.handler_timeout.or(event_handler_timeout);
@@ -3796,12 +3704,12 @@ impl EventBus {
 
         let result_timeout = Self::result_timeout_for_handler(
             event_handler_timeout,
-            &handler,
+            handler,
             resolved_event_timeout,
         );
 
         let remaining_event_timeout = resolved_event_timeout.map(|timeout| {
-            let elapsed = _event_started_at.elapsed().as_secs_f64();
+            let elapsed = event_started_at.elapsed().as_secs_f64();
             (timeout - elapsed).max(0.0)
         });
 
@@ -3900,79 +3808,72 @@ impl EventBus {
             );
         }
 
-        self.run_handler_call(
-            event,
-            handler,
-            call_timeout,
-            handler_timeout_won_on_timeout,
-            context_snapshot,
-            inline_call,
-        )
-        .await
-    }
-
-    async fn run_handler_call(
-        &self,
-        event: Arc<BaseEvent>,
-        handler: EventHandler,
-        call_timeout: Option<f64>,
-        handler_timeout_won_on_timeout: bool,
-        context_snapshot: Option<dcontext::ContextSnapshot>,
-        inline_call: bool,
-    ) -> bool {
         let call = handler
             .callable
             .as_ref()
             .expect("handler callable missing")
             .clone();
-        let event_clone = event.clone();
-        let event_id_for_call = event.inner.lock().event_id.clone();
-        let handler_id_for_call = handler.id.clone();
+        let context = self.context_for_event(&event);
+        let (event_id, mode) = {
+            let inner = event.inner.lock();
+            (
+                inner.event_id.clone(),
+                inner.event_concurrency.unwrap_or(self.event_concurrency),
+            )
+        };
+        let bus_id = self.id.clone();
+        let handler_id = handler.id.clone();
         let runloop_pause = self.locks.request_runloop_pause();
-        let mut call_started = true;
         let call_result = if call_timeout.is_some_and(|timeout| timeout <= 0.0) {
-            call_started = false;
             Err("timeout".to_string())
-        } else if inline_call && call_timeout.is_none() {
-            let _context_guard = context_snapshot.map(dcontext::attach_snapshot);
-            let response = call(event_clone).await;
-            Self::clear_handler_context_stale(&event_id_for_call, &handler_id_for_call);
-            Ok(response)
         } else {
-            let (tx, rx) = std_mpsc::channel();
-            let context_bus_id = self.id.clone();
-            let context_event_id = event_id_for_call.clone();
-            let context_handler_id = handler_id_for_call.clone();
-            let context_event_concurrency = event
-                .inner
-                .lock()
-                .event_concurrency
-                .unwrap_or(self.event_concurrency);
-            Self::handler_call_executor().spawn(move || {
-                let _context_guard = context_snapshot.map(dcontext::attach_snapshot);
-                let _handler_guard = HandlerContext::enter(
-                    context_bus_id,
-                    context_event_id.clone(),
-                    context_handler_id.clone(),
-                    context_event_concurrency,
-                );
-                let response = block_on(call(event_clone));
-                Self::clear_handler_context_stale(&context_event_id, &context_handler_id);
-                let _ = tx.send(response);
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = expired.clone();
+            let input = event.clone();
+            Self::handler_call_executor().spawn_ok(async move {
+                // Handlers can resume on another thread. Even creating a sync
+                // callback's future can run user code, so enter on every poll.
+                let work = async move { call(input).await };
+                futures::pin_mut!(work);
+                let scoped = futures::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    let _guard = HandlerContext::enter(
+                        bus_id.clone(),
+                        event_id.clone(),
+                        handler_id.clone(),
+                        mode,
+                    );
+                    CURRENT_TIMEOUT.set(Some(flag.clone()));
+                    work.as_mut().poll(cx)
+                });
+                let work = std::panic::AssertUnwindSafe(scoped).catch_unwind();
+                let result = match context {
+                    Some(snapshot) => dcontext::ContextFutureExt::attach(work, snapshot).await,
+                    None => work.await,
+                };
+                let _ = tx.send(result.unwrap_or_else(|_| Err("handler panicked".into())));
             });
 
-            if let Some(timeout_secs) = call_timeout {
-                rx.recv_timeout(Duration::from_secs_f64(timeout_secs))
-                    .map_err(|_| "timeout".to_string())
+            // A sync callback may sleep past its deadline. The timer must
+            // be polled independently, and late emits must stay suppressed
+            // even if the timed-out event has already left history.
+            if let Some(seconds) = call_timeout {
+                let timer = Delay::new(Duration::from_secs_f64(seconds));
+                match futures::future::select(rx, timer).await {
+                    futures::future::Either::Left((result, _)) => {
+                        result.map_err(|_| "handler channel closed".to_string())
+                    }
+                    futures::future::Either::Right(_) => {
+                        expired.store(true, Ordering::Release);
+                        Err("timeout".to_string())
+                    }
+                }
             } else {
-                rx.recv().map_err(|_| "handler channel closed".to_string())
+                rx.await.map_err(|_| "handler channel closed".to_string())
             }
         };
-        if call_started && matches!(call_result, Err(ref error) if error == "timeout") {
-            Self::mark_handler_context_stale(&event_id_for_call, &handler_id_for_call);
-        }
         drop(runloop_pause);
-        Self::notify_all_queues();
 
         // Validation can call user code. Commit under the event lock *after*
         // validation so a late response cannot undo cancellation or lose children.

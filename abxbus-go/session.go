@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
 type session struct {
-	client  uintptr
-	request func(uintptr, string) *byte
-	length  func(*byte) uintptr
-	release func(*byte)
-	ctx     context.Context
-	cancel  context.CancelFunc
+	client   uintptr
+	request  func(uintptr, string, uintptr, uintptr)
+	callback uintptr
+	length   func(*byte) uintptr
+	release  func(*byte)
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 type coreReply struct {
@@ -28,6 +31,9 @@ type coreReply struct {
 	Message      string       `json:"message"`
 }
 
+var replies sync.Map
+var nextReply atomic.Uintptr
+
 func (s *session) call(operation map[string]any) (coreReply, error) {
 	defer runtime.KeepAlive(s)
 	var reply coreReply
@@ -35,9 +41,15 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 	if err != nil {
 		return reply, err
 	}
-	ptr := s.request(s.client, string(msg))
+	// An immediately available reply may arrive before request returns.
+	// Park only the goroutine for a pending wait, not an OS thread.
+	ready := make(chan *byte, 1)
+	token := nextReply.Add(1)
+	replies.Store(token, ready)
+	s.request(s.client, string(msg), token, s.callback)
+	ptr := <-ready
 	if ptr == nil {
-		return reply, errors.New("abxbus_request failed")
+		return reply, errors.New("abxbus_request_async failed")
 	}
 	defer s.release(ptr)
 	// The borrowed bytes live only until release. JSON decoding copies

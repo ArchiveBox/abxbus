@@ -33,7 +33,7 @@ impl EventBus {
             Some(host.clone()),
         );
         let weak = Arc::downgrade(&bus);
-        thread::spawn(move || {
+        Self::handler_call_executor().spawn_ok(async move {
             // A pending receive must not keep its own transport alive. Once
             // the last bus is dropped, Writer shuts down and wakes the reader.
             drop(host);
@@ -50,25 +50,28 @@ impl EventBus {
                     handler_id,
                     event,
                     ..
-                }) = pollster::block_on(next)
+                }) = next.await
                 else {
                     break;
                 };
                 let Some(bus) = weak.upgrade() else { break };
                 let host = bus.transport.as_ref().unwrap().clone();
-                Self::handler_call_executor().spawn(move || {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        bus.invoke(invocation_id, handler_id, event)
-                    }))
-                    .unwrap_or_else(|_| Err("handler panicked".into()));
+                Self::handler_call_executor().spawn_ok(async move {
+                    let outcome =
+                        std::panic::AssertUnwindSafe(bus.invoke(invocation_id, handler_id, event))
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| Err("handler panicked".into()));
                     let outcome = match outcome {
                         Ok(result) => HandlerOutcome::Completed { result },
                         Err(error) => HandlerOutcome::Error { error },
                     };
-                    let _ = host.request_sync(Request::HandlerOutcome {
-                        invocation_id,
-                        outcome,
-                    });
+                    let _ = host
+                        .request_async(Request::HandlerOutcome {
+                            invocation_id,
+                            outcome,
+                        })
+                        .await;
                 });
             }
         });
@@ -108,7 +111,7 @@ impl EventBus {
             .collect()
     }
 
-    fn invoke(&self, id: u64, handler_id: String, payload: Value) -> Result<Value, String> {
+    async fn invoke(&self, id: u64, handler_id: String, payload: Value) -> Result<Value, String> {
         let event = BaseEvent::try_from_json_value(payload)?;
         event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
         let (event_id, pattern, mode) = {
@@ -126,17 +129,24 @@ impl EventBus {
                 .find_map(|key| handlers.get(key)?.get(&handler_id)?.callable.clone())
                 .ok_or("unknown handler")?
         };
-        let _context = HandlerContext::enter(self.id.clone(), event_id, handler_id, mode);
-        // This worker polls exactly one callback until it returns. Restore
-        // the token on panic as well as success before the worker is reused.
+        // A suspended callback may resume on another worker. Never leave its
+        // invocation token visible to a sibling while it waits on the daemon.
         struct Reset(Option<u64>);
         impl Drop for Reset {
             fn drop(&mut self) {
                 INVOCATION.set(self.0);
             }
         }
-        let _reset = Reset(INVOCATION.replace(Some(id)));
-        pollster::block_on(callable(event))
+        let work = async move { callable(event).await };
+        futures::pin_mut!(work);
+        futures::future::poll_fn(|cx| {
+            use std::future::Future;
+            let _context =
+                HandlerContext::enter(self.id.clone(), event_id.clone(), handler_id.clone(), mode);
+            let _reset = Reset(INVOCATION.replace(Some(id)));
+            work.as_mut().poll(cx)
+        })
+        .await
     }
 }
 
@@ -201,19 +211,16 @@ impl TachyonTransport {
         };
         // Subscribe before returning. The caller can discard the event or
         // issue a first-result wait without affecting the daemon's work.
-        static REPLIES: OnceLock<futures::executor::ThreadPool> = OnceLock::new();
         let pending = self.request_async(completion);
         let host = self.clone();
         let event = Arc::downgrade(event);
-        REPLIES
-            .get_or_init(|| futures::executor::ThreadPool::new().expect("reply pool"))
-            .spawn_ok(async move {
-                let reply = pending.await;
-                if let (Some(event), Ok(reply)) = (event.upgrade(), reply) {
-                    let _ = Self::apply(&event, reply);
-                }
-                let _ = host.request_async(Request::ReleaseEvent { event_id }).await;
-            });
+        EventBus::handler_call_executor().spawn_ok(async move {
+            let reply = pending.await;
+            if let (Some(event), Ok(reply)) = (event.upgrade(), reply) {
+                let _ = Self::apply(&event, reply);
+            }
+            let _ = host.request_async(Request::ReleaseEvent { event_id }).await;
+        });
         Ok(())
     }
 

@@ -169,6 +169,42 @@ fn multiple_hosts_reference_one_event_on_an_attached_bus() {
 }
 
 #[test]
+fn parallel_invocations_can_wait_for_each_other() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let (host, id) = attach(&core, "Parallel");
+    // A rendezvous must work even when there are more pending callbacks
+    // than worker threads. No callback can return before all have arrived.
+    let count = (std::thread::available_parallelism().unwrap().get() * 4).max(32) + 1;
+    let mut handlers = std::collections::HashSet::new();
+    for i in 0..count {
+        handlers.insert(register(&host, &id, &format!("handler{i}")));
+    }
+    let event = emit(&host, &id);
+    let mut calls = Vec::new();
+    for _ in 0..count {
+        let Reply::InvokeHandler {
+            invocation_id,
+            handler_id,
+            ..
+        } = host
+            .dispatch(Request::WaitInvocation { timeout: Some(5.) })
+            .unwrap()
+        else {
+            panic!("{} handlers never started", handlers.len());
+        };
+        assert!(handlers.remove(&handler_id));
+        calls.push(invocation_id);
+    }
+    for call in calls {
+        host.dispatch(outcome(call, 8)).unwrap();
+    }
+    let done = wait(&host, &event, false);
+    let results = done["event_results"].as_object().unwrap();
+    assert_eq!(results.len(), count);
+    assert!(results.values().all(|result| result["result"] == 8));
+}
+
+#[test]
 fn first_result_only_releases_the_waiter() {
     let core = Arc::new(Core::new(InMemoryStore::default()));
     let (caller, id) = attach(&core, "FirstResult");
