@@ -13,6 +13,22 @@ Repository example files:
 - [`abxbus-rust/tests/test_eventbus_timeout.rs`](https://github.com/ArchiveBox/abxbus/blob/main/abxbus-rust/tests/test_eventbus_timeout.rs)
 - [`abxbus-go/tests/eventbus_dispatch_parent_tracking_test.go`](https://github.com/ArchiveBox/abxbus/blob/main/abxbus-go/tests/eventbus_dispatch_parent_tracking_test.go)
 
+```python
+bus.emit(event)                         # Queue a top-level event
+parent.emit(event)                      # ⭐️ Background task
+await parent.emit(event)                # ⭐️ Normal function call
+
+await event.now()                       # Run now or join if started
+await event.wait()                      # Wait in queue order
+await event.now(first_result=True)      # Run now, get first result
+await event.wait(first_result=True)     # Wait for the first result
+
+await bus.find(..., future=True)        # Find a match or wait
+await bus.filter(..., child_of=parent)  # Find matching descendants
+await event.event_results_list()        # Get results or raise errors
+await bus.wait_until_idle()             # Wait for the bus to finish
+```
+
 ## Core pattern
 
 <Tabs>
