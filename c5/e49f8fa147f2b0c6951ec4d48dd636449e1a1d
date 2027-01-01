@@ -1,0 +1,36 @@
+abxbus-core/src/protocol.rs
+  s_13875c652141e9::t_982543a5581b30 8,70-79,83-87
+abxbus/helpers.py
+  s_13875c652141e9::t_8a314be772a8dd 131
+abxbus-core/src/session.rs
+  s_13875c652141e9::t_982543a5581b30 4,477,485-486,501-504,515
+  s_13875c652141e9::t_49218a67c1430f 478-484,487-500,508-512,518-529
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_7bd285d27fa5bb 2654-2656,2666
+  s_13875c652141e9::t_136b3b89f69cff 2680-2685
+  s_13875c652141e9::t_b81947a2fbbc6b 2790-2792,2805-2807
+  s_13875c652141e9::t_576a98f6a359e6 2586-2588,2598-2600,2606-2608,2610-2611
+  s_13875c652141e9::t_c5e08550155975 54-78,876-877,2547-2567,2573
+  s_13875c652141e9::t_49218a67c1430f 2568-2572,2589-2590,2592-2597,2657-2665,2794-2804
+  s_13875c652141e9::t_c668be31ad976c 2574
+abxbus-core/tests/tachyon.rs
+  s_13875c652141e9::t_f1069749e5fbc4 123-125,142,156-157,161,173-176
+  s_13875c652141e9::t_49218a67c1430f 126-141,143-155,158-160,162-172
+  s_13875c652141e9::t_a3a7bdfbd9e003 122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c5e49f8fa147f2b0c6951ec4d48dd636449e1a1d",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
