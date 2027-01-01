@@ -1601,6 +1601,17 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             collected_errors.append(wrapped)
         return collected_errors
 
+    def _refresh_shared_results(self) -> None:
+        # A first-result wait is a point-in-time snapshot. Reading again
+        # must include later deliveries without waiting for slow siblings.
+        if self._session is not None and self.event_status == EventStatus.STARTED:
+            reply = self._session.request('get_event', event_id=self.event_id)
+            # Only the completion subscription can advance a first-result
+            # waiter to a terminal snapshot: its synchronous caller must
+            # see the winner before sibling cancellations become observable.
+            if self._completion_task is None or reply['event']['event_status'] != EventStatus.COMPLETED:
+                self._session.apply_snapshot(self, reply)
+
     async def event_result(
         self,
         include: EventResultFilter | None = None,
@@ -1612,6 +1623,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         self._mark_blocks_parent_completion_if_awaited_from_emitting_handler()
         if self.event_status == EventStatus.PENDING and not self._event_is_complete_flag:
             await self.now(first_result=True)
+        else:
+            self._refresh_shared_results()
 
         valid_results, error_results = self._sorted_included_event_results(
             include,
@@ -1654,6 +1667,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         include = include or self._event_result_is_truthy
         if self.event_status == EventStatus.PENDING and not self._event_is_complete_flag:
             await self.now(first_result=False)
+        else:
+            self._refresh_shared_results()
 
         valid_results, error_results = self._sorted_included_event_results(include, order='registration')
 

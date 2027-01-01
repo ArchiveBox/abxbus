@@ -373,6 +373,13 @@ export class Session {
     }
   }
 
+  private activeInvocation(): number | null {
+    // AsyncLocalStorage survives in deferred tasks after the callback
+    // returned. Their parent ID is still valid, but the invocation is not.
+    const id = this.invocation?.getStore()
+    return typeof id === 'number' && this.calls.has(id) ? id : null
+  }
+
   emit(event: BaseEvent): void {
     const source = event.event_bus?._session
     if (source && !source.closed && event.event_path.length) {
@@ -389,7 +396,7 @@ export class Session {
       event.event_pending_bus_count = snapshot.event_pending_bus_count
       return
     }
-    const invocation_id = this.invocation?.getStore()
+    const invocation_id = this.activeInvocation()
     const payload = event.toJSON()
     const reply =
       invocation_id && event.event_parent_id
@@ -415,13 +422,18 @@ export class Session {
   }
 
   async wait<T extends BaseEvent>(event: T, immediate: boolean, options: EventWaitOptions): Promise<T> {
-    const operation = immediate
-      ? { type: 'await_event', invocation_id: this.invocation?.getStore() ?? null }
-      : { type: 'wait_event_completed' }
+    const operation = immediate ? { type: 'await_event', invocation_id: this.activeInvocation() } : { type: 'wait_event_completed' }
     const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options })
     if (event.event_status === 'completed') return event
     this.applySnapshot(event, reply.event)
     return event
+  }
+
+  refresh(event: BaseEvent): void {
+    // A first-result reply predates later outcomes. Read them without
+    // making a result helper wait for the whole event.
+    const reply = this.transport.request({ type: 'get_event', event_id: event.event_id })
+    this.applySnapshot(event, reply.event)
   }
 
   private applySnapshot(event: BaseEvent, data: unknown): BaseEvent {
@@ -520,9 +532,11 @@ export class Session {
       let reply = await this.transport.requestAsync(request)
       let history = true
       while (true) {
-        for (const record of reply.events) {
-          const event = hydrate(BaseEvent.fromJSON(record)) as T
-          event.event_bus = this.bus
+        for (const [i, record] of reply.events.entries()) {
+          // Preserve the emitter's object and completion subscription.
+          const original = Session.handles.get(reply.handles[i]!)?.deref()
+          const event = (original ?? hydrate(BaseEvent.fromJSON(record))) as T
+          if (!original) event.event_bus = this.bus
           if (where && !where(event)) continue
           matches.push(event)
           if (!history || (limit != null && matches.length >= limit)) return matches

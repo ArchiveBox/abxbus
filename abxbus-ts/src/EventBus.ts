@@ -1,4 +1,4 @@
-import { BaseEvent, validateOptionalSecondsAtLeastMinusOne, type BaseEventJSON } from './BaseEvent.js'
+import { BaseEvent, validateOptionalSecondsAtLeastMinusOne, type BaseEventJSON, type EventWaitOptions } from './BaseEvent.js'
 import { EventHistory } from './EventHistory.js'
 import { core, PendingEventQueue } from './core.js'
 import { Session } from './Session.js'
@@ -1290,8 +1290,12 @@ export class EventBus {
   // we temporarily release it so child handlers on the same bus can acquire it
   // (preventing deadlock for serial handler mode). We re-acquire after
   // the child completes so the parent handler can continue with the lock held.
-  async _processEventImmediately<T extends BaseEvent>(event: T, handler_result?: EventResult): Promise<T> {
+  async _processEventImmediately<T extends BaseEvent>(event: T, handler_result?: EventResult, options: EventWaitOptions = {}): Promise<T> {
     const original_event = event._event_original ?? event
+    if (this._session) {
+      await this._session.wait(original_event, true, options)
+      return event
+    }
     // Find the handler result for the current await call site. Proxy-provided
     // context covers event.emit(...); async-local context lets awaited bus.emit(...)
     // events queue-jump without implicitly changing their parentage.
@@ -1509,8 +1513,12 @@ export class EventBus {
       get(target, prop, receiver) {
         if (prop === '_processEventImmediately') {
           const runner = Reflect.get(target, prop, receiver) as EventBus['_processEventImmediately']
-          const process_event_immediately = <TChild extends BaseEvent>(child_event: TChild): Promise<TChild> => {
-            return runner.call(target, child_event, handler_result) as Promise<TChild>
+          const process_event_immediately = <TChild extends BaseEvent>(
+            child_event: TChild,
+            _active?: EventResult,
+            options?: EventWaitOptions
+          ): Promise<TChild> => {
+            return runner.call(target, child_event, handler_result, options) as Promise<TChild>
           }
           return process_event_immediately
         }

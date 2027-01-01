@@ -15,6 +15,7 @@ import (
 )
 
 type session struct {
+	bus        *EventBus
 	handle     string
 	client     uintptr
 	request    func(uintptr, string, uintptr, uintptr)
@@ -101,7 +102,14 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 	// The borrowed bytes live only until release. JSON decoding copies
 	// the fields retained by native events and handlers.
 	data := unsafe.Slice(ptr, s.length(ptr))
-	if err := json.Unmarshal(data, &reply); err != nil {
+	// Decode event payloads with the receiving bus's handler signatures.
+	// Keep the public JSON decoder independent of any global registry.
+	wire := struct {
+		*coreReply
+		Event  json.RawMessage   `json:"event"`
+		Events []json.RawMessage `json:"events"`
+	}{coreReply: &reply}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return reply, err
 	}
 	if reply.Type == "error" {
@@ -109,31 +117,26 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 	}
 	// Native Go handlers expose errors as strings. Decode the shared error
 	// object only at this boundary, leaving public JSON round trips alone.
-	if reply.Event != nil {
+	if len(wire.Event) != 0 && string(wire.Event) != "null" {
+		reply.Event = &BaseEvent{}
+		if err := reply.Event.decodeJSON(wire.Event, s.bus); err != nil {
+			return reply, err
+		}
 		reply.Event.decodeErrors()
+		if err := reply.Event.restoreIntegers(wire.Event, reply.IntegerFields); err != nil {
+			return reply, err
+		}
 	}
-	for _, event := range reply.Events {
+	for _, raw := range wire.Events {
+		event := &BaseEvent{}
+		if err := event.decodeJSON(raw, s.bus); err != nil {
+			return reply, err
+		}
 		event.decodeErrors()
-	}
-	if len(reply.IntegerFields) != 0 && reply.Event != nil {
-		var raw struct {
-			Event map[string]json.RawMessage `json:"event"`
-		}
-		if err := json.Unmarshal(data, &raw); err != nil {
+		if err := event.restoreIntegers(raw, reply.IntegerFieldsByID[event.EventID]); err != nil {
 			return reply, err
 		}
-		reply.Event.restoreIntegers(raw.Event, reply.IntegerFields)
-	}
-	if len(reply.IntegerFieldsByID) > 0 {
-		var raw struct {
-			Events []map[string]json.RawMessage `json:"events"`
-		}
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return reply, err
-		}
-		for i, event := range reply.Events {
-			event.restoreIntegers(raw.Events[i], reply.IntegerFieldsByID[event.EventID])
-		}
+		reply.Events = append(reply.Events, event)
 	}
 	for handle, removed := range reply.PrunedResults {
 		if ref, ok := eventHandles.Load(handle); ok {
@@ -149,13 +152,21 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 	return reply, nil
 }
 
-func (event *BaseEvent) restoreIntegers(raw map[string]json.RawMessage, keys []string) {
+func (event *BaseEvent) restoreIntegers(data json.RawMessage, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
 	for _, key := range keys {
 		var value int
 		if _, ok := event.EventExtraPayload[key]; ok && json.Unmarshal(raw[key], &value) == nil {
 			event.EventExtraPayload[key] = value
 		}
 	}
+	return nil
 }
 
 func (event *BaseEvent) decodeErrors() {
@@ -187,6 +198,7 @@ func (s *session) must(operation map[string]any) coreReply {
 
 func connectSession(bus *EventBus, path, id string) *session {
 	s := openSession(path)
+	s.bus = bus
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	options := map[string]any{
 		"max_history_size": bus.EventHistory.MaxHistorySize, "max_history_drop": bus.EventHistory.MaxHistoryDrop,
@@ -431,6 +443,10 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 			operation["invocation_id"] = active.Event.invocationID
 		}
 	}
+	return s.readEvent(event, operation)
+}
+
+func (s *session) readEvent(event *BaseEvent, operation map[string]any) (*BaseEvent, error) {
 	reply, err := s.call(operation)
 	if err != nil && strings.HasPrefix(err.Error(), "Timed out waiting for ") {
 		err = context.DeadlineExceeded
@@ -508,6 +524,19 @@ func (event *BaseEvent) applySnapshot(bus *EventBus, snapshot *BaseEvent) {
 	}
 }
 
+func (reply *coreReply) match(bus *EventBus, i int) *BaseEvent {
+	// A local event already owns a completion subscription. Returning a
+	// detached snapshot would strand callers waiting on that event.
+	if ref, ok := eventHandles.Load(reply.Handles[i]); ok {
+		if original := ref.(weak.Pointer[BaseEvent]).Value(); original != nil {
+			return original
+		}
+	}
+	event := reply.Events[i]
+	event.Bus = bus
+	return event
+}
+
 func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) bool, options *FilterOptions) ([]*BaseEvent, error) {
 	past, window := normalizePast(options.Past)
 	enabled, timeout := normalizeFuture(options.Future)
@@ -534,8 +563,8 @@ func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) b
 		return nil, err
 	}
 	events := reply.Events[:0]
-	for _, event := range reply.Events {
-		event.Bus = bus
+	for i := range reply.Events {
+		event := reply.match(bus, i)
 		if where == nil || where(event) {
 			events = append(events, event)
 		}
@@ -551,8 +580,7 @@ func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) b
 		if len(next.Events) == 0 {
 			break
 		}
-		event := next.Events[0]
-		event.Bus = bus
+		event := next.match(bus, 0)
 		if where(event) {
 			events = append(events, event)
 			break

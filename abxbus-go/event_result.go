@@ -3,6 +3,7 @@ package abxbus
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"sync"
 )
@@ -349,6 +350,10 @@ func decodeResult(data json.RawMessage, kind any) (any, error) {
 }
 
 func (r *EventResult) UnmarshalJSON(data []byte) error {
+	return r.decodeJSON(data, nil)
+}
+
+func (r *EventResult) decodeJSON(data []byte, bus *EventBus) error {
 	// Decode tagged integers directly, without rounding through float64.
 	// Untyped cross-language JSON numbers retain Go's normal float64 type.
 	var parsed struct {
@@ -388,7 +393,22 @@ func (r *EventResult) UnmarshalJSON(data []byte) error {
 	r.StartedAt = parsed.StartedAt
 	r.CompletedAt = parsed.CompletedAt
 	r.Result = nil
-	if len(parsed.Result) != 0 {
+	var target reflect.Type
+	if bus != nil && parsed.Status == EventResultCompleted && parsed.EventBusID == bus.ID {
+		bus.mu.Lock()
+		if h := bus.handlers[parsed.HandlerID]; h != nil {
+			target = h.resultType
+		}
+		bus.mu.Unlock()
+	}
+	if target != nil && len(parsed.Result) != 0 && string(parsed.Result) != "null" {
+		// Converting through map[string]any first loses integer precision.
+		value := reflect.New(target)
+		if err := json.Unmarshal(parsed.Result, value.Interface()); err != nil {
+			return err
+		}
+		r.Result = value.Elem().Interface()
+	} else if len(parsed.Result) != 0 {
 		value, err := decodeResult(parsed.Result, parsed.ResultType)
 		if err != nil {
 			return err

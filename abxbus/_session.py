@@ -370,6 +370,12 @@ class Session:
             if str(exc) != 'stale invocation':
                 raise
 
+    def active_invocation(self) -> int | None:
+        # A task spawned by the handler inherits its ContextVar even if it
+        # runs after the callback returned and no longer owns an invocation.
+        key = self.invocation.get()
+        return key if key is not None and key in self.calls and not self.calls[key].done() else None
+
     def emit(self, event: BaseEvent[Any]) -> None:
         self.start()
         if self.bus.pending_event_queue is None:
@@ -384,7 +390,7 @@ class Session:
             event.event_path = snapshot['event_path']
             event.event_pending_bus_count = snapshot['event_pending_bus_count']
             return
-        invocation = self.invocation.get()
+        invocation = self.active_invocation()
         if invocation is not None and event.event_parent_id is not None:
             reply = self.request('emit_child', invocation_id=invocation, event=event)
             event.event_emitted_by_handler_id = reply['event_emitted_by_handler_id']
@@ -417,7 +423,7 @@ class Session:
             return
         fields: dict[str, Any] = {'event_id': event.event_id, 'options': {'timeout': timeout, 'first_result': first}}
         if immediate:
-            fields['invocation_id'] = self.invocation.get()
+            fields['invocation_id'] = self.active_invocation()
         deliveries = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
         delivered: asyncio.Future[None] | None = None
         if first:
@@ -440,8 +446,12 @@ class Session:
                 assert deliveries is not None
                 deliveries.remove(delivered)
                 delivered.set_result(None)
+        self.apply_snapshot(event, reply)
+
+    def apply_snapshot(self, event: BaseEvent[Any], reply: dict[str, Any]) -> None:
         # Completion and first-result waits can arrive in either order.
-        if event.event_completed_at is not None:
+        # A user-supplied timestamp alone does not establish completion.
+        if event.event_status == EventStatus.COMPLETED:
             return
         record = reply['event']
         record['event_result_type'] = event.event_result_type

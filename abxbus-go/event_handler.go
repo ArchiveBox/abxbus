@@ -38,7 +38,8 @@ type EventHandler struct {
 	HandlerResultTTL    *float64 `json:"handler_result_ttl"`
 	HandlerRegisteredAt string   `json:"handler_registered_at"`
 
-	handler EventHandlerCallable
+	handler    EventHandlerCallable
+	resultType reflect.Type
 }
 
 type EventHandlerTimeoutError struct {

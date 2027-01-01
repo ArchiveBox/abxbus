@@ -241,6 +241,10 @@ func (e *BaseEvent) MarshalJSON() ([]byte, error) {
 }
 
 func (e *BaseEvent) UnmarshalJSON(data []byte) error {
+	return e.decodeJSON(data, nil)
+}
+
+func (e *BaseEvent) decodeJSON(data []byte, bus *EventBus) error {
 	var record map[string]any
 	if err := json.Unmarshal(data, &record); err != nil {
 		return err
@@ -365,8 +369,8 @@ func (e *BaseEvent) UnmarshalJSON(data []byte) error {
 			return err
 		} else if ok {
 			for _, entry := range keyedResults {
-				result, err := EventResultFromJSON(entry.raw)
-				if err != nil {
+				result := &EventResult{}
+				if err := result.decodeJSON(entry.raw, bus); err != nil {
 					return err
 				}
 				if result.HandlerID == "" {
@@ -380,8 +384,8 @@ func (e *BaseEvent) UnmarshalJSON(data []byte) error {
 				return err
 			}
 			for _, raw_result := range resultList {
-				result, err := EventResultFromJSON(raw_result)
-				if err != nil {
+				result := &EventResult{}
+				if err := result.decodeJSON(raw_result, bus); err != nil {
 					return err
 				}
 				e.storeEventResultLocked(result.HandlerID, result)
@@ -746,22 +750,21 @@ func (e *BaseEvent) waitWithContext(ctx context.Context, options ...*EventWaitOp
 		defer cancel()
 		ctx = ctx2
 	}
+	e.mu.Lock()
+	bus, completed := e.Bus, e.EventStatus == "completed"
+	e.mu.Unlock()
+	// Events discovered through another runtime do not have a local
+	// emitter to close doneCh. Wait passively on their Rust owner.
+	if !completed && bus != nil && bus.session != nil {
+		return bus.session.wait(e, false, opts)
+	}
 	if opts.FirstResult {
-		e.mu.Lock()
-		bus := e.Bus
-		e.mu.Unlock()
-		if bus != nil && bus.session != nil {
-			return bus.session.wait(e, false, opts)
-		}
 		if err := e.waitForFirstResultOrCompletion(ctx); err != nil {
 			return nil, err
 		}
 		return e, nil
 	}
-	e.mu.Lock()
-	completedWithoutBus := e.EventStatus == "completed" && e.Bus == nil
-	e.mu.Unlock()
-	if completedWithoutBus {
+	if completed {
 		e.signalCompleted()
 		return e, nil
 	}
@@ -1024,9 +1027,22 @@ func optionalBoolOption(value any, name string, defaultValue bool) bool {
 }
 
 func (e *BaseEvent) ensureResultsReady(ctx context.Context, firstResult bool) error {
-	status := e.status()
+	e.mu.Lock()
+	status, bus := e.EventStatus, e.Bus
+	e.mu.Unlock()
 	if status == "completed" {
 		return nil
+	}
+	if status == "started" && bus != nil && bus.session != nil {
+		// Read sibling outcomes committed since first_result without
+		// waiting for unrelated handlers to complete.
+		if _, err := bus.session.readEvent(e, map[string]any{"type": "get_event", "event_id": e.EventID}); err != nil {
+			return err
+		}
+		status = e.status()
+		if status == "completed" {
+			return nil
+		}
 	}
 	// Read statuses once. An event can complete between two separate
 	// scans for settled and pending results.

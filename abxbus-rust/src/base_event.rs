@@ -624,6 +624,16 @@ impl BaseEvent {
 
     async fn ensure_results_ready(self: &Arc<Self>, first_result: bool) -> Result<(), String> {
         let status = self.inner.lock().event_status;
+        // An earlier first-result delivery cannot describe later siblings.
+        // Inspect the current state without waiting for event completion.
+        #[cfg(all(unix, feature = "tachyon"))]
+        if status == EventStatus::Started {
+            if let Some(bus) = self.event_bus() {
+                if let Some(host) = &bus.transport {
+                    return host.refresh(self);
+                }
+            }
+        }
         if status == EventStatus::Completed {
             return Ok(());
         }

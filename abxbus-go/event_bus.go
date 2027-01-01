@@ -326,11 +326,7 @@ func (b *EventBus) On(args ...any) *EventHandler {
 	if event_name == "" || event_name == "*" {
 		panic(`EventBus.On registers handlers for one concrete event name; use EventBus.OnEventName for wildcard event-name handlers`)
 	}
-	normalizedHandler, err := normalizeEventHandlerCallable(handler)
-	if err != nil {
-		panic(err)
-	}
-	return b.registerHandler(event_name, handler_name, normalizedHandler, options)
+	return b.registerHandler(event_name, handler_name, handler, options)
 }
 
 func parseOnArgs(args []any) (string, string, any, *EventHandler, error) {
@@ -435,15 +431,23 @@ func (b *EventBus) OnEventName(event_pattern string, handler_name string, handle
 	if event_pattern == "" {
 		event_pattern = "*"
 	}
+	return b.registerHandler(event_pattern, handler_name, handler, options)
+}
+
+func (b *EventBus) registerHandler(event_pattern string, handler_name string, handler any, options *EventHandler) *EventHandler {
 	normalizedHandler, err := normalizeEventHandlerCallable(handler)
 	if err != nil {
 		panic(err)
 	}
-	return b.registerHandler(event_pattern, handler_name, normalizedHandler, options)
-}
-
-func (b *EventBus) registerHandler(event_pattern string, handler_name string, normalizedHandler EventHandlerCallable, options *EventHandler) *EventHandler {
 	h := newEventHandler(b.Name, b.ID, event_pattern, handler_name, normalizedHandler, options)
+	// Normalization erases the callback's Go signature. Only a local
+	// declaration can restore named types from the shared JSON result.
+	if b.session != nil && normalizedHandler != nil {
+		fn := reflect.TypeOf(handler)
+		if fn.NumOut() > 0 && fn.Out(0).Kind() != reflect.Interface && !fn.Out(0).Implements(errorInterfaceType) {
+			h.resultType = fn.Out(0)
+		}
+	}
 	b.mu.Lock()
 	_, registered := b.handlers[h.ID]
 	if b.session != nil && !registered {

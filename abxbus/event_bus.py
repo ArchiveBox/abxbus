@@ -1477,9 +1477,13 @@ class EventBus:
                 )
                 history = True
                 while True:
-                    for record in reply['events']:
-                        matched = model.model_validate(record)
-                        matched._session = self._session  # pyright: ignore[reportPrivateUsage]
+                    for handle, record in zip(reply['handles'], reply['events'], strict=True):
+                        # A local match already has a completion subscription.
+                        # Rebuilding it would detach passive waits from the emitter.
+                        matched = self._session.transport.resolve_event(handle)
+                        if matched is None:
+                            matched = model.model_validate(record)
+                            matched._session = self._session  # pyright: ignore[reportPrivateUsage]
                         if where is not None and not where(matched):
                             continue
                         matches.append(matched)

@@ -144,6 +144,8 @@ def test_shared_dispatch(runtime: str):
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
     suites = (
+        'base_event',
+        'event_handler',
         'eventbus_forwarding',
         'eventbus_dispatch_parent_tracking',
         'event_handler_first',
@@ -170,7 +172,7 @@ def test_shared_dispatch(runtime: str):
             'tsx',
             '--test',
             *(
-                f'tests/{suite.replace("eventbus_", "EventBus_").replace("event_handler_", "EventHandler_").replace("event_result", "EventResult")}.test.ts'
+                f'tests/{suite.replace("eventbus_", "EventBus_").replace("event_handler", "EventHandler").replace("event_result", "EventResult").replace("base_event", "BaseEvent")}.test.ts'
                 for suite in suites
             ),
         ]

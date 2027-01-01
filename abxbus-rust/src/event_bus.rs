@@ -3429,7 +3429,6 @@ impl EventBus {
             return;
         }
         Self::validate_event_execution_timeout_fields(&event);
-        event.mark_started();
         let started_at = Instant::now();
         let event_timeout =
             crate::dispatch::event_timeout(event.inner.lock().event_timeout, self.event_timeout);
@@ -3488,6 +3487,11 @@ impl EventBus {
                 .collect()
         };
 
+        // An event with no handlers transitions directly to completed.
+        // Completion assigns the same timestamp to both fields in that case.
+        if !handlers.is_empty() {
+            event.mark_started();
+        }
         let mut dispatch = {
             let inner = event.inner.lock();
             HandlerDispatch::new(

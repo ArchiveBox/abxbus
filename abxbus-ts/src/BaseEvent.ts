@@ -1624,7 +1624,7 @@ export class BaseEvent {
       return this._withEventResultMethods(Promise.reject(new Error('event has no bus attached')))
     }
     if (original.event_bus?._session && original.event_status !== 'completed') {
-      return this._withEventResultMethods(original.event_bus._session.wait(original, true, options).then(() => this))
+      return this._withEventResultMethods(this.event_bus!._processEventImmediately(this, undefined, options))
     }
     original._markBlocksParentCompletionIfAwaitedFromEmittingHandler()
     const resolved_timeout_seconds = options.timeout ?? null
@@ -1681,6 +1681,8 @@ export class BaseEvent {
     const original = this._event_original ?? this
     if (original.event_status === 'pending' && original.event_results.size === 0) {
       await this.now({ first_result: true })
+    } else if (original.event_status === 'started') {
+      original.event_bus?._session?.refresh(original)
     }
     return this._collectResultValues(options, 'registration').at(0)
   }
@@ -1689,6 +1691,8 @@ export class BaseEvent {
     const original = this._event_original ?? this
     if (original.event_status === 'pending' && original.event_results.size === 0) {
       await this.now({ first_result: false })
+    } else if (original.event_status === 'started') {
+      original.event_bus?._session?.refresh(original)
     }
     return this._collectResultValues(options, 'registration')
   }
