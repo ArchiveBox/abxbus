@@ -45,6 +45,40 @@ thread_local! {
     static CURRENT_EVENT_CONCURRENCY: std::cell::RefCell<Option<EventConcurrencyMode>> = const { std::cell::RefCell::new(None) };
 }
 
+// Workers and the transport reader are shared by unrelated handlers. Restore
+// the previous context on nested calls and unwinding, not just normal return.
+struct HandlerContext {
+    bus: Option<String>,
+    event: Option<String>,
+    handler: Option<String>,
+    concurrency: Option<EventConcurrencyMode>,
+}
+
+impl HandlerContext {
+    fn enter(
+        bus: String,
+        event: String,
+        handler: String,
+        concurrency: EventConcurrencyMode,
+    ) -> Self {
+        Self {
+            bus: CURRENT_BUS_ID.replace(Some(bus)),
+            event: CURRENT_EVENT_ID.replace(Some(event)),
+            handler: CURRENT_HANDLER_ID.replace(Some(handler)),
+            concurrency: CURRENT_EVENT_CONCURRENCY.replace(Some(concurrency)),
+        }
+    }
+}
+
+impl Drop for HandlerContext {
+    fn drop(&mut self) {
+        CURRENT_BUS_ID.set(self.bus.take());
+        CURRENT_EVENT_ID.set(self.event.take());
+        CURRENT_HANDLER_ID.set(self.handler.take());
+        CURRENT_EVENT_CONCURRENCY.set(self.concurrency.take());
+    }
+}
+
 struct FindWaiter {
     id: u64,
     pattern: String,
@@ -1633,6 +1667,47 @@ impl EventBus {
     // its name (which can be disambiguated when several cores coexist).
     #[doc(hidden)]
     pub fn emit_shared(&self, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+        self.emit_shared_with_relation(event, false)
+    }
+
+    #[doc(hidden)]
+    pub fn emit_shared_child(
+        &self,
+        event: Arc<BaseEvent>,
+        parent: &Arc<BaseEvent>,
+        handler_id: &str,
+    ) -> Result<Arc<BaseEvent>, String> {
+        let (parent_id, mode) = {
+            let inner = parent.inner.lock();
+            if !inner.event_results.get(handler_id).is_some_and(|result| {
+                result.handler.eventbus_id == self.id && result.status == EventResultStatus::Started
+            }) {
+                return Err("stale invocation".into());
+            }
+            (
+                inner.event_id.clone(),
+                inner.event_concurrency.unwrap_or(self.event_concurrency),
+            )
+        };
+        {
+            let mut child = event.inner.lock();
+            if child.event_id == parent_id {
+                return Err("event cannot be its own parent".into());
+            }
+            // Derive lineage from the live invocation, never the host's snapshot.
+            child.event_parent_id = Some(parent_id.clone());
+            child.event_emitted_by_handler_id = Some(handler_id.to_owned());
+            child.event_blocks_parent_completion = false;
+        }
+        let _guard = HandlerContext::enter(self.id.clone(), parent_id, handler_id.to_owned(), mode);
+        self.emit_shared_with_relation(event, true)
+    }
+
+    fn emit_shared_with_relation(
+        &self,
+        event: Arc<BaseEvent>,
+        child: bool,
+    ) -> Result<Arc<BaseEvent>, String> {
         let _guard = self.runtime.shared_emit.lock();
         let id = event.inner.lock().event_id.clone();
         if self
@@ -1641,7 +1716,7 @@ impl EventBus {
         {
             return Err("duplicate event id".into());
         }
-        Ok(self.emit_base(event))
+        Ok(self.enqueue_base_with_relation(event, false, child))
     }
 
     pub fn emit_child_base(&self, event: Arc<BaseEvent>) -> Arc<BaseEvent> {
@@ -1956,8 +2031,14 @@ impl EventBus {
                 })
             })
         });
-        let (current_bus_id, current_event_id, current_handler_id) = context?;
+        Self::mark_awaited_child(event, context?)
+    }
 
+    fn mark_awaited_child(
+        event: Arc<BaseEvent>,
+        context: (String, String, String),
+    ) -> Option<(String, String, String)> {
+        let (current_bus_id, current_event_id, current_handler_id) = context;
         {
             let mut inner = event.inner.lock();
             if inner.event_parent_id.as_deref() == Some(current_event_id.as_str())
@@ -1985,6 +2066,17 @@ impl EventBus {
         }
 
         Some((current_bus_id, current_event_id, current_handler_id))
+    }
+
+    #[doc(hidden)]
+    pub fn mark_shared_child_awaited(
+        &self,
+        child: Arc<BaseEvent>,
+        parent: &Arc<BaseEvent>,
+        handler_id: &str,
+    ) {
+        let parent_id = parent.inner.lock().event_id.clone();
+        Self::mark_awaited_child(child, (self.id.clone(), parent_id, handler_id.to_owned()));
     }
 
     async fn process_event_immediately_if_queued(
@@ -3541,25 +3633,17 @@ impl EventBus {
                 inner.event_concurrency.unwrap_or(self.event_concurrency),
             )
         };
-        CURRENT_BUS_ID.with(|id| *id.borrow_mut() = Some(self.id.clone()));
-        CURRENT_EVENT_ID.with(|id| *id.borrow_mut() = Some(event_id));
-        CURRENT_HANDLER_ID.with(|id| *id.borrow_mut() = Some(handler_id.clone()));
-        CURRENT_EVENT_CONCURRENCY.with(|mode| *mode.borrow_mut() = Some(event_concurrency));
-        let timed_out = self
-            .run_handler(
-                event,
-                handler,
-                event_started_at,
-                event_timeout,
-                context_snapshot,
-                inline_call,
-            )
-            .await;
-        CURRENT_EVENT_CONCURRENCY.with(|mode| *mode.borrow_mut() = None);
-        CURRENT_HANDLER_ID.with(|id| *id.borrow_mut() = None);
-        CURRENT_EVENT_ID.with(|id| *id.borrow_mut() = None);
-        CURRENT_BUS_ID.with(|id| *id.borrow_mut() = None);
-        timed_out
+        let _guard =
+            HandlerContext::enter(self.id.clone(), event_id, handler_id, event_concurrency);
+        self.run_handler(
+            event,
+            handler,
+            event_started_at,
+            event_timeout,
+            context_snapshot,
+            inline_call,
+        )
+        .await
     }
 
     async fn run_handler(
@@ -3754,17 +3838,14 @@ impl EventBus {
                 .unwrap_or(self.event_concurrency);
             Self::handler_call_executor().spawn(move || {
                 let _context_guard = context_snapshot.map(dcontext::attach_snapshot);
-                CURRENT_BUS_ID.with(|id| *id.borrow_mut() = Some(context_bus_id));
-                CURRENT_EVENT_ID.with(|id| *id.borrow_mut() = Some(context_event_id.clone()));
-                CURRENT_HANDLER_ID.with(|id| *id.borrow_mut() = Some(context_handler_id.clone()));
-                CURRENT_EVENT_CONCURRENCY
-                    .with(|mode| *mode.borrow_mut() = Some(context_event_concurrency));
+                let _handler_guard = HandlerContext::enter(
+                    context_bus_id,
+                    context_event_id.clone(),
+                    context_handler_id.clone(),
+                    context_event_concurrency,
+                );
                 let response = block_on(call(event_clone));
                 Self::clear_handler_context_stale(&context_event_id, &context_handler_id);
-                CURRENT_EVENT_CONCURRENCY.with(|mode| *mode.borrow_mut() = None);
-                CURRENT_HANDLER_ID.with(|id| *id.borrow_mut() = None);
-                CURRENT_EVENT_ID.with(|id| *id.borrow_mut() = None);
-                CURRENT_BUS_ID.with(|id| *id.borrow_mut() = None);
                 let _ = tx.send(response);
             });
 

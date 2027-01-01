@@ -237,6 +237,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let second = emit(8);
     let wait = host.request_async(Request::AwaitEvent {
         event_id: second.clone(),
+        invocation_id: None,
         options: EventWaitOptions {
             timeout: Some(3.),
             ..Default::default()
@@ -258,6 +259,113 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
         .unwrap(),
         Reply::BusIdle { idle: true }
     ));
+}
+
+#[test]
+fn child_emit_belongs_to_the_live_handler_invocation() {
+    let (_dir, _daemon, path) = start();
+    let host = TachyonTransport::connect(&path).unwrap();
+    let other = TachyonTransport::connect(&path).unwrap();
+    let Reply::BusRegistered { bus_id } = host
+        .request(Request::RegisterBus {
+            name: "CrossRuntime".into(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("no bus")
+    };
+    let Reply::HandlerRegistered { handler_id } = host
+        .request(Request::RegisterHandler {
+            bus_id: bus_id.clone(),
+            event_pattern: "PyTsIntResultEvent".into(),
+            handler_name: "double".into(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("no handler")
+    };
+    let Reply::EventEmitted { event_id } = host
+        .request(Request::EmitEvent {
+            bus_id,
+            event: json!({"event_type":"PyTsIntResultEvent","value":7,"label":"parent"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .unwrap()
+    else {
+        panic!("no parent")
+    };
+    let Reply::InvokeHandler { invocation_id, .. } = host
+        .request(Request::WaitInvocation { timeout: Some(5.) })
+        .unwrap()
+    else {
+        panic!("no invocation")
+    };
+    let emit_child = || Request::EmitChild {
+        invocation_id,
+        event: json!({"event_type":"PyTsIntResultEvent","value":14,"label":"child"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    assert!(other.request(emit_child()).is_err());
+    let Reply::EventEmitted { event_id: child_id } = host.request(emit_child()).unwrap() else {
+        panic!("no child")
+    };
+    let wait = host.request_async(Request::AwaitEvent {
+        event_id: child_id.clone(),
+        invocation_id: Some(invocation_id),
+        options: EventWaitOptions {
+            timeout: Some(5.),
+            ..Default::default()
+        },
+    });
+    let Reply::InvokeHandler {
+        invocation_id: child_call,
+        event,
+        ..
+    } = host
+        .request(Request::WaitInvocation { timeout: Some(5.) })
+        .unwrap()
+    else {
+        panic!("no child invocation")
+    };
+    assert_eq!(event["event_parent_id"], event_id);
+    assert_eq!(event["event_emitted_by_handler_id"], handler_id);
+    host.request(Request::HandlerOutcome {
+        invocation_id: child_call,
+        outcome: HandlerOutcome::Completed { result: json!(28) },
+    })
+    .unwrap();
+    let Reply::EventSnapshot { event } = futures::executor::block_on(wait).unwrap() else {
+        panic!("no child snapshot")
+    };
+    assert_eq!(event["event_blocks_parent_completion"], true);
+    host.request(Request::HandlerOutcome {
+        invocation_id,
+        outcome: HandlerOutcome::Completed { result: json!(14) },
+    })
+    .unwrap();
+    assert!(host.request(emit_child()).is_err());
+    let Reply::EventSnapshot { event } = host
+        .request(Request::WaitEventCompleted {
+            event_id,
+            options: EventWaitOptions {
+                timeout: Some(5.),
+                ..Default::default()
+            },
+        })
+        .unwrap()
+    else {
+        panic!("no parent snapshot")
+    };
+    assert_eq!(
+        event["event_results"][handler_id]["event_children"],
+        json!([child_id])
+    );
 }
 
 #[test]

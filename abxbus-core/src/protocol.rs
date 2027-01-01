@@ -37,12 +37,17 @@ pub enum HostToCoreMessage {
         bus_id: String,
         event: Map<String, Value>,
     },
+    EmitChild {
+        invocation_id: u64,
+        event: Map<String, Value>,
+    },
     ForwardEvent {
         bus_id: String,
         event_id: String,
     },
     AwaitEvent {
         event_id: String,
+        invocation_id: Option<u64>,
         #[serde(default)]
         options: EventWaitOptions,
     },

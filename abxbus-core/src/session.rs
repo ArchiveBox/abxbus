@@ -27,6 +27,13 @@ pub trait EventStore: Send + Sync {
         -> Result<Arc<EventBus>, String>;
     fn unregister_bus(&self, bus_id: &str);
     fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String>;
+    fn emit_child(
+        &self,
+        bus: &EventBus,
+        event: Arc<BaseEvent>,
+        parent: &Arc<BaseEvent>,
+        handler_id: &str,
+    ) -> Result<Arc<BaseEvent>, String>;
 }
 
 struct RegisteredBus {
@@ -89,6 +96,16 @@ impl EventStore for InMemoryStore {
 
     fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
         bus.emit_shared(event)
+    }
+
+    fn emit_child(
+        &self,
+        bus: &EventBus,
+        event: Arc<BaseEvent>,
+        parent: &Arc<BaseEvent>,
+        handler_id: &str,
+    ) -> Result<Arc<BaseEvent>, String> {
+        bus.emit_shared_child(event, parent, handler_id)
     }
 }
 
@@ -417,6 +434,29 @@ impl<S: EventStore + 'static> Session<S> {
                 state.events.insert(event_id.clone(), event);
                 Ok(Reply::EventEmitted { event_id })
             }
+            Request::EmitChild {
+                invocation_id,
+                event,
+            } => {
+                let child = BaseEvent::try_new("", event)?;
+                let event_id = child.inner.lock().event_id.clone();
+                let mut state = self.state.lock();
+                let call = state
+                    .invocations
+                    .get(&invocation_id)
+                    .ok_or("stale invocation")?;
+                if state.events.contains_key(&event_id) {
+                    return Err("duplicate event id".into());
+                }
+                let child = self.core.store.emit_child(
+                    &state.buses[&call.bus_id],
+                    child,
+                    &call.event,
+                    &call.handler_id,
+                )?;
+                state.events.insert(event_id.clone(), child);
+                Ok(Reply::EventEmitted { event_id })
+            }
             Request::ForwardEvent { bus_id, event_id } => {
                 let bus = self.bus(&bus_id)?;
                 self.core.store.emit_event(&bus, self.event(&event_id)?)?;
@@ -448,6 +488,7 @@ impl<S: EventStore + 'static> Session<S> {
             Request::AwaitEvent {
                 ref event_id,
                 ref options,
+                ..
             }
             | Request::WaitEventCompleted {
                 ref event_id,
@@ -457,7 +498,19 @@ impl<S: EventStore + 'static> Session<S> {
                 if let Some(timeout) = options.timeout {
                     duration(timeout)?;
                 }
-                if matches!(request, Request::AwaitEvent { .. }) {
+                if let Request::AwaitEvent { invocation_id, .. } = request {
+                    if let Some(id) = invocation_id {
+                        let state = self.state.lock();
+                        let call = state.invocations.get(&id).ok_or("stale invocation")?;
+                        if !is_running(&call.event, &call.handler_id) {
+                            return Err("stale invocation".into());
+                        }
+                        state.buses[&call.bus_id].mark_shared_child_awaited(
+                            event.clone(),
+                            &call.event,
+                            &call.handler_id,
+                        );
+                    }
                     event.now_with_options(options.clone()).await?;
                 } else {
                     event.wait_with_options(options.clone()).await?;
