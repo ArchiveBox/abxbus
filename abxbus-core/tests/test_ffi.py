@@ -161,32 +161,21 @@ def test_shared_dispatch(runtime: str):
             'pytest',
             'tests/test_eventbus_forwarding.py',
             'tests/test_event_handler_first.py',
-            'tests/test_eventbus_dispatch_parent_tracking.py',
             '-k',
-            ' or '.join(
-                cases
-                + first
-                + [
-                    'basic_parent_tracking',
-                    'multi_level_parent_tracking',
-                    'test_event_children_tracking',
-                    'nested_event_children_tracking',
-                    'parent_completion_waits_for_awaited_children',
-                    'test_multiple_handlers_event_children',
-                ]
-            ),
+            ' or '.join(cases + first),
         ]
+        parent = [sys.executable, '-m', 'pytest', 'tests/test_eventbus_dispatch_parent_tracking.py']
     elif runtime == 'ts':
         args = [
             'node',
             '--import',
             'tsx',
             '--test',
-            '--test-name-pattern=' + '|'.join(cases + first + ['event_children tracks', 'multiple parent handlers contribute']),
+            '--test-name-pattern=' + '|'.join(cases + first),
             'tests/EventBus_forwarding.test.ts',
             'tests/EventHandler_first.test.ts',
-            'tests/EventBus_dispatch_parent_tracking.test.ts',
         ]
+        parent = ['node', '--import', 'tsx', '--test', 'tests/EventBus_dispatch_parent_tracking.test.ts']
     elif runtime == 'go':
         args = [
             'go',
@@ -194,9 +183,10 @@ def test_shared_dispatch(runtime: str):
             '-count=1',
             '-v',
             '-run',
-            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL|TestEventParallelFirstRacesAndCancelsNonWinners|TestEventHandlerCompletionExplicitFirstCancelsParallelLosers|TestEventChildrenTrackDirectAndNestedDescendants',
+            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL|TestEventParallelFirstRacesAndCancelsNonWinners|TestEventHandlerCompletionExplicitFirstCancelsParallelLosers',
             './tests',
         ]
+        parent = ['go', 'test', '-count=1', '-v', './tests/eventbus_dispatch_parent_tracking_test.go']
     else:
         args = [
             'cargo',
@@ -208,19 +198,17 @@ def test_shared_dispatch(runtime: str):
             'test_eventbus_forwarding',
             '--test',
             'test_event_handler_first',
-            '--test',
-            'test_eventbus_dispatch_parent_tracking',
             '--',
             *cases,
             *first,
-            'test_event_children_tracks',
-            'test_multiple_parent_handlers_contribute',
         ]
+        parent = ['cargo', 'test', '--locked', '--features', 'tachyon', '--test', 'test_eventbus_dispatch_parent_tracking']
     with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
         assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
         subprocess.run(args, cwd=cwd, env=env, check=True)
+        subprocess.run(parent, cwd=cwd, env=env, check=True)
 
 
 async def test_python_typescript_go_rust_tachyon():

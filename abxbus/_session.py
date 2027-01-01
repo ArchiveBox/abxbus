@@ -130,7 +130,11 @@ class Session:
 
     def children(self, event: BaseEvent[Any]) -> list[BaseEvent[Any]]:
         reply = self.request('event_children', bus_id=self.bus.id, event_id=event.event_id)
-        return [self.hydrate(record) for record in reply['events']]
+        children: list[BaseEvent[Any]] = []
+        for handle, record in zip(reply['handles'], reply['events'], strict=True):
+            original = self.transport.resolve_event(handle)
+            children.append(original if original is not None else self.hydrate(record))
+        return children
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
         return _decode(self.transport.request(to_json({'type': operation, **fields})))
@@ -256,7 +260,9 @@ class Session:
             return
         invocation = self.invocation.get()
         if invocation is not None and event.event_parent_id is not None:
-            self.request('emit_child', invocation_id=invocation, event=event)
+            reply = self.request('emit_child', invocation_id=invocation, event=event)
+            event.event_emitted_by_handler_id = reply['event_emitted_by_handler_id']
+            self.transport.bind_event(reply['handle'], event)
         else:
             self.request('emit_event', bus_id=self.bus.id, event=event)
         if self.bus.label not in event.event_path:

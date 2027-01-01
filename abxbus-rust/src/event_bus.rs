@@ -1787,8 +1787,11 @@ impl EventBus {
             if child.event_id == parent_id {
                 return Err("event cannot be its own parent".into());
             }
-            // Derive lineage from the live invocation, never the host's snapshot.
-            child.event_parent_id = Some(parent_id.clone());
+            // Explicit lineage is part of the event payload. Only the active
+            // invocation can establish ownership and block its own completion.
+            child
+                .event_parent_id
+                .get_or_insert_with(|| parent_id.clone());
             child.event_emitted_by_handler_id = Some(handler_id.to_owned());
             child.event_blocks_parent_completion = false;
         }
@@ -3084,7 +3087,7 @@ impl EventBus {
             if !visited.insert(current_id.clone()) {
                 return false;
             }
-            let Some(current_event) = self.runtime.events.lock().get(&current_id).cloned() else {
+            let Some(current_event) = self.event_by_id(&current_id) else {
                 return false;
             };
             let current_parent = current_event.inner.lock().event_parent_id.clone();

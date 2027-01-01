@@ -182,7 +182,7 @@ export class Session {
       outcome = { status: 'completed', result: returned instanceof BaseEvent ? returned.toJSON() : (returned ?? null) }
     } catch (error) {
       if (error instanceof EventHandlerAbortedError && this.calls.get(call.invocation_id)?.error === error) return
-      outcome = { status: 'error', error: String(error) }
+      outcome = { status: 'error', error: error instanceof Error ? error.message : String(error) }
     } finally {
       this.calls.delete(call.invocation_id)
     }

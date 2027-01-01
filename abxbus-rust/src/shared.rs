@@ -249,12 +249,20 @@ impl TachyonTransport {
                 event: payload,
             },
         };
-        let Reply::EventEmitted { event_id, .. } = self.request_sync(request)? else {
+        let Reply::EventEmitted {
+            event_id,
+            event_parent_id,
+            event_emitted_by_handler_id,
+            ..
+        } = self.request_sync(request)?
+        else {
             return Err("expected event_emitted".into());
         };
         event.set_runtime_eventbus_id(Some(bus.id_ref.clone()));
         {
             let mut inner = event.inner.lock();
+            inner.event_parent_id = event_parent_id;
+            inner.event_emitted_by_handler_id = event_emitted_by_handler_id;
             inner.event_path.push(bus.label());
             inner.event_pending_bus_count += 1;
         }
@@ -292,6 +300,12 @@ impl TachyonTransport {
         Ok(())
     }
 
+    pub(crate) fn refresh(&self, event: &Arc<BaseEvent>) -> Result<(), String> {
+        let event_id = event.inner.lock().event_id.clone();
+        let reply = self.request_sync(Request::GetEvent { event_id })?;
+        Self::apply(event, reply)
+    }
+
     pub(crate) async fn wait(
         &self,
         event: &Arc<BaseEvent>,
@@ -306,6 +320,16 @@ impl TachyonTransport {
             inner.event_id.clone()
         };
         let request = if immediate {
+            // A typed child exposes its blocking flag even while the caller
+            // is suspended. Only the invocation that emitted it may set it.
+            if let Some((parent_id, handler_id)) = EventBus::current_handler_context() {
+                let mut data = event.inner.lock();
+                if data.event_parent_id.as_ref() == Some(&parent_id)
+                    && data.event_emitted_by_handler_id.as_ref() == Some(&handler_id)
+                {
+                    data.event_blocks_parent_completion = true;
+                }
+            }
             Request::AwaitEvent {
                 event_id,
                 invocation_id: INVOCATION.get(),
@@ -328,11 +352,21 @@ impl TachyonTransport {
         let snapshot = BaseEvent::try_from_json_value(payload)?;
         let mut inner = event.inner.lock();
         if inner.event_status != EventStatus::Completed {
-            *inner = Arc::try_unwrap(snapshot)
+            let data = Arc::try_unwrap(snapshot)
                 .ok()
                 .expect("unique snapshot")
                 .inner
                 .into_inner();
+            // A typed caller can edit the payload or its options between
+            // reads. Only lifecycle fields belong to the remote execution.
+            inner.event_status = data.event_status;
+            inner.event_started_at = data.event_started_at;
+            inner.event_completed_at = data.event_completed_at;
+            inner.event_path = data.event_path;
+            inner.event_pending_bus_count = data.event_pending_bus_count;
+            inner.event_blocks_parent_completion = data.event_blocks_parent_completion;
+            inner.event_results = data.event_results;
+            inner.event_result_order = data.event_result_order;
             if inner.event_status == EventStatus::Completed {
                 event.completed.notify(usize::MAX);
             }

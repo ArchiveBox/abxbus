@@ -361,6 +361,16 @@ pub trait TypedEventObject:
         };
         if let Some(event) = self._attached_inner_event() {
             sync_inner_event_from_payload::<Self>(&event, payload_map);
+            #[cfg(all(unix, feature = "tachyon"))]
+            if event.inner.lock().event_status != crate::types::EventStatus::Completed {
+                // The caller may inspect a parent while a remote handler is
+                // suspended. A final completion delivery alone is too late.
+                if let Some(bus) = event.event_bus() {
+                    if let Some(host) = &bus.transport {
+                        host.refresh(&event).expect("get_event");
+                    }
+                }
+            }
             return event;
         }
         build_inner_event_from_payload::<Self>(payload_map)

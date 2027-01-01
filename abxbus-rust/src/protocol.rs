@@ -156,6 +156,8 @@ pub enum CoreToHostMessage {
     EventEmitted {
         event_id: String,
         handle: String,
+        event_parent_id: Option<String>,
+        event_emitted_by_handler_id: Option<String>,
     },
     InvokeHandler {
         invocation_id: u64,

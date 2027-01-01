@@ -186,8 +186,7 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 	}
 	var reply coreReply
 	if active := bus.locks.currentHandler().result; active != nil && event.EventParentID != nil && *event.EventParentID == active.EventID {
-		event.invocationID = active.Event.invocationID
-		reply = s.must(map[string]any{"type": "emit_child", "invocation_id": event.invocationID, "event": event})
+		reply = s.must(map[string]any{"type": "emit_child", "invocation_id": active.Event.invocationID, "event": event})
 	} else {
 		reply = s.must(map[string]any{"type": "emit_event", "bus_id": bus.ID, "event": event})
 	}
@@ -219,8 +218,10 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 		"options": map[string]any{"timeout": options.Timeout, "first_result": options.FirstResult}}
 	if immediate {
 		operation["type"] = "await_event"
-		if event.invocationID != 0 {
-			operation["invocation_id"] = event.invocationID
+		// A child may be awaited later by a completely unrelated caller.
+		// Only the handler actually issuing Now can block its own completion.
+		if active := event.Bus.locks.currentHandler().result; active != nil {
+			operation["invocation_id"] = active.Event.invocationID
 		}
 	}
 	reply, err := s.call(operation)

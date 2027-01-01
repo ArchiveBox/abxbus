@@ -26,16 +26,38 @@ mod _core {
 
     #[cfg(all(unix, feature = "tachyon"))]
     #[pyclass(frozen)]
-    struct TachyonTransport(crate::tachyon::TachyonTransport);
+    struct TachyonTransport {
+        transport: crate::tachyon::TachyonTransport,
+        handles: Py<PyAny>,
+    }
 
     #[cfg(all(unix, feature = "tachyon"))]
     #[pymethods]
     impl TachyonTransport {
         #[new]
         fn new(py: Python<'_>, path: String) -> PyResult<Self> {
-            py.detach(|| crate::tachyon::TachyonTransport::connect(path.as_ref()))
-                .map(Self)
-                .map_err(Into::into)
+            let transport =
+                py.detach(|| crate::tachyon::TachyonTransport::connect(path.as_ref()))?;
+            let handles = py
+                .import("weakref")?
+                .getattr("WeakValueDictionary")?
+                .call0()?
+                .unbind();
+            Ok(Self { transport, handles })
+        }
+
+        // Only a handle returned by the daemon can identify a live object.
+        // No ID lookup or history membership is inferred from Python objects.
+        fn bind_event(&self, py: Python<'_>, handle: &str, event: Py<PyAny>) -> PyResult<()> {
+            self.handles.bind(py).set_item(handle, event)
+        }
+
+        fn resolve_event(&self, py: Python<'_>, handle: &str) -> PyResult<Py<PyAny>> {
+            Ok(self
+                .handles
+                .bind(py)
+                .call_method1("get", (handle,))?
+                .unbind())
         }
 
         fn request(&self, py: Python<'_>, request: &[u8]) -> PyResult<Vec<u8>> {
@@ -43,7 +65,7 @@ mod _core {
             let operation = serde_json::from_slice(request)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
             py.detach(|| {
-                self.0
+                self.transport
                     .request(operation)
                     .and_then(|reply| serde_json::to_vec(&reply).map_err(|e| e.to_string()))
             })
@@ -62,7 +84,7 @@ mod _core {
             // Submit before returning so the next sync operation cannot
             // overtake this one. Never occupy a Python executor thread per
             // wait: a full executor would deadlock on nested handler calls.
-            let reply = py.detach(|| self.0.request_async(operation));
+            let reply = py.detach(|| self.transport.request_async(operation));
             crate::reply_pool().spawn_ok(async move {
                 let value = reply
                     .await

@@ -176,6 +176,23 @@ struct State {
     closed: bool,
 }
 
+impl State {
+    fn emitted(&mut self, event_id: String, event: Arc<BaseEvent>) -> Reply {
+        // Return lineage with the handle so the host sees the authoritative
+        // parent immediately, even if the new event is still queued.
+        let data = event.inner.lock();
+        let reply = Reply::EventEmitted {
+            event_id: event_id.clone(),
+            handle: event.handle(),
+            event_parent_id: data.event_parent_id.clone(),
+            event_emitted_by_handler_id: data.event_emitted_by_handler_id.clone(),
+        };
+        drop(data);
+        self.events.insert(event_id, event);
+        reply
+    }
+}
+
 pub struct Session<S: EventStore = InMemoryStore> {
     core: Arc<Core<S>>,
     state: Mutex<State>,
@@ -491,9 +508,7 @@ impl<S: EventStore + 'static> Session<S> {
                     return Err("duplicate event id".into());
                 }
                 let event = self.core.store.emit_event(&bus, event)?;
-                let handle = event.handle();
-                state.events.insert(event_id.clone(), event);
-                Ok(Reply::EventEmitted { event_id, handle })
+                Ok(state.emitted(event_id, event))
             }
             Request::EmitChild {
                 invocation_id,
@@ -515,9 +530,7 @@ impl<S: EventStore + 'static> Session<S> {
                     &call.event,
                     &call.handler_id,
                 )?;
-                let handle = child.handle();
-                state.events.insert(event_id.clone(), child);
-                Ok(Reply::EventEmitted { event_id, handle })
+                Ok(state.emitted(event_id, child))
             }
             Request::ForwardEvent { bus_id, event_id } => {
                 let event = self

@@ -1,12 +1,16 @@
 import asyncio
 import contextvars
 from collections.abc import Callable
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
+
+from abxbus.base_event import BaseEvent
 
 T = TypeVar('T')
 
 class TachyonTransport:
     def __init__(self, path: str) -> None: ...
+    def bind_event(self, handle: str, event: BaseEvent[Any]) -> None: ...
+    def resolve_event(self, handle: str) -> BaseEvent[Any] | None: ...
     def request(self, request: bytes) -> bytes: ...
     def request_async(self, request: bytes, callback: Callable[[bytes | None, str | None], None]) -> None: ...
 
