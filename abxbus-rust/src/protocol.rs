@@ -38,6 +38,10 @@ pub enum HostToCoreMessage {
     RegisterBus {
         name: String,
         #[serde(default)]
+        include_result_types: bool,
+        #[serde(default)]
+        first_result_snapshot: bool,
+        #[serde(default)]
         options: EventBusOptions,
     },
     UnregisterBus {
@@ -130,6 +134,10 @@ pub enum HostToCoreMessage {
     WaitInvocation {
         timeout: Option<f64>,
     },
+    EventResultUpdate {
+        invocation_id: u64,
+        result: Value,
+    },
     HandlerOutcome {
         invocation_id: u64,
         outcome: HandlerOutcome,
@@ -140,8 +148,14 @@ pub enum HostToCoreMessage {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HandlerOutcome {
-    Completed { result: Value },
-    Error { error: String },
+    Completed {
+        result: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_type: Option<String>,
+    },
+    Error {
+        error: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -163,10 +177,12 @@ pub enum CoreToHostMessage {
         invocation_id: u64,
         handler_id: String,
         bus_id: String,
+        handle: String,
         event: Value,
     },
     CancelHandler {
         invocation_id: u64,
+        error: String,
     },
     EventSnapshot {
         event: Value,

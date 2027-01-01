@@ -1773,7 +1773,7 @@ impl EventBus {
         let (parent_id, mode) = {
             let inner = parent.inner.lock();
             if !inner.event_results.get(handler_id).is_some_and(|result| {
-                result.handler.eventbus_id == self.id && result.status == EventResultStatus::Started
+                result.handler.eventbus_id == self.id && result.invocation_active()
             }) {
                 return Err("stale invocation".into());
             }
@@ -3907,15 +3907,21 @@ impl EventBus {
             return false;
         };
         current.release_queue_jump_pauses();
-        if current.status != EventResultStatus::Started {
+        if !current.invocation_active() {
             return false;
         }
         current.completed_at = Some(now_iso());
         match outcome {
             Ok(value) => {
+                // The host's outcome has already been received. Drop the
+                // interrupt listener even for previously published results.
+                current.interrupt();
                 current.status = EventResultStatus::Completed;
                 current.result = Some(value);
                 let included = Self::is_winner(current);
+                if included {
+                    event.capture_first_result(&inner);
+                }
                 drop(inner);
                 if included {
                     event.result_ready.notify(usize::MAX);

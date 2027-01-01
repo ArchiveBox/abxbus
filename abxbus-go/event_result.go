@@ -263,7 +263,13 @@ func (r *EventResult) MarshalJSON() ([]byte, error) {
 }
 
 func (r *EventResult) UnmarshalJSON(data []byte) error {
-	var parsed eventResultJSON
+	// Decode tagged integers directly, without rounding through float64.
+	// Untyped cross-language JSON numbers retain Go's normal float64 type.
+	var parsed struct {
+		eventResultJSON
+		ResultType string          `json:"result_type"`
+		Result     json.RawMessage `json:"result"`
+	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return err
 	}
@@ -291,7 +297,18 @@ func (r *EventResult) UnmarshalJSON(data []byte) error {
 	r.EventBusID = parsed.EventBusID
 	r.StartedAt = parsed.StartedAt
 	r.CompletedAt = parsed.CompletedAt
-	r.Result = parsed.Result
+	r.Result = nil
+	if parsed.ResultType == "integer" {
+		var value int
+		if err := json.Unmarshal(parsed.Result, &value); err != nil {
+			return err
+		}
+		r.Result = value
+	} else if len(parsed.Result) != 0 {
+		if err := json.Unmarshal(parsed.Result, &r.Result); err != nil {
+			return err
+		}
+	}
 	r.Error = parsed.Error
 	r.EventChildIDs = append([]string{}, parsed.EventChildren...)
 	r.EventChildren = nil

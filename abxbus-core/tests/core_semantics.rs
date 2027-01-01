@@ -12,6 +12,8 @@ fn attach(core: &Arc<Core>, name: &str) -> (Arc<Session>, String) {
     let host = core.connect();
     let Reply::BusRegistered { bus_id } = host
         .dispatch(Request::RegisterBus {
+            include_result_types: false,
+            first_result_snapshot: false,
             name: name.into(),
             options: EventBusOptions {
                 max_history_size: Some(0),
@@ -79,6 +81,7 @@ fn outcome(invocation_id: u64, result: i32) -> Request {
     Request::HandlerOutcome {
         invocation_id,
         outcome: HandlerOutcome::Completed {
+            result_type: None,
             result: result.into(),
         },
     }

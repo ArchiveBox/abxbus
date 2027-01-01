@@ -27,7 +27,15 @@ if TYPE_CHECKING:
 
 _ERRORS: dict[str, type[BaseException]] = {
     error.__name__: error
-    for error in (EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerResultSchemaError, EventHandlerTimeoutError)
+    for error in (
+        EventHandlerAbortedError,
+        EventHandlerCancelledError,
+        EventHandlerResultSchemaError,
+        EventHandlerTimeoutError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+    )
 }
 
 
@@ -112,7 +120,7 @@ class Session:
             'event_handler_detect_file_paths': bus.event_handler_detect_file_paths,
             'max_handler_recursion_depth': bus.max_handler_recursion_depth,
         }
-        bus.id = self.request('register_bus', name=bus.name, options=options)['bus_id']
+        bus.id = self.request('register_bus', name=bus.name, options=options, first_result_snapshot=True)['bus_id']
         bus.event_history = _EventHistory(self, bus.event_history)
 
     def hydrate(self, record: dict[str, Any]) -> BaseEvent[Any]:
@@ -226,10 +234,24 @@ class Session:
             event = self.event_types[handler_id].model_validate(call['event'])
             event._session = self  # pyright: ignore[reportPrivateUsage]
             handler = self.bus.handlers[handler_id]
+            current = event.event_results[handler_id]
+            current.handler = handler
+            current.result_type = event.event_result_type
+            owner = self.transport.resolve_event(call['handle'])
+            if owner is not None and owner.event_status != EventStatus.COMPLETED:
+                owner.event_results[handler_id] = current
+
+            def publish(value: Any) -> None:
+                self.request('event_result_update', invocation_id=call['invocation_id'], result=value)
+
+            current._publish_result = publish  # pyright: ignore[reportPrivateUsage]
             with self.bus._run_with_handler_dispatch_context(event, handler_id):  # pyright: ignore[reportPrivateUsage]
                 callback = handler._handler_async  # pyright: ignore[reportPrivateUsage]
                 assert callback is not None
-                result = await callback(event)
+                try:
+                    result = await callback(event)
+                finally:
+                    current._publish_result = None  # pyright: ignore[reportPrivateUsage]
                 if isinstance(result, BaseException):
                     raise result
                 if result is not None and not isinstance(result, BaseEvent) and event.event_result_type is not None:
@@ -239,7 +261,9 @@ class Session:
                 )
         except Exception as exc:
             reply = self.submit(
-                'handler_outcome', invocation_id=call['invocation_id'], outcome={'status': 'error', 'error': str(exc)}
+                'handler_outcome',
+                invocation_id=call['invocation_id'],
+                outcome={'status': 'error', 'error': f'{type(exc).__name__}: {exc}'},
             )
         try:
             await reply
@@ -264,7 +288,8 @@ class Session:
             event.event_emitted_by_handler_id = reply['event_emitted_by_handler_id']
             self.transport.bind_event(reply['handle'], event)
         else:
-            self.request('emit_event', bus_id=self.bus.id, event=event)
+            reply = self.request('emit_event', bus_id=self.bus.id, event=event)
+            self.transport.bind_event(reply['handle'], event)
         if self.bus.label not in event.event_path:
             event.event_path.append(self.bus.label)
         if event.event_status == EventStatus.COMPLETED:
@@ -291,11 +316,43 @@ class Session:
         fields: dict[str, Any] = {'event_id': event.event_id, 'options': {'timeout': timeout, 'first_result': first}}
         if immediate:
             fields['invocation_id'] = self.invocation.get()
-        reply = await self.submit('await_event' if immediate else 'wait_event_completed', **fields)
+        deliveries = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
+        delivered: asyncio.Future[None] | None = None
+        if first:
+            if deliveries is None:
+                deliveries = set[asyncio.Future[None]]()
+                event._first_deliveries = deliveries  # pyright: ignore[reportPrivateUsage]
+            delivered = asyncio.get_running_loop().create_future()
+            deliveries.add(delivered)
+        try:
+            reply = await self.submit('await_event' if immediate else 'wait_event_completed', **fields)
+            if not first:
+                # Transport replies can arrive out of order. Deliver the
+                # earlier Rust snapshot before overwriting this same object
+                # with completion, without blocking any handler or the bus.
+                pending = event._first_deliveries  # pyright: ignore[reportPrivateUsage]
+                if pending:
+                    await asyncio.wait(pending)
+        finally:
+            if delivered is not None:
+                assert deliveries is not None
+                deliveries.remove(delivered)
+                delivered.set_result(None)
         # Completion and first-result waits can arrive in either order.
         if event.event_completed_at is not None:
             return
         record = reply['event']
+        for key, result in record.get('event_results', {}).items():
+            value = result.get('result')
+            if isinstance(value, dict) and 'event_type' in value and 'event_id' in value:
+                # The daemon only knows the event schema. Restore the exact
+                # local return class where the registered callback provides it.
+                handler = self.bus.handlers.get(key)
+                model = getattr(handler.handler, '__annotations__', {}).get('return') if handler else None
+                if isinstance(model, type) and issubclass(model, BaseEvent) and model.__name__ == value['event_type']:
+                    result['result'] = cast(type[BaseEvent[Any]], model).model_validate(value)
+                else:
+                    result['result'] = BaseEvent[Any].model_validate(value)
         snapshot = type(event).model_validate(record)
         if any(result.get('event_children') for result in record.get('event_results', {}).values()):
             for child in self.children(event):

@@ -26,11 +26,16 @@ type Transport = {
 // instances and leave the error field undefined on success.
 function hydrate<T extends BaseEvent>(event: T): T {
   for (const result of event.event_results.values()) {
+    const value: unknown = result.result
+    if (value && typeof value === 'object' && 'event_type' in value && 'event_id' in value) {
+      result.result = BaseEvent.fromJSON(value) as typeof result.result
+    }
     const error = result.error as { type: string; message: string } | null
     if (!error) {
       result.error = undefined
       continue
     }
+    if (result.result === null) result.result = undefined
     const cause = new Error(error.message)
     const params = { event_result: result, cause }
     switch (error.type) {

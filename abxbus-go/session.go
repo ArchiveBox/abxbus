@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -34,6 +35,7 @@ type coreReply struct {
 	Handles      []string     `json:"handles"`
 	Idle         bool         `json:"idle"`
 	Message      string       `json:"message"`
+	Error        string       `json:"error"`
 }
 
 var replies sync.Map
@@ -99,7 +101,7 @@ func connectSession(bus *EventBus, path, id string) *session {
 	if id != "" {
 		options["id"] = id
 	}
-	bus.ID = s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options}).BusID
+	bus.ID = s.must(map[string]any{"type": "register_bus", "name": bus.Name, "options": options, "include_result_types": true}).BusID
 	return s
 }
 
@@ -119,8 +121,8 @@ func (s *session) listen(bus *EventBus) {
 			return
 		}
 		if call.Type == "cancel_handler" {
-			if cancel, ok := calls.LoadAndDelete(call.InvocationID); ok {
-				cancel.(context.CancelFunc)()
+			if interrupt, ok := calls.LoadAndDelete(call.InvocationID); ok {
+				interrupt.(func(string))(call.Error)
 			}
 			continue
 		}
@@ -130,7 +132,14 @@ func (s *session) listen(bus *EventBus) {
 		// Rust controls concurrency and order. A handler may itself need
 		// a second callback on this connection before it can return.
 		ctx, cancel := context.WithCancel(s.ctx)
-		calls.Store(call.InvocationID, cancel)
+		result := call.Event.EventResults[call.HandlerID]
+		calls.Store(call.InvocationID, func(reason string) {
+			if reason == "EventHandlerAbortedError: Aborted: first result resolved" {
+				reason = "Aborted running handler due to first-completion mode"
+			}
+			result.markError(errors.New(reason))
+			cancel()
+		})
 		go func() {
 			defer calls.Delete(call.InvocationID)
 			defer cancel()
@@ -146,8 +155,8 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 		event := call.Event
 		event.Bus = bus
 		event.invocationID = call.InvocationID
-		result := NewEventResult(event, h)
-		result.markStarted()
+		result := event.EventResults[call.HandlerID]
+		result.Event, result.Handler = event, h
 		ctx = context.WithValue(ctx, handlerExecutionContextKey{}, result)
 		err = bus.locks.runWithHandlerDispatchContext(result, ctx, func() error {
 			var handlerErr error
@@ -162,6 +171,9 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 		return
 	}
 	outcome := map[string]any{"status": "completed", "result": value}
+	if _, ok := value.(int); ok {
+		outcome["result_type"] = "integer"
+	}
 	if err != nil {
 		outcome = map[string]any{"status": "error", "error": err.Error()}
 	}
@@ -225,6 +237,9 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 		}
 	}
 	reply, err := s.call(operation)
+	if err != nil && strings.HasPrefix(err.Error(), "Timed out waiting for ") {
+		err = context.DeadlineExceeded
+	}
 	if err == nil {
 		err = s.resolveChildren(event.Bus, reply.Event)
 	}

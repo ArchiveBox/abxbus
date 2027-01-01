@@ -41,6 +41,10 @@ pub struct EventResult {
     // Only a remote invocation needs an interrupt across the transport.
     // Local callbacks should pay no allocation cost for a cancellation signal.
     interrupted: Option<Arc<event_listener::Event>>,
+    // JSON alone cannot distinguish an untyped native integer from a
+    // JavaScript number. Keep that distinction out of public event JSON.
+    #[doc(hidden)]
+    pub result_type: Option<String>,
 }
 
 impl Serialize for EventResult {
@@ -131,6 +135,7 @@ impl<'de> Deserialize<'de> for EventResult {
                 event_children: nested.event_children,
                 queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
                 interrupted: None,
+                result_type: None,
             });
         }
 
@@ -154,6 +159,7 @@ impl EventResult {
             event_children: vec![],
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
+            result_type: None,
         }
     }
 
@@ -161,6 +167,12 @@ impl EventResult {
         self.interrupted
             .get_or_insert_with(Default::default)
             .listen()
+    }
+
+    #[doc(hidden)]
+    pub fn invocation_active(&self) -> bool {
+        self.status == EventResultStatus::Started
+            || (self.status == EventResultStatus::Completed && self.interrupted.is_some())
     }
 
     pub(crate) fn interrupt(&mut self) {
@@ -395,6 +407,9 @@ impl EventResult {
             "EventHandlerCancelledError",
             "EventHandlerTimeoutError",
             "EventHandlerResultSchemaError",
+            "RuntimeError",
+            "ValueError",
+            "TypeError",
             "Exception",
         ] {
             let prefix = format!("{error_type}: ");
@@ -546,6 +561,7 @@ impl EventResult {
             event_children,
             queue_jump_pause_releases: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
+            result_type: None,
         })
     }
 }

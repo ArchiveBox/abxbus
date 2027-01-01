@@ -55,6 +55,9 @@ pub struct BaseEvent {
     pub inner: Mutex<BaseEventData>,
     pub completed: Event,
     pub(crate) result_ready: Event,
+    // Only an IPC caller that needs the state at the first result installs
+    // a listener. The event must not retain a snapshot once waiters leave.
+    first_snapshot: std::sync::OnceLock<Mutex<std::sync::Weak<std::sync::OnceLock<Value>>>>,
     runtime_eventbus_id: Mutex<Option<Arc<str>>>,
     // Distinguish two independent live objects with the same user-supplied
     // event_id. Never include process handles in the public event JSON.
@@ -332,6 +335,7 @@ impl BaseEvent {
             }),
             completed: Event::new(),
             result_ready: Event::new(),
+            first_snapshot: Default::default(),
             handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         }))
@@ -823,6 +827,7 @@ impl BaseEvent {
             inner: Mutex::new(data),
             completed: Event::new(),
             result_ready: Event::new(),
+            first_snapshot: Default::default(),
             handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         })
@@ -858,8 +863,46 @@ impl BaseEvent {
     }
 
     pub fn to_json_value(&self) -> Value {
+        self.snapshot(false)
+    }
+
+    #[doc(hidden)]
+    pub fn snapshot(&self, include_result_types: bool) -> Value {
+        Self::snapshot_locked(&self.inner.lock(), include_result_types)
+    }
+
+    #[doc(hidden)]
+    pub fn watch_first_result(&self) -> Arc<std::sync::OnceLock<Value>> {
         let event = self.inner.lock();
-        let mut value = serde_json::to_value(&*event).unwrap_or(Value::Null);
+        let mut slot = self.first_snapshot.get_or_init(Default::default).lock();
+        if let Some(waiter) = slot.upgrade() {
+            return waiter;
+        }
+        let waiter = Arc::new(std::sync::OnceLock::new());
+        if event
+            .event_results
+            .values()
+            .any(|r| Self::default_result_include(r.result.as_ref(), r))
+        {
+            waiter.get_or_init(|| Self::snapshot_locked(&event, false));
+        } else {
+            *slot = Arc::downgrade(&waiter);
+        }
+        waiter
+    }
+
+    pub(crate) fn capture_first_result(&self, event: &BaseEventData) {
+        // Serializing after waking the waiter races cancellation of parallel
+        // handlers. Detach the slot now so later waits see the current state.
+        if let Some(slot) = self.first_snapshot.get() {
+            if let Some(waiter) = std::mem::take(&mut *slot.lock()).upgrade() {
+                waiter.get_or_init(|| Self::snapshot_locked(event, false));
+            }
+        }
+    }
+
+    fn snapshot_locked(event: &BaseEventData, include_result_types: bool) -> Value {
+        let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
         if let Value::Object(ref mut object) = value {
             if let Some(schema) = object.get_mut("event_result_type") {
                 *schema = normalize_json_schema(schema.take());
@@ -867,9 +910,17 @@ impl BaseEvent {
             if event.event_results.is_empty() {
                 object.remove("event_results");
             } else {
-                let results = Self::ordered_event_results_from_data(&event)
+                let results = Self::ordered_event_results_from_data(event)
                     .into_iter()
-                    .map(|result| (result.handler.id.clone(), result.to_flat_json_value()))
+                    .map(|result| {
+                        let mut value = result.to_flat_json_value();
+                        if include_result_types && value["result"].is_i64() {
+                            if let Some(kind) = &result.result_type {
+                                value["result_type"] = Value::String(kind.clone());
+                            }
+                        }
+                        (result.handler.id.clone(), value)
+                    })
                     .collect();
                 object.insert("event_results".to_string(), Value::Object(results));
             }
@@ -929,6 +980,26 @@ impl BaseEvent {
             .collect()
     }
 
+    // Publishing a value is distinct from returning from the handler. Keep
+    // its interrupt listener until the invocation has actually finished.
+    #[doc(hidden)]
+    pub fn publish_result(&self, handler_id: &str, result: Value) -> Result<(), String> {
+        let value = self.validate_result_value(result)?;
+        let mut event = self.inner.lock();
+        let current = event
+            .event_results
+            .get_mut(handler_id)
+            .filter(|current| current.invocation_active())
+            .ok_or("stale invocation")?;
+        current.update(None, Some(Some(value)), None);
+        if Self::default_result_include(current.result.as_ref(), current) {
+            self.capture_first_result(&event);
+        }
+        drop(event);
+        self.result_ready.notify(usize::MAX);
+        Ok(())
+    }
+
     pub fn event_result_update(
         &self,
         handler: &EventHandler,
@@ -981,7 +1052,10 @@ impl BaseEvent {
         ) {
             event.event_completed_at = None;
         }
-
+        drop(event);
+        if Self::default_result_include(updated.result.as_ref(), &updated) {
+            self.result_ready.notify(usize::MAX);
+        }
         updated
     }
 
@@ -1117,6 +1191,7 @@ impl BaseEvent {
             inner: Mutex::new(parsed),
             completed: Event::new(),
             result_ready: Event::new(),
+            first_snapshot: Default::default(),
             handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         }))

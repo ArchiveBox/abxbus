@@ -148,10 +148,6 @@ def test_shared_dispatch(runtime: str):
         'completed_forwarded_event_with_pruned_target_results',
         'forwarded_event_ttl_',
     ]
-    first = [
-        'event_parallel_first_races_and_cancels_non_winners',
-        'event_handler_completion_explicit_first_cancels_parallel_losers',
-    ]
     cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
     library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
     if runtime == 'python':
@@ -160,22 +156,33 @@ def test_shared_dispatch(runtime: str):
             '-m',
             'pytest',
             'tests/test_eventbus_forwarding.py',
-            'tests/test_event_handler_first.py',
             '-k',
-            ' or '.join(cases + first),
+            ' or '.join(cases),
         ]
-        parent = [sys.executable, '-m', 'pytest', 'tests/test_eventbus_dispatch_parent_tracking.py']
+        dispatch = [
+            sys.executable,
+            '-m',
+            'pytest',
+            'tests/test_eventbus_dispatch_parent_tracking.py',
+            'tests/test_event_handler_first.py',
+        ]
     elif runtime == 'ts':
         args = [
             'node',
             '--import',
             'tsx',
             '--test',
-            '--test-name-pattern=' + '|'.join(cases + first),
+            '--test-name-pattern=' + '|'.join(cases),
             'tests/EventBus_forwarding.test.ts',
+        ]
+        dispatch = [
+            'node',
+            '--import',
+            'tsx',
+            '--test',
+            'tests/EventBus_dispatch_parent_tracking.test.ts',
             'tests/EventHandler_first.test.ts',
         ]
-        parent = ['node', '--import', 'tsx', '--test', 'tests/EventBus_dispatch_parent_tracking.test.ts']
     elif runtime == 'go':
         args = [
             'go',
@@ -183,10 +190,17 @@ def test_shared_dispatch(runtime: str):
             '-count=1',
             '-v',
             '-run',
-            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL|TestEventParallelFirstRacesAndCancelsNonWinners|TestEventHandlerCompletionExplicitFirstCancelsParallelLosers',
+            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL',
             './tests',
         ]
-        parent = ['go', 'test', '-count=1', '-v', './tests/eventbus_dispatch_parent_tracking_test.go']
+        dispatch = [
+            'go',
+            'test',
+            '-count=1',
+            '-v',
+            './tests/eventbus_dispatch_parent_tracking_test.go',
+            './tests/event_handler_first_test.go',
+        ]
     else:
         args = [
             'cargo',
@@ -196,19 +210,26 @@ def test_shared_dispatch(runtime: str):
             'tachyon',
             '--test',
             'test_eventbus_forwarding',
-            '--test',
-            'test_event_handler_first',
             '--',
             *cases,
-            *first,
         ]
-        parent = ['cargo', 'test', '--locked', '--features', 'tachyon', '--test', 'test_eventbus_dispatch_parent_tracking']
+        dispatch = [
+            'cargo',
+            'test',
+            '--locked',
+            '--features',
+            'tachyon',
+            '--test',
+            'test_eventbus_dispatch_parent_tracking',
+            '--test',
+            'test_event_handler_first',
+        ]
     with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
         assert daemon.stdout is not None
         assert 'listening' in daemon.stdout.readline()
         env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
         subprocess.run(args, cwd=cwd, env=env, check=True)
-        subprocess.run(parent, cwd=cwd, env=env, check=True)
+        subprocess.run(dispatch, cwd=cwd, env=env, check=True)
 
 
 async def test_python_typescript_go_rust_tachyon():

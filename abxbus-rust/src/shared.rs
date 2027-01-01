@@ -16,6 +16,8 @@ impl EventBus {
         let host = Arc::new(TachyonTransport::connect(path).expect("connect to abxbusd"));
         let Reply::BusRegistered { bus_id } = host
             .request_sync(Request::RegisterBus {
+                include_result_types: false,
+                first_result_snapshot: false,
                 name: name.clone(),
                 options: options.clone(),
             })
@@ -48,7 +50,7 @@ impl EventBus {
                     .request_async(Request::WaitInvocation { timeout: None });
                 drop(bus);
                 let (invocation_id, handler_id, event) = match next.await {
-                    Ok(Reply::CancelHandler { invocation_id }) => {
+                    Ok(Reply::CancelHandler { invocation_id, .. }) => {
                         if let Some(handle) = calls.lock().remove(&invocation_id) {
                             handle.abort();
                         }
@@ -77,7 +79,10 @@ impl EventBus {
                     let Ok(result) = result else { return };
                     let outcome = result.unwrap_or_else(|_| Err("handler panicked".into()));
                     let outcome = match outcome {
-                        Ok(result) => HandlerOutcome::Completed { result },
+                        Ok(result) => HandlerOutcome::Completed {
+                            result_type: None,
+                            result,
+                        },
                         Err(error) => HandlerOutcome::Error { error },
                     };
                     let _ = host

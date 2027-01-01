@@ -211,6 +211,7 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
     _event_results_changed_signal: asyncio.Event | None = PrivateAttr(default=None)
     _handler_timeout_expired: bool = PrivateAttr(default=False)
     _timeout_diagnostic_logged: bool = PrivateAttr(default=False)
+    _publish_result: Callable[[Any], None] | None = PrivateAttr(default=None)
 
     # Child events emitted during handler execution
     event_children: list['BaseEvent[Any]'] = Field(default_factory=lambda: [])
@@ -542,6 +543,8 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
             # Completion without a waiter should not retain a signal in event history.
             if self._handler_completed_signal is not None:
                 self._handler_completed_signal.set()
+        if self.status == 'completed' and 'result' in kwargs and self._publish_result is not None:
+            self._publish_result(self.result)
         if self.status in ('completed', 'error') and self._event_results_changed_signal is not None:
             self._event_results_changed_signal.set()
         return self
@@ -908,6 +911,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
     _event_dispatch_context: contextvars.Context | None = PrivateAttr(default=None)
     _session: 'Session | None' = PrivateAttr(default=None)
     _completion_task: asyncio.Task[None] | None = PrivateAttr(default=None)
+    _first_deliveries: set[asyncio.Future[None]] | None = PrivateAttr(default=None)
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -1943,6 +1947,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         self._event_dispatch_context = None
         self._session = None
         self._completion_task = None
+        self._first_deliveries = None
         try:
             asyncio.get_running_loop()
             self._event_completed_signal = asyncio.Event()

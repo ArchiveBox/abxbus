@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -143,6 +143,8 @@ impl<S: EventStore + 'static> Core<S> {
     pub fn connect(self: &Arc<Self>) -> Arc<Session<S>> {
         let (tx, rx) = unbounded();
         Arc::new(Session {
+            include_result_types: AtomicBool::new(false),
+            first_result_snapshot: AtomicBool::new(false),
             core: self.clone(),
             state: Mutex::default(),
             tx,
@@ -162,7 +164,7 @@ struct Invocation {
 
 enum Delivery {
     Invoke(u64),
-    Cancel(u64),
+    Cancel(u64, String),
 }
 
 #[derive(Default)]
@@ -194,6 +196,8 @@ impl State {
 }
 
 pub struct Session<S: EventStore = InMemoryStore> {
+    include_result_types: AtomicBool,
+    first_result_snapshot: AtomicBool,
     core: Arc<Core<S>>,
     state: Mutex<State>,
     tx: Sender<Delivery>,
@@ -254,7 +258,11 @@ impl<S: EventStore + 'static> Session<S> {
             .ok_or_else(|| "unknown bus".into())
     }
 
-    fn history(bus: &EventBus, mut event_ids: Vec<String>, ids_only: bool) -> Reply {
+    fn snapshot(&self, event: &BaseEvent) -> serde_json::Value {
+        event.snapshot(self.include_result_types.load(Ordering::Relaxed))
+    }
+
+    fn history(&self, bus: &EventBus, mut event_ids: Vec<String>, ids_only: bool) -> Reply {
         // History must not return the emitter's retained handle after eviction.
         let mut events = Vec::new();
         let mut handles = Vec::new();
@@ -264,7 +272,7 @@ impl<S: EventStore + 'static> Session<S> {
             };
             if !ids_only {
                 handles.push(event.handle());
-                events.push(event.to_json_value());
+                events.push(self.snapshot(&event));
             }
             true
         });
@@ -334,7 +342,21 @@ impl<S: EventStore + 'static> Session<S> {
                 id
             };
             match select(rx, interrupted).await {
-                Either::Left((Ok(HandlerOutcome::Completed { result }), _)) => Ok(result),
+                Either::Left((
+                    Ok(HandlerOutcome::Completed {
+                        result,
+                        result_type,
+                    }),
+                    _,
+                )) => {
+                    if result_type.is_some() {
+                        if let Some(record) = event.inner.lock().event_results.get_mut(&handler_id)
+                        {
+                            record.result_type = result_type;
+                        }
+                    }
+                    Ok(result)
+                }
                 Either::Left((Ok(HandlerOutcome::Error { error }), _)) => Err(error),
                 Either::Left((Err(_), _)) => Err("host disconnected".into()),
                 Either::Right(_) => {
@@ -348,7 +370,17 @@ impl<S: EventStore + 'static> Session<S> {
                             .remove(&id)
                             .is_some_and(|call| call.delivered)
                         {
-                            let _ = host.tx.try_send(Delivery::Cancel(id));
+                            // The interrupt and final error are committed under
+                            // the same event guard. Publish that cause before
+                            // the host wakes a cancelled callback.
+                            let error = event
+                                .inner
+                                .lock()
+                                .event_results
+                                .get(&handler_id)
+                                .and_then(|result| result.error.clone())
+                                .unwrap_or_else(|| "stale invocation".into());
+                            let _ = host.tx.try_send(Delivery::Cancel(id, error));
                         }
                     }
                     Err("stale invocation".into())
@@ -379,8 +411,11 @@ impl<S: EventStore + 'static> Session<S> {
                 return Err("session closed".into());
             }
             let id = match delivery {
-                Delivery::Cancel(invocation_id) => {
-                    return Ok(Reply::CancelHandler { invocation_id })
+                Delivery::Cancel(invocation_id, error) => {
+                    return Ok(Reply::CancelHandler {
+                        invocation_id,
+                        error,
+                    })
                 }
                 Delivery::Invoke(id) => id,
             };
@@ -397,9 +432,17 @@ impl<S: EventStore + 'static> Session<S> {
             let handler_id = invocation.handler_id.clone();
             let bus_id = invocation.bus_id.clone();
             drop(state);
+            // Send only this invocation's live result. Serializing every
+            // sibling per call would make a 50k handler event quadratic.
+            let mut payload = event.to_invocation_json();
+            if let Some(result) = event.inner.lock().event_results.get(&handler_id) {
+                payload["event_results"] =
+                    serde_json::json!({(handler_id.clone()): result.to_flat_json_value()});
+            }
             return Ok(Reply::InvokeHandler {
                 invocation_id: id,
-                event: event.to_invocation_json(),
+                handle: event.handle(),
+                event: payload,
                 handler_id,
                 bus_id,
             });
@@ -427,7 +470,16 @@ impl<S: EventStore + 'static> Session<S> {
 
     async fn apply(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
         match request {
-            Request::RegisterBus { name, options } => {
+            Request::RegisterBus {
+                name,
+                options,
+                include_result_types,
+                first_result_snapshot,
+            } => {
+                self.first_result_snapshot
+                    .store(first_result_snapshot, Ordering::Relaxed);
+                self.include_result_types
+                    .store(include_result_types, Ordering::Relaxed);
                 let mut state = self.state.lock();
                 if state.closed {
                     return Err("session closed".into());
@@ -542,7 +594,7 @@ impl<S: EventStore + 'static> Session<S> {
                 })
             }
             Request::GetEvent { event_id } => Ok(Reply::EventSnapshot {
-                event: self.event(&event_id)?.to_json_value(),
+                event: self.snapshot(self.event(&event_id)?.as_ref()),
             }),
             Request::EventHistory {
                 bus_id,
@@ -561,7 +613,7 @@ impl<S: EventStore + 'static> Session<S> {
                     }
                     None => bus.event_history_ids(),
                 };
-                Ok(Self::history(&bus, ids, ids_only))
+                Ok(self.history(&bus, ids, ids_only))
             }
             Request::EventChildren { bus_id, event_id } => {
                 let bus = self.bus(&bus_id)?;
@@ -576,7 +628,7 @@ impl<S: EventStore + 'static> Session<S> {
                         }
                     }
                 }
-                Ok(Self::history(&bus, ids, false))
+                Ok(self.history(&bus, ids, false))
             }
             Request::EventResult { event_id, options } => Ok(Reply::EventResult {
                 result: self
@@ -611,6 +663,9 @@ impl<S: EventStore + 'static> Session<S> {
                 if let Some(timeout) = options.timeout {
                     duration(timeout)?;
                 }
+                let first = (options.first_result
+                    && self.first_result_snapshot.load(Ordering::Relaxed))
+                .then(|| event.watch_first_result());
                 if let Request::AwaitEvent { invocation_id, .. } = request {
                     if let Some(id) = invocation_id {
                         let state = self.state.lock();
@@ -629,7 +684,11 @@ impl<S: EventStore + 'static> Session<S> {
                     event.wait_with_options(options.clone()).await?;
                 }
                 Ok(Reply::EventSnapshot {
-                    event: event.to_json_value(),
+                    event: first
+                        .as_ref()
+                        .and_then(|r| r.get())
+                        .cloned()
+                        .unwrap_or_else(|| self.snapshot(&event)),
                 })
             }
             Request::WaitBusIdle { bus_id, timeout } => {
@@ -665,7 +724,7 @@ impl<S: EventStore + 'static> Session<S> {
                     )
                     .await;
                 Ok(Reply::EventSnapshot {
-                    event: event.map_or(serde_json::Value::Null, |e| e.to_json_value()),
+                    event: event.map_or(serde_json::Value::Null, |e| self.snapshot(&e)),
                 })
             }
             Request::Filter {
@@ -695,10 +754,23 @@ impl<S: EventStore + 'static> Session<S> {
                     )
                     .await;
                 Ok(Reply::EventList {
-                    events: events.iter().map(|e| e.to_json_value()).collect(),
+                    events: events.iter().map(|e| self.snapshot(e)).collect(),
                 })
             }
             Request::WaitInvocation { timeout } => self.next(timeout).await,
+            Request::EventResultUpdate {
+                invocation_id,
+                result,
+            } => {
+                let state = self.state.lock();
+                let call = state
+                    .invocations
+                    .get(&invocation_id)
+                    .filter(|call| call.delivered)
+                    .ok_or("stale invocation")?;
+                call.event.publish_result(&call.handler_id, result)?;
+                Ok(Reply::Ok)
+            }
             Request::HandlerOutcome {
                 invocation_id,
                 outcome,
@@ -732,5 +804,5 @@ fn is_running(event: &BaseEvent, handler_id: &str) -> bool {
         .lock()
         .event_results
         .get(handler_id)
-        .is_some_and(|r| r.status == EventResultStatus::Started)
+        .is_some_and(|r| r.invocation_active())
 }

@@ -45,6 +45,8 @@ fn emitting_and_handling_on_the_same_connection() {
     let host = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
+            include_result_types: false,
+            first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
         })
@@ -102,6 +104,7 @@ fn emitting_and_handling_on_the_same_connection() {
         host.request(Request::HandlerOutcome {
             invocation_id,
             outcome: HandlerOutcome::Completed {
+                result_type: None,
                 result: (event["value"].as_i64().unwrap() * 2).into(),
             },
         })
@@ -125,6 +128,8 @@ fn future_find_and_filter_share_the_emitting_connection() {
     let host = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
+            include_result_types: false,
+            first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
         })
@@ -180,6 +185,8 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let host = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
+            include_result_types: false,
+            first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
         })
@@ -225,7 +232,10 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let finish = |invocation_id, result| {
         host.request(Request::HandlerOutcome {
             invocation_id,
-            outcome: HandlerOutcome::Completed { result },
+            outcome: HandlerOutcome::Completed {
+                result_type: None,
+                result,
+            },
         })
         .unwrap();
     };
@@ -268,6 +278,8 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     let other = TachyonTransport::connect(&path).unwrap();
     let Reply::BusRegistered { bus_id } = host
         .request(Request::RegisterBus {
+            include_result_types: false,
+            first_result_snapshot: false,
             name: "CrossRuntime".into(),
             options: Default::default(),
         })
@@ -340,7 +352,10 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     assert_eq!(event["event_emitted_by_handler_id"], handler_id);
     host.request(Request::HandlerOutcome {
         invocation_id: child_call,
-        outcome: HandlerOutcome::Completed { result: json!(28) },
+        outcome: HandlerOutcome::Completed {
+            result_type: None,
+            result: json!(28),
+        },
     })
     .unwrap();
     let Reply::EventSnapshot { event } = futures::executor::block_on(wait).unwrap() else {
@@ -349,7 +364,10 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     assert_eq!(event["event_blocks_parent_completion"], true);
     host.request(Request::HandlerOutcome {
         invocation_id,
-        outcome: HandlerOutcome::Completed { result: json!(14) },
+        outcome: HandlerOutcome::Completed {
+            result_type: None,
+            result: json!(14),
+        },
     })
     .unwrap();
     assert!(host.request(emit_child()).is_err());
@@ -378,6 +396,8 @@ fn shared_bus_large_event_and_disconnect() {
         let host = TachyonTransport::connect(&path).unwrap();
         let Reply::BusRegistered { bus_id } = host
             .request(Request::RegisterBus {
+                include_result_types: false,
+                first_result_snapshot: false,
                 name: "CrossRuntime".into(),
                 options: Default::default(),
             })
@@ -450,6 +470,7 @@ fn shared_bus_large_event_and_disconnect() {
         .request(Request::HandlerOutcome {
             invocation_id,
             outcome: HandlerOutcome::Completed {
+                result_type: None,
                 result: (value * 2).into(),
             },
         })
