@@ -1,0 +1,48 @@
+abxbus-core/include/abxbus.h
+  s_13875c652141e9::t_a99b55e93c9941 13-16
+abxbus-go/session_unix.go
+  s_13875c652141e9::t_718e4362ec2e67 8,13-21,36,39
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_a99b55e93c9941 237-240,248-254,261-268
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_c8fb81d537f58b 3816-3818,3823-3825,3830-3841,3846-3855,3858-3863,3867-3871,3873
+  s_13875c652141e9::t_f97f3a9fb96132 3690-3691
+  s_13875c652141e9::t_30eb45e62a61ec 41,46,56,71,82,395-399,404
+  s_13875c652141e9::t_71aa0e3d568c32 3622,3712
+  s_13875c652141e9::t_a949c518fa5183 3298-3303,3307-3311,3313-3314,3316
+  s_13875c652141e9::t_0348487afcfb0c 15-18,400-403,440-441,3283,3304-3306,3819-3822,3842-3845,3864-3866
+  s_13875c652141e9::t_26aee3dbeaba3e 3707
+  s_13875c652141e9::t_1fd86dc01e56fe 1960-1961,1964-1965,1969-1972
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_40ab1cb2b181de 151
+abxbus-rust/src/shared.rs
+  s_13875c652141e9::t_26aee3dbeaba3e 36,53,59,114,132-133,140-143,146-147
+  s_13875c652141e9::t_0348487afcfb0c 60-64,69-74,144-145,148-149,217-223
+abxbus-core/src/ffi.rs
+  s_13875c652141e9::t_a99b55e93c9941 5,53-56,64-73,75,77-79,84-85,90-96
+  s_13875c652141e9::t_539f9d07a4744c 74,80,83
+  s_13875c652141e9::t_718e4362ec2e67 76
+  s_13875c652141e9::t_10fecc639769b9 81-82,86-89
+  s_13875c652141e9::t_f8268033f32f3c 97
+abxbus-go/session.go
+  s_13875c652141e9::t_718e4362ec2e67 8-9,14-20,34-36,44-50,52
+abxbus-core/tests/core_semantics.rs
+  s_13875c652141e9::t_6e54fa39663ee8 171-202,204
+  s_13875c652141e9::t_4fe6a68f5f03c1 203,205-206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3dbb1a0485cd3193d64971b3da74a33508a86dc1",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
