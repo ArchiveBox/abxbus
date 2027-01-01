@@ -225,6 +225,7 @@ def test_shared_dispatch(runtime: str):
         suites += ('otel_export', 'history_filter_cost')
         args = [sys.executable, '-m', 'pytest', *(f'tests/test_{suite}.py' for suite in suites)]
     elif runtime == 'ts':
+        suites += ('eventbus_registration',)
         # Node runs each file in its own process with its own global lock.
         # Preserve that isolation: a global-serial handler waiting on a gate
         # in one file must never occupy another file's global lock.

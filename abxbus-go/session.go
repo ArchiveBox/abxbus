@@ -345,7 +345,7 @@ func (s *session) invoke(ctx context.Context, bus *EventBus, h *EventHandler, ca
 				}
 			}
 		}
-		ctx = context.WithValue(ctx, handlerExecutionContextKey{}, result)
+		ctx = context.WithValue(ctx, handlerExecutionContextKey{}, handlerExecutionContext{bus, result})
 		err = bus.locks.runWithHandlerDispatchContext(result, ctx, func() error {
 			var handlerErr error
 			value, handlerErr = h.Handle(ctx, event)

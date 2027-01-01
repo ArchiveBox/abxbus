@@ -22,6 +22,7 @@ import { core } from './core.js'
 
 const RACE = -3
 const CANCEL = -4
+const forwarded = new FinalizationRegistry<number>((path) => core.abxbus_free_path(path))
 
 // Zero leaves the override unset so Rust can select the bus default.
 function modeIndex<T extends string>(modes: readonly T[], mode: T | null | undefined): number {
@@ -635,6 +636,33 @@ export class BaseEvent {
   static _event_parse_schema: AnyEventSchema = BaseEventSchema
 
   // internal runtime state
+  #eventBuses?: number
+
+  _attachBus(bus: EventBus): void {
+    const original = this._event_original ?? this
+    const previous = original.#eventBuses ?? 0
+    const path = core.abxbus_attach_bus(previous, bus.locks.id)
+    if (path !== previous) {
+      original.#eventBuses = path
+      if (previous) forwarded.register(original, path)
+    }
+  }
+
+  _busesOnPath(): EventBus[] {
+    const original = this._event_original ?? this
+    const path = original.#eventBuses
+    const buses: EventBus[] = []
+    if (!path) return buses
+    const registry = original.event_bus?.all_instances
+    if (!registry) return buses
+    for (let i = 0; ; i++) {
+      const id = core.abxbus_bus_on_path(path, i)
+      if (!id) return buses
+      const bus = registry._get(id)
+      if (bus?.event_history.get(original.event_id) === original) buses.push(bus)
+    }
+  }
+
   event_bus?: EventBus // bus that dispatched this event, also used by event.emit(child)
   _event_original?: BaseEvent // underlying event object that was dispatched, if this is a bus-scoped proxy wrapping it
   _event_dispatch_context?: unknown | null // captured AsyncLocalStorage context at dispatch site, used to restore that context when running handlers
@@ -1434,13 +1462,7 @@ export class BaseEvent {
       }
       return
     }
-    const path = Array.isArray(original.event_path) ? original.event_path : []
-    const buses_to_cancel = new Set<string>(path)
-    for (const bus of this.event_bus.all_instances) {
-      if (!buses_to_cancel.has(bus.label)) {
-        continue
-      }
-
+    for (const bus of original._busesOnPath()) {
       const handler_entries = original._createPendingHandlerResults(bus)
       let updated = false
       for (const entry of handler_entries) {
@@ -1744,6 +1766,7 @@ export class BaseEvent {
       original.event_results.clear()
     }
     original.event_pending_bus_count = 0
+    original.#eventBuses = undefined
     original._setDispatchContext(undefined)
     original._event_completed_signal = null
     original._result_ready = undefined
@@ -1826,7 +1849,7 @@ export class BaseEvent {
       return
     }
     const original = this._event_original ?? this
-    for (const bus of this.event_bus.all_instances) {
+    for (const bus of original._busesOnPath()) {
       if (bus.event_history.max_history_size !== 0) {
         continue
       }

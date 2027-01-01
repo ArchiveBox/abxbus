@@ -230,14 +230,23 @@ thread_local! {
     static HANDLER_LOCKS: RefCell<(u32, BTreeMap<u32, HandlerExecutionState>)> = const { RefCell::new((0, BTreeMap::new())) };
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static MANAGERS: RefCell<(u32, BTreeMap<u32, LockManager>)> = const { RefCell::new((0, BTreeMap::new())) };
+    static FORWARDED: RefCell<(u32, BTreeMap<u32, Vec<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
     static LOCKS: RefCell<(u32,BTreeMap<u32, AsyncLockState<u32>>)> = const { RefCell::new((0,BTreeMap::new())) };
 }
 
-fn insert<T>((next, entries): &mut (u32, BTreeMap<u32, T>), value: T) -> u32 {
+fn insert<T>(entries: &mut (u32, BTreeMap<u32, T>), value: T) -> u32 {
+    insert_with_limit(entries, value, u32::MAX)
+}
+
+fn insert_with_limit<T>(
+    (next, entries): &mut (u32, BTreeMap<u32, T>),
+    value: T,
+    limit: u32,
+) -> u32 {
     loop {
-        *next = next.wrapping_add(1);
-        if *next != 0 && !entries.contains_key(next) {
+        *next = if *next == limit { 1 } else { *next + 1 };
+        if !entries.contains_key(next) {
             entries.insert(*next, value);
             return *next;
         }
@@ -329,17 +338,6 @@ pub extern "C" fn abxbus_queue_remove(id: u32, index: u32) -> u32 {
             queue.remove(index as usize)
         }
         .unwrap_or_default()
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn abxbus_queue_take(id: u32, event: u32) -> u32 {
-    QUEUES.with_borrow_mut(|(_, entries)| {
-        entries
-            .get_mut(&id)
-            .unwrap()
-            .take(|e| *e == event)
-            .unwrap_or_default()
     })
 }
 
@@ -468,6 +466,25 @@ pub extern "C" fn abxbus_claim_queue_head(id: u32, queue: u32, expected: u32) ->
     } else {
         2
     }
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_claim_immediate(
+    id: u32,
+    queue: u32,
+    token: u32,
+    reentrant: bool,
+    running: bool,
+) -> u32 {
+    // A normal dequeue can win before now() reaches the queue. Only a
+    // runner waiting on the caller's lock can then be reentered. Consume
+    // an outstanding entry even when another invocation already owns it.
+    if token != 0 {
+        QUEUES.with_borrow_mut(|(_, entries)| {
+            entries.get_mut(&queue).unwrap().take(|&item| item == token)
+        });
+    }
+    abxbus_claim_event(id, reentrant, running)
 }
 
 #[no_mangle]
@@ -657,7 +674,57 @@ pub extern "C" fn abxbus_runloop_destroyed(id: u32) -> bool {
 
 #[no_mangle]
 pub extern "C" fn abxbus_lock_manager_new() -> u32 {
-    MANAGERS.with_borrow_mut(|entries| insert(entries, LockManager::default()))
+    // Single-bus events refer directly to this registration, even after
+    // destruction. Never recycle the ID for another bus in this instance.
+    MANAGERS.with_borrow_mut(|(next, entries)| {
+        assert!(*next < FORWARDED_BIT - 1);
+        *next += 1;
+        entries.insert(*next, LockManager::default());
+        *next
+    })
+}
+
+// Labels and event IDs survive serialization. Neither denotes a live
+// acceptance. Keep the common single-bus case allocation-free; only
+// forwarding needs a separate ordered list and a host cleanup callback.
+const FORWARDED_BIT: u32 = 1 << 31;
+
+#[no_mangle]
+pub extern "C" fn abxbus_attach_bus(path: u32, manager: u32) -> u32 {
+    if path == 0 || path == manager {
+        return manager;
+    }
+    FORWARDED.with_borrow_mut(|entries| {
+        if path & FORWARDED_BIT == 0 {
+            return FORWARDED_BIT
+                | insert_with_limit(entries, vec![path, manager], FORWARDED_BIT - 1);
+        }
+        let buses = entries.1.get_mut(&(path & !FORWARDED_BIT)).unwrap();
+        if !buses.contains(&manager) {
+            buses.push(manager);
+        }
+        path
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_bus_on_path(path: u32, index: usize) -> u32 {
+    if path & FORWARDED_BIT == 0 {
+        return if index == 0 { path } else { 0 };
+    }
+    FORWARDED.with_borrow(|(_, entries)| {
+        entries[&(path & !FORWARDED_BIT)]
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_free_path(path: u32) {
+    FORWARDED.with_borrow_mut(|(_, entries)| {
+        entries.remove(&(path & !FORWARDED_BIT));
+    });
 }
 
 #[no_mangle]

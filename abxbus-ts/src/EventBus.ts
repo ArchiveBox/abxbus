@@ -76,55 +76,40 @@ export type EventBusJSON = {
 // Global registry of all EventBus instances to allow for cross-bus coordination
 // when global-serial concurrency mode is used.
 export class GlobalEventBusRegistry {
-  private _bus_refs = new Set<WeakRef<EventBus>>()
+  private _bus_refs = new Map<number, WeakRef<EventBus>>()
+  // Dispatch no longer iterates unrelated buses, so dead references must
+  // be removed even when nobody enumerates the public registry.
+  private cleanup = new FinalizationRegistry<number>((id) => this._bus_refs.delete(id))
 
   add(bus: EventBus): void {
-    this._bus_refs.add(new WeakRef(bus))
+    this._bus_refs.set(bus.locks.id, new WeakRef(bus))
+    this.cleanup.register(bus, bus.locks.id, bus)
   }
 
   discard(bus: EventBus): void {
-    for (const ref of this._bus_refs) {
-      const current = ref.deref()
-      if (!current || current === bus) {
-        this._bus_refs.delete(ref)
-      }
-    }
+    this.cleanup.unregister(bus)
+    this._bus_refs.delete(bus.locks.id)
+  }
+
+  _get(id: number): EventBus | undefined {
+    const bus = this._bus_refs.get(id)?.deref()
+    if (!bus) this._bus_refs.delete(id)
+    return bus
   }
 
   has(bus: EventBus): boolean {
-    for (const ref of this._bus_refs) {
-      const current = ref.deref()
-      if (!current) {
-        this._bus_refs.delete(ref)
-        continue
-      }
-      if (current === bus) {
-        return true
-      }
-    }
-    return false
+    return this._get(bus.locks.id) === bus
   }
 
   get size(): number {
-    let count = 0
-    for (const ref of this._bus_refs) {
-      if (ref.deref()) {
-        count += 1
-      } else {
-        this._bus_refs.delete(ref)
-      }
-    }
-    return count
+    for (const id of this._bus_refs.keys()) this._get(id)
+    return this._bus_refs.size
   }
 
   *[Symbol.iterator](): IterableIterator<EventBus> {
-    for (const ref of this._bus_refs) {
-      const bus = ref.deref()
-      if (bus) {
-        yield bus
-      } else {
-        this._bus_refs.delete(ref)
-      }
+    for (const id of this._bus_refs.keys()) {
+      const bus = this._get(id)
+      if (bus) yield bus
     }
   }
 
@@ -435,12 +420,7 @@ export class EventBus {
 
   private _eventRetainedByAnyBus(event: BaseEvent): boolean {
     const original_event = event._event_original ?? event
-    for (const bus of this.all_instances) {
-      if (bus.event_history.get(original_event.event_id) === original_event) {
-        return true
-      }
-    }
-    return false
+    return original_event._busesOnPath().length > 0
   }
 
   private _gcEventIfUnretained(event: BaseEvent): void {
@@ -494,11 +474,7 @@ export class EventBus {
     if (event.event_status !== 'completed') {
       return
     }
-    for (const bus of this.all_instances) {
-      if (bus.event_history.get(event.event_id) === event) {
-        bus._trackEventTTLDeadline(event)
-      }
-    }
+    for (const bus of event._busesOnPath()) bus._trackEventTTLDeadline(event)
   }
 
   _trackRuntimeTTLChange(event: BaseEvent): void {
@@ -580,10 +556,7 @@ export class EventBus {
   }
 
   private _eventQueuedOrInFlightAcrossBuses(event: BaseEvent): boolean {
-    for (const bus of this.all_instances) {
-      if (bus.event_history.get(event.event_id) !== event) {
-        continue
-      }
+    for (const bus of event._busesOnPath()) {
       if (bus.in_flight_event_ids.has(event.event_id) || bus.queue.indexOf(event) >= 0) {
         return true
       }
@@ -765,6 +738,7 @@ export class EventBus {
         event_id: typeof (payload as { event_id?: unknown }).event_id === 'string' ? (payload as { event_id: string }).event_id : event_id,
       })
       event.event_bus = bus
+      event._attachBus(bus)
       bus.event_history.set(event.event_id, event)
     }
 
@@ -998,6 +972,7 @@ export class EventBus {
     }
     if (already_in_event_path || already_processed_on_bus) {
       if (should_skip_handler_execution) {
+        original_event._attachBus(this)
         this.event_history.addEvent(original_event)
         this._resolveFindWaiters(original_event)
         this._settleSkippedHandlerExecution(original_event, 0)
@@ -1015,6 +990,7 @@ export class EventBus {
 
     // A rejected event must not suppress a later emit or keep its parent waiting.
     original_event.event_path.push(this.label)
+    original_event._attachBus(this)
     if (original_event.event_parent_id && original_event.event_emitted_by_handler_id) {
       const parent_result = original_event.event_parent?.event_results.get(original_event.event_emitted_by_handler_id)
       parent_result?._linkEmittedChildEvent(original_event)
@@ -1355,33 +1331,9 @@ export class EventBus {
     const initiating_event_lock = this.locks.getLockForEvent(event)
 
     for (;;) {
-      // Use event_path ordering to pick candidate buses and filter out buses
-      // that haven't seen the event or already processed it. Forwarding
-      // handlers can append new buses while this method is already running, so
-      // this list must be rebuilt until the event is fully complete.
-      const ordered: EventBus[] = []
-      const seen = new Set<EventBus>()
-      const event_path = Array.isArray(event.event_path) ? event.event_path : []
-      for (const label of event_path) {
-        for (const bus of this.all_instances) {
-          if (bus.label !== label) {
-            continue
-          }
-          if (!bus.event_history.has(event.event_id)) {
-            continue
-          }
-          if (bus._hasProcessedEvent(event)) {
-            continue
-          }
-          if (!seen.has(bus)) {
-            ordered.push(bus)
-            seen.add(bus)
-          }
-        }
-      }
-      if (!seen.has(this) && this.event_history.has(event.event_id) && !this._hasProcessedEvent(event)) {
-        ordered.push(this)
-      }
+      // Forwarding can add a target while an earlier bus runs. Read the
+      // live acceptance order from Rust on each wake, never display labels.
+      const ordered = event._busesOnPath().filter((bus) => !bus._hasProcessedEvent(event))
 
       const pause_releases: Array<() => void> = []
       let processed_bus = false
@@ -1393,13 +1345,7 @@ export class EventBus {
         }
 
         for (const bus of ordered) {
-          const index = bus.queue.indexOf(event)
-          if (index >= 0) {
-            bus.queue.remove(index)
-          }
-          // The JS runloop acquires its lock before dequeueing, so
-          // in-flight work has already passed the reentry point.
-          if (bus._hasProcessedEvent(event) || !bus.locks._inFlight.claim(event.event_id)) {
+          if (bus._hasProcessedEvent(event) || !bus.queue.claimImmediate(event, event.event_id, bus.locks._inFlight)) {
             continue
           }
           processed_bus = true

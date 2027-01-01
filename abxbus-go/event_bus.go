@@ -22,10 +22,9 @@ var SlowWarningLogger = func(message string) {
 	fmt.Println(message)
 }
 
-var eventBusRegistry = struct {
-	sync.Mutex
-	instances map[*EventBus]struct{}
-}{instances: map[*EventBus]struct{}{}}
+// The WASM engine can hold registration IDs but not Go pointers.
+// A live bus must not be kept alive solely by its registration.
+var eventBusRegistry sync.Map
 
 type EventBusOptions struct {
 	ID                          string
@@ -248,9 +247,8 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 		bus.EventHistory.bus = bus
 		go bus.session.listen(bus)
 	}
-	eventBusRegistry.Lock()
-	eventBusRegistry.instances[bus] = struct{}{}
-	eventBusRegistry.Unlock()
+	eventBusRegistry.Store(bus.locks.id, weak.Make(bus))
+	runtime.AddCleanup(bus, func(id uint64) { eventBusRegistry.Delete(id) }, bus.locks.id)
 	return bus
 }
 
@@ -285,14 +283,38 @@ func (b *EventBus) rejectIfDestroyed(operation string) error {
 	return nil
 }
 
-func eventBusInstancesSnapshot() []*EventBus {
-	eventBusRegistry.Lock()
-	defer eventBusRegistry.Unlock()
-	instances := make([]*EventBus, 0, len(eventBusRegistry.instances))
-	for bus := range eventBusRegistry.instances {
-		instances = append(instances, bus)
+func busByRegistration(id uint64) *EventBus {
+	if ref, ok := eventBusRegistry.Load(id); ok {
+		return ref.(weak.Pointer[EventBus]).Value()
 	}
-	return instances
+	return nil
+}
+
+func (e *BaseEvent) attachBusLocked(bus *EventBus) {
+	path := uint64(uint32(dispatchCall("abxbus_attach_bus", e.eventBuses, bus.locks.id)))
+	if e.eventBuses != 0 && e.eventBuses != path {
+		runtime.AddCleanup(e, func(path uint64) { dispatchCall("abxbus_free_path", path) }, path)
+	}
+	e.eventBuses = path
+}
+
+func (e *BaseEvent) busesOnPath() []*EventBus {
+	// Rust appends new targets in acceptance order. Read the references
+	// before inspecting history: history trimming can itself enter WASM.
+	defer runtime.KeepAlive(e)
+	e.mu.Lock()
+	path := e.eventBuses
+	e.mu.Unlock()
+	buses := make([]*EventBus, 0, 1)
+	for i := uint64(0); ; i++ {
+		id := dispatchCall("abxbus_bus_on_path", path, i)
+		if id == 0 {
+			return buses
+		}
+		if bus := busByRegistration(uint64(id)); bus != nil && bus.EventHistory.GetEvent(e.EventID) == e {
+			buses = append(buses, bus)
+		}
+	}
 }
 
 func (b *EventBus) notifyEventChange(event *BaseEvent, status string) {
@@ -599,6 +621,9 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 	shouldSkipHandlerExecution := original_event.shouldSkipHandlerExecutionLocked()
 	for _, label := range original_event.EventPath {
 		if label == b.Label() {
+			if shouldSkipHandlerExecution {
+				original_event.attachBusLocked(b)
+			}
 			original_event.mu.Unlock()
 			if shouldSkipHandlerExecution {
 				b.EventHistory.AddEvent(original_event)
@@ -630,6 +655,7 @@ func (b *EventBus) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 		}
 	}
 	original_event.EventPath = append(original_event.EventPath, b.Label())
+	original_event.attachBusLocked(b)
 	original_event.EventPendingBusCount++
 	original_event.mu.Unlock()
 	b.EventHistory.AddEvent(original_event)
@@ -884,14 +910,9 @@ type handlerContext struct {
 type handlerCancelReasonContextKey struct{}
 type handlerExecutionContextKey struct{}
 
-func activeHandlerResultFromContext(ctx context.Context) *EventResult {
-	if ctx == nil {
-		return nil
-	}
-	if result, ok := ctx.Value(handlerExecutionContextKey{}).(*EventResult); ok {
-		return result
-	}
-	return nil
+type handlerExecutionContext struct {
+	bus    *EventBus
+	result *EventResult
 }
 
 func (c handlerContext) Deadline() (time.Time, bool) { return c.base.Deadline() }
@@ -960,13 +981,7 @@ func completeEventAcrossBuses(event *BaseEvent) {
 	wasCompleted := event.EventStatus == "completed"
 	event.mu.Unlock()
 
-	buses := []*EventBus{}
-	for _, bus := range eventBusInstancesSnapshot() {
-		if bus.EventHistory.GetEvent(event.EventID) != event {
-			continue
-		}
-		buses = append(buses, bus)
-	}
+	buses := event.busesOnPath()
 
 	event.markCompleted()
 	for _, bus := range buses {
@@ -1003,18 +1018,13 @@ func completeIdleEventAcrossBuses(event *BaseEvent) bool {
 }
 
 func startRunloopsForEvent(event *BaseEvent) {
-	for _, bus := range eventBusInstancesSnapshot() {
-		if bus.EventHistory.GetEvent(event.EventID) == event {
-			bus.startRunloop()
-		}
+	for _, bus := range event.busesOnPath() {
+		bus.startRunloop()
 	}
 }
 
 func eventQueuedOrInFlightAcrossBuses(event *BaseEvent) bool {
-	for _, bus := range eventBusInstancesSnapshot() {
-		if bus.EventHistory.GetEvent(event.EventID) != event {
-			continue
-		}
+	for _, bus := range event.busesOnPath() {
 		bus.mu.Lock()
 		if bus.locks.eventCall("abxbus_event_active", event.EventID) != 0 {
 			bus.mu.Unlock()
@@ -1361,7 +1371,7 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 		return &EventHandlerTimeoutError{Message: fmt.Sprintf("%s.on(%s, %s) timed out after %.3fs", bus.Name, event.EventType, handler.HandlerName, *resolved_handler_timeout), TimeoutSeconds: *resolved_handler_timeout}
 	}, func(ctx3 context.Context) error {
 		var err error
-		ctx3 = context.WithValue(ctx3, handlerExecutionContextKey{}, result)
+		ctx3 = context.WithValue(ctx3, handlerExecutionContextKey{}, handlerExecutionContext{bus, result})
 		if run_err := bus.locks.runWithHandlerDispatchContext(result, ctx3, func() error {
 			return_value, err = handler.Handle(ctx3, event)
 			return err
@@ -1414,45 +1424,15 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 	}
 
 	for {
-		instances := eventBusInstancesSnapshot()
-		// A forwarding target may already be processing the child. Only
-		// the initiating handler owns the serial lock we must reenter.
-		if active := activeHandlerResultFromContext(ctx); active != nil {
-			for _, candidate := range instances {
-				if candidate.ID == active.EventBusID {
-					b = candidate
-					break
-				}
-			}
-		}
-		ordered := []*EventBus{}
-		seen := map[*EventBus]bool{}
+		ordered := originalEvent.busesOnPath()
 		skippedActiveBuses := 0
-		originalEvent.mu.Lock()
-		eventPath := append([]string{}, originalEvent.EventPath...)
-		originalEvent.mu.Unlock()
-		for _, label := range eventPath {
-			for _, bus := range instances {
-				if seen[bus] || bus.Label() != label || bus.EventHistory.GetEvent(originalEvent.EventID) != originalEvent {
-					continue
-				}
-				if bus.eventHasLocalActiveResults(originalEvent) {
-					skippedActiveBuses++
-					seen[bus] = true
-					continue
-				}
-				if bus.eventHasLocalSettledResults(originalEvent) {
-					seen[bus] = true
-					continue
-				}
-				ordered = append(ordered, bus)
-				seen[bus] = true
+		ordered = slices.DeleteFunc(ordered, func(bus *EventBus) bool {
+			if bus.eventHasLocalActiveResults(originalEvent) {
+				skippedActiveBuses++
+				return true
 			}
-		}
-		if !seen[b] && b.EventHistory.GetEvent(originalEvent.EventID) == originalEvent && !b.eventHasLocalActiveResults(originalEvent) && !b.eventHasLocalSettledResults(originalEvent) {
-			ordered = append(ordered, b)
-			seen[b] = true
-		}
+			return bus.eventHasLocalSettledResults(originalEvent)
+		})
 		if len(ordered) == 0 {
 			settleSkippedActiveBuses(originalEvent, skippedActiveBuses)
 			if _, err := originalEvent.waitWithContext(ctx); err != nil {
@@ -1477,8 +1457,7 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			busEventLock := bus.locks.getLockForEvent(originalEvent)
 			bypassEventLocks := dispatchCall("abxbus_bypass_event_lock", b.locks.id, flag(bus == b), flag(initiatingLock != nil && busEventLock == initiatingLock)) != 0
 			bus.mu.Lock()
-			bus.pendingEventQueue.remove(originalEvent)
-			claim := bus.locks.eventCall("abxbus_claim_event", originalEvent.EventID, flag(bypassEventLocks), flag(bypassEventLocks && bus.eventHasLocalActiveResults(originalEvent)))
+			claim := bus.pendingEventQueue.claimImmediate(bus.locks, originalEvent, bypassEventLocks, bypassEventLocks && bus.eventHasLocalActiveResults(originalEvent))
 			bus.mu.Unlock()
 			if claim == 0 {
 				sawAlreadyInFlight = true
@@ -1800,6 +1779,7 @@ func EventBusFromJSON(data []byte) (*EventBus, error) {
 			event.EventID = eventID
 		}
 		event.Bus = bus
+		event.attachBusLocked(bus)
 		for _, result := range event.EventResults {
 			result.Event = event
 			handler := bus.handlers[result.HandlerID]
@@ -2180,9 +2160,7 @@ func (b *EventBus) Destroy() {
 
 func (b *EventBus) DestroyWithOptions(options *EventBusDestroyOptions) {
 	clear := resolveEventBusDestroyOptions(options)
-	eventBusRegistry.Lock()
-	delete(eventBusRegistry.instances, b)
-	eventBusRegistry.Unlock()
+	eventBusRegistry.Delete(b.locks.id)
 
 	b.mu.Lock()
 	first := dispatchCall("abxbus_runloop_destroy", b.locks.id) != 0

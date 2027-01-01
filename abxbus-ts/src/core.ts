@@ -23,6 +23,7 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_release_waiter: (id: number, token: number) => number
   abxbus_next_match: (id: number, after: number) => number
   abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
+  abxbus_claim_immediate: (id: number, queue: number, token: number, reentrant: boolean, running: boolean) => number
   abxbus_claim_queue_head: (id: number, queue: number, expected: number) => 0 | 1 | 2
   abxbus_claim_parallel: (id: number, queue: number, token: number) => number
   abxbus_history_full: (size: number, limit: number, drop: boolean) => number
@@ -52,6 +53,9 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_queue_get: (id: number, index: number) => number
   abxbus_queue_remove: (id: number, index: number) => number
   abxbus_lock_manager_new: () => number
+  abxbus_attach_bus: (path: number, manager: number) => number
+  abxbus_bus_on_path: (path: number, index: number) => number
+  abxbus_free_path: (path: number) => void
   abxbus_runloop_start: (id: number) => number
   abxbus_runloop_next: (id: number, queue: number) => -1 | 0 | 1
   abxbus_schedule_event: (id: number, handler: number, parallel: boolean) => 0 | 1 | 2 | 3
@@ -117,6 +121,11 @@ export class InFlightEventIDs extends Set<string> {
   }
   claim(value: string): boolean {
     return Boolean(core.abxbus_claim_event(this.transfer(value), false, false))
+  }
+  claimImmediate(key: string, queue: number, token: number): boolean {
+    // JS takes the serial permit before claiming the head. An in-flight
+    // invocation can therefore never be waiting for our own permit.
+    return Boolean(core.abxbus_claim_immediate(this.transfer(key), queue, token, false, false))
   }
   next(queue: number): -1 | 0 | 1 {
     return core.abxbus_runloop_next(this.owner.id, queue)
@@ -260,6 +269,18 @@ export class PendingEventQueue<T extends object> {
     const result = active.claimHead(key, this.id, token)
     if (result) this.refs.delete(token)
     return result === 1
+  }
+
+  claimImmediate(event: T, key: string, active: InFlightEventIDs): boolean {
+    // Resolve the opaque object reference without crossing into WASM
+    // for every preceding queue item. Only Rust changes queue order.
+    for (const [token, ref] of this.refs) {
+      if (ref !== event) continue
+      const claimed = active.claimImmediate(key, this.id, token)
+      this.refs.delete(token)
+      return claimed
+    }
+    return active.claimImmediate(key, this.id, 0)
   }
 
   indexOf(event: T): number {

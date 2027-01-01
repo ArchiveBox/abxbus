@@ -197,7 +197,7 @@ export class LockManager {
 
   readonly bus_event_lock: AsyncLock // Per-bus event lock; created with LockManager and never swapped.
   private readonly owner = { id: core.abxbus_lock_manager_new() }
-  private get id(): number {
+  get id(): number {
     return this.owner.id
   }
   readonly _inFlight = new InFlightEventIDs(this.owner)

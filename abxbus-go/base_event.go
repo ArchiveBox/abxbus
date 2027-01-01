@@ -63,6 +63,7 @@ type BaseEvent struct {
 	Bus               *EventBus               `json:"-"`
 	EventResults      map[string]*EventResult `json:"-"`
 	eventResultOrder  []string
+	eventBuses        uint64
 	invocationID      uint64
 	deliveryErr       error
 	dispatchCtx       context.Context `json:"-"`
@@ -552,6 +553,7 @@ func resetBaseEventForDispatch(event *BaseEvent, options EventResetOptions) {
 	}
 	event.EventPendingBusCount = 0
 	event.Bus = nil
+	event.eventBuses = 0
 	event.dispatchCtx = nil
 	event.done_ch = make(chan struct{})
 	event.resultReady.Store(nil)
@@ -714,13 +716,8 @@ func (e *BaseEvent) activeOperationContext() context.Context {
 	// or first-result wait moves dispatch onto another goroutine.
 	if forwarded {
 		caller := uint64(uint32(dispatchCall("abxbus_handler_manager", currentGoroutineID())))
-		if caller != 0 {
-			for _, candidate := range eventBusInstancesSnapshot() {
-				if candidate.locks.id == caller {
-					bus = candidate
-					break
-				}
-			}
+		if candidate := busByRegistration(caller); candidate != nil {
+			bus = candidate
 		}
 	}
 	if bus != nil {
@@ -820,7 +817,12 @@ func (e *BaseEvent) nowWithContext(ctx context.Context, options ...*EventWaitOpt
 	if bus.session != nil {
 		return bus.session.wait(e, true, opts)
 	}
-	e.markBlocksParentCompletionIfAwaitedFromEmittingHandler(activeHandlerResultFromContext(ctx))
+	// A forwarding target can temporarily own Event.Bus. Only the actual
+	// calling handler may reenter its own bus's serial lock.
+	if active, ok := ctx.Value(handlerExecutionContextKey{}).(handlerExecutionContext); ok {
+		e.markBlocksParentCompletionIfAwaitedFromEmittingHandler(active.result)
+		bus = active.bus
+	}
 	if opts.FirstResult {
 		errCh := make(chan error, 1)
 		go func() {

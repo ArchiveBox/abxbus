@@ -141,15 +141,20 @@ func (l *LockManager) matchWaiters(kind string, waiters map[uint64]*findWaiter, 
 	}
 }
 
-func (q *pendingEventQueue) remove(event *BaseEvent) {
-	for token, queued := range q.events {
-		if queued == event || queued.EventID == event.EventID {
-			wasmMemory.Lock()
-			lockCall("abxbus_queue_take", q.id, uint64(token))
-			wasmMemory.Unlock()
-			delete(q.events, token)
+func (q *pendingEventQueue) claimImmediate(manager *LockManager, event *BaseEvent, reentrant, running bool) uint64 {
+	var token uint32
+	for id, queued := range q.events {
+		if queued == event {
+			token = id
+			break
 		}
 	}
+	wasmMemory.Lock()
+	defer wasmMemory.Unlock()
+	transferEventID(event.EventID)
+	claim := lockCall("abxbus_claim_immediate", manager.id, q.id, uint64(token), flag(reentrant), flag(running))
+	delete(q.events, token)
+	return claim
 }
 
 func (q *pendingEventQueue) ids() []string {
