@@ -1689,23 +1689,24 @@ export class BaseEvent {
     return this._collectResultValues(options, 'registration')
   }
 
-  _markBlocksParentCompletionIfAwaitedFromEmittingHandler(): void {
+  _markBlocksParentCompletionIfAwaitedFromEmittingHandler(active?: EventResult): void {
     const original = this._event_original ?? this
     if (original.event_blocks_parent_completion || !original.event_bus) {
       return
     }
-    const active_result = original.event_bus.locks._getActiveHandlerResultForCurrentAsyncContext()
+    const active_result = active ?? original.event_bus.locks._getActiveHandlerResultForCurrentAsyncContext()
     if (!active_result || active_result.status !== 'started') {
       return
     }
     const active_parent = active_result.event._event_original ?? active_result.event
-    const is_child_of_active_handler =
-      original.event_parent_id === active_parent.event_id &&
-      original.event_emitted_by_handler_id === active_result.handler_id &&
-      active_result.event_children.some((child) => (child._event_original ?? child).event_id === original.event_id)
-    if (is_child_of_active_handler) {
-      original.event_blocks_parent_completion = true
-    }
+    original.event_blocks_parent_completion = Boolean(
+      core.abxbus_blocks_parent_completion(
+        original.event_id === active_parent.event_id,
+        original.event_parent_id === active_parent.event_id,
+        original.event_emitted_by_handler_id === active_result.handler_id,
+        active_result.event_children.some((child) => (child._event_original ?? child).event_id === original.event_id)
+      )
+    )
   }
 
   _resetForDispatch(options: EventResetOptions = {}): this {

@@ -340,6 +340,18 @@ pub fn claim_event(available: bool, reentrant: bool, running: bool) -> bool {
     !running && (available || reentrant)
 }
 
+// Awaiting a sibling or an unrelated event can jump the queue but must
+// never transfer cancellation or completion ownership to that caller.
+#[no_mangle]
+pub extern "C" fn abxbus_blocks_parent_completion(
+    same_event: bool,
+    same_parent: bool,
+    same_handler: bool,
+    linked: bool,
+) -> bool {
+    !same_event && same_parent && same_handler && linked
+}
+
 // A forwarded copy settles only its own acceptance. Already-in-path
 // redispatches settle zero copies and cancellation can settle several.
 #[no_mangle]

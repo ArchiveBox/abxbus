@@ -1867,17 +1867,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         current_handler_id = get_current_handler_id()
         if current_event is None or current_handler_id is None:
             return
-        if self.event_id == current_event.event_id:
-            return
-        if self.event_parent_id != current_event.event_id:
-            return
-        if self.event_emitted_by_handler_id != current_handler_id:
-            return
-        current_result = current_event.event_results.get(current_handler_id)
-        if current_result is None:
-            return
-        if any(child.event_id == self.event_id for child in current_result.event_children):
-            self.event_blocks_parent_completion = True
+        _core.mark_awaited_child(self, current_event, current_handler_id)
 
     def _cancel_pending_child_processing(self, error: BaseException) -> None:
         """Cancel any pending child events that were dispatched during handler execution"""

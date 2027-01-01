@@ -1325,14 +1325,7 @@ export class EventBus {
       return event
     }
 
-    const active_parent = currently_active_event_result.event._event_original ?? currently_active_event_result.event
-    const is_child_of_active_handler =
-      original_event.event_parent_id === active_parent.event_id &&
-      original_event.event_emitted_by_handler_id === currently_active_event_result.handler_id &&
-      currently_active_event_result.event_children.some((child) => (child._event_original ?? child).event_id === original_event.event_id)
-    if (is_child_of_active_handler) {
-      original_event.event_blocks_parent_completion = true
-    }
+    original_event._markBlocksParentCompletionIfAwaitedFromEmittingHandler(currently_active_event_result)
 
     // Serial event modes need the runloop paused while the queue-jumped child
     // runs so queued siblings cannot overshoot the suspended parent handler.

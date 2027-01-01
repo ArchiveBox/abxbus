@@ -2303,41 +2303,39 @@ impl EventBus {
                 })
             })
         });
-        Self::mark_awaited_child(event, context?)
+        let (bus_id, parent_id, handler_id) = context?;
+        if let Some(parent) = Self::live_instance_by_id(&bus_id)
+            .and_then(|bus| bus.runtime.events.lock().get(&parent_id).cloned())
+        {
+            Self::mark_awaited_child(&event, &parent, &parent_id, &handler_id);
+        }
+        Some((bus_id, parent_id, handler_id))
     }
 
     fn mark_awaited_child(
-        event: Arc<BaseEvent>,
-        context: (String, String, String),
-    ) -> Option<(String, String, String)> {
-        let (current_bus_id, current_event_id, current_handler_id) = context;
-        {
-            let mut inner = event.inner.lock();
-            if inner.event_parent_id.as_deref() == Some(current_event_id.as_str())
-                && inner.event_emitted_by_handler_id.as_deref() == Some(current_handler_id.as_str())
-                && inner.event_id != current_event_id
-            {
-                let is_linked_child = ALL_INSTANCES
-                    .get_or_init(|| Mutex::new(Vec::new()))
-                    .lock()
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .filter_map(|bus| bus.runtime.events.lock().get(&current_event_id).cloned())
-                    .any(|parent| {
-                        parent
-                            .inner
-                            .lock()
-                            .event_results
-                            .get(&current_handler_id)
-                            .is_some_and(|result| result.event_children.contains(&inner.event_id))
-                    });
-                if is_linked_child {
-                    inner.event_blocks_parent_completion = true;
-                }
-            }
+        event: &BaseEvent,
+        parent: &BaseEvent,
+        parent_id: &str,
+        handler_id: &str,
+    ) {
+        // Never nest child and parent guards. Completion can be walking
+        // the same tree in reverse on another runtime thread.
+        let child_id = event.inner.lock().event_id.clone();
+        let linked = parent
+            .inner
+            .lock()
+            .event_results
+            .get(handler_id)
+            .is_some_and(|result| result.event_children.contains(&child_id));
+        let mut child = event.inner.lock();
+        if crate::dispatch::abxbus_blocks_parent_completion(
+            child.event_id == parent_id,
+            child.event_parent_id.as_deref() == Some(parent_id),
+            child.event_emitted_by_handler_id.as_deref() == Some(handler_id),
+            linked,
+        ) {
+            child.event_blocks_parent_completion = true;
         }
-
-        Some((current_bus_id, current_event_id, current_handler_id))
     }
 
     #[doc(hidden)]
@@ -2348,7 +2346,8 @@ impl EventBus {
         handler_id: &str,
     ) -> Option<(String, String, String)> {
         let parent_id = parent.inner.lock().event_id.clone();
-        Self::mark_awaited_child(child, (self.id.clone(), parent_id, handler_id.to_owned()))
+        Self::mark_awaited_child(&child, parent, &parent_id, handler_id);
+        Some((self.id.clone(), parent_id, handler_id.to_owned()))
     }
 
     async fn process_event_immediately_if_queued(

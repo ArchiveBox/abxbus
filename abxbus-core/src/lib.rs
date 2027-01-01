@@ -291,6 +291,41 @@ mod _core {
     }
 
     #[pyfunction]
+    fn mark_awaited_child(
+        event: &Bound<'_, PyAny>,
+        parent: &Bound<'_, PyAny>,
+        handler_id: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let Some(result) = parent
+            .getattr("event_results")?
+            .cast::<pyo3::types::PyDict>()?
+            .get_item(handler_id)?
+        else {
+            return Ok(());
+        };
+        let id = event.getattr("event_id")?;
+        let parent_id = parent.getattr("event_id")?;
+        let mut linked = false;
+        for child in result.getattr("event_children")?.try_iter()? {
+            if child?.getattr("event_id")?.eq(&id)? {
+                linked = true;
+                break;
+            }
+        }
+        if abxbus::dispatch::abxbus_blocks_parent_completion(
+            id.eq(&parent_id)?,
+            event.getattr("event_parent_id")?.eq(&parent_id)?,
+            event
+                .getattr("event_emitted_by_handler_id")?
+                .eq(handler_id)?,
+            linked,
+        ) {
+            event.setattr("event_blocks_parent_completion", true)?;
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
     fn settle_buses(pending: usize, settled: usize) -> usize {
         abxbus::dispatch::abxbus_settle_buses(pending, settled)
     }

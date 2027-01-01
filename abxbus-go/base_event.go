@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -927,19 +928,18 @@ func (e *BaseEvent) markBlocksParentCompletionIfAwaitedFromEmittingHandler(activ
 	parentID := e.EventParentID
 	emittedByHandlerID := e.EventEmittedByHandlerID
 	e.mu.Unlock()
-	if blocksParentCompletion || bus == nil || parentID == nil || emittedByHandlerID == nil {
+	if blocksParentCompletion || bus == nil || active == nil {
 		return
 	}
-	if active == nil || active.EventID != *parentID || active.HandlerID != *emittedByHandlerID {
-		return
-	}
-	for _, child := range active.childEvents() {
-		if child.EventID == e.EventID {
-			e.mu.Lock()
-			e.EventBlocksParentCompletion = true
-			e.mu.Unlock()
-			return
-		}
+	active.mu.Lock()
+	linked := slices.ContainsFunc(active.EventChildren, func(child *BaseEvent) bool { return child.EventID == e.EventID })
+	active.mu.Unlock()
+	if dispatchCall("abxbus_blocks_parent_completion", flag(active.EventID == e.EventID),
+		flag(parentID != nil && active.EventID == *parentID),
+		flag(emittedByHandlerID != nil && active.HandlerID == *emittedByHandlerID), flag(linked)) != 0 {
+		e.mu.Lock()
+		e.EventBlocksParentCompletion = true
+		e.mu.Unlock()
 	}
 }
 
