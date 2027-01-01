@@ -26,6 +26,7 @@ pub trait EventStore: Send + Sync {
     fn register_bus(&self, name: String, options: EventBusOptions)
         -> Result<Arc<EventBus>, String>;
     fn unregister_bus(&self, bus_id: &str);
+    fn forward_event(&self, bus_id: &str, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String>;
     fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String>;
     fn emit_child(
         &self,
@@ -96,6 +97,19 @@ impl EventStore for InMemoryStore {
 
     fn emit_event(&self, bus: &EventBus, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
         bus.emit_shared(event)
+    }
+
+    fn forward_event(&self, bus_id: &str, event: Arc<BaseEvent>) -> Result<Arc<BaseEvent>, String> {
+        // The source and destination may have separate transports. Resolve
+        // only the destination here: a source must already own the event.
+        let target = self
+            .buses
+            .lock()
+            .values()
+            .find(|entry| entry.bus.id == bus_id)
+            .map(|entry| entry.bus.clone())
+            .ok_or("unknown bus")?;
+        self.emit_event(&target, event)
     }
 
     fn emit_child(
@@ -431,8 +445,9 @@ impl<S: EventStore + 'static> Session<S> {
                     return Err("duplicate event id".into());
                 }
                 let event = self.core.store.emit_event(&bus, event)?;
+                let handle = event.handle();
                 state.events.insert(event_id.clone(), event);
-                Ok(Reply::EventEmitted { event_id })
+                Ok(Reply::EventEmitted { event_id, handle })
             }
             Request::EmitChild {
                 invocation_id,
@@ -454,17 +469,59 @@ impl<S: EventStore + 'static> Session<S> {
                     &call.event,
                     &call.handler_id,
                 )?;
+                let handle = child.handle();
                 state.events.insert(event_id.clone(), child);
-                Ok(Reply::EventEmitted { event_id })
+                Ok(Reply::EventEmitted { event_id, handle })
             }
             Request::ForwardEvent { bus_id, event_id } => {
-                let bus = self.bus(&bus_id)?;
-                self.core.store.emit_event(&bus, self.event(&event_id)?)?;
-                Ok(Reply::EventEmitted { event_id })
+                let event = self
+                    .core
+                    .store
+                    .forward_event(&bus_id, self.event(&event_id)?)?;
+                Ok(Reply::EventSnapshot {
+                    event: event.to_invocation_json(),
+                })
             }
             Request::GetEvent { event_id } => Ok(Reply::EventSnapshot {
                 event: self.event(&event_id)?.to_json_value(),
             }),
+            Request::EventHistory {
+                bus_id,
+                event_id,
+                ids_only,
+            } => {
+                // Unlike GetEvent, a history lookup must not find the
+                // emitter's retained reference after eviction on this bus.
+                let bus = self.bus(&bus_id)?;
+                let mut events = Vec::new();
+                let mut handles = Vec::new();
+                let mut event_ids = match event_id {
+                    Some(id) => vec![id],
+                    None if ids_only => {
+                        return Ok(Reply::EventHistory {
+                            event_ids: bus.event_history_ids(),
+                            handles,
+                            events,
+                        })
+                    }
+                    None => bus.event_history_ids(),
+                };
+                event_ids.retain(|id| {
+                    let Some(event) = bus.event_by_id(id) else {
+                        return false;
+                    };
+                    if !ids_only {
+                        handles.push(event.handle());
+                        events.push(event.to_json_value());
+                    }
+                    true
+                });
+                Ok(Reply::EventHistory {
+                    event_ids,
+                    handles,
+                    events,
+                })
+            }
             Request::EventResult { event_id, options } => Ok(Reply::EventResult {
                 result: self
                     .event(&event_id)?

@@ -1268,7 +1268,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             raise RuntimeError('event has no bus attached')
         if self.event_status == EventStatus.COMPLETED or self._event_is_complete_flag:
             return self
-        if self._session is not None and first_result:
+        if self._session is not None and (first_result or self._completion_task is None):
             await self._session.wait(self, False, timeout, first_result)
             return self
         if self._completion_task is not None:

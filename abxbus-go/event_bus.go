@@ -259,6 +259,7 @@ func NewEventBus(name string, options *EventBusOptions) *EventBus {
 	bus.locks = NewLockManager(bus)
 	if path := os.Getenv("ABXBUS_CORE_SOCKET"); named && path != "" {
 		bus.session = connectSession(bus, path, options.ID)
+		bus.EventHistory.bus = bus
 		go bus.session.listen(bus)
 	}
 	eventBusRegistry.Lock()

@@ -136,6 +136,49 @@ def shared_bus(path: Path, name: str) -> EventBus:
             os.environ['ABXBUS_CORE_SOCKET'] = previous
 
 
+@pytest.mark.parametrize('runtime', ['python', 'ts', 'go', 'rust'])
+def test_shared_forwarding(runtime: str):
+    # Reuse the public API tests verbatim. Each process starts with the same
+    # bus names, so give each its own daemon even when pytest runs in parallel.
+    cases = [
+        'events_forward_between_buses_without_duplication',
+        'circular_forwarding_from_first_peer',
+        'await_event_now_waits_for_handlers_on_forwarded_buses',
+        'completed_event_first_emitted_to_new_bus',
+        'completed_forwarded_event_with_pruned_target_results',
+        'forwarded_event_ttl_',
+    ]
+    cwd = ROOT if runtime == 'python' else ROOT / f'abxbus-{runtime}'
+    library = TARGET / 'abxbus_core.node' if runtime == 'ts' else LIBRARY
+    if runtime == 'python':
+        args = [sys.executable, '-m', 'pytest', 'tests/test_eventbus_forwarding.py', '-k', ' or '.join(cases)]
+    elif runtime == 'ts':
+        args = [
+            'node',
+            '--import',
+            'tsx',
+            '--test',
+            '--test-name-pattern=' + '|'.join(cases),
+            'tests/EventBus_forwarding.test.ts',
+        ]
+    elif runtime == 'go':
+        args = [
+            'go',
+            'test',
+            '-count=1',
+            '-v',
+            '-run',
+            'TestEventsForwardBetweenBusesWithoutDuplication|TestCircularForwardingFromFirstPeer|TestAwaitEventNowWaitsForHandlersOnForwardedBuses|TestCompletedEventFirstEmittedToNewBus|TestCompletedForwardedEventWithPrunedTargetResults|TestForwardedEventTTL',
+            './tests',
+        ]
+    else:
+        args = ['cargo', 'test', '--locked', '--features', 'tachyon', '--test', 'test_eventbus_forwarding', '--', *cases]
+    with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
+        assert 'listening' in daemon.stdout.readline()
+        env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
+        subprocess.run(args, cwd=cwd, env=env, check=True)
+
+
 async def test_python_typescript_go_rust_tachyon():
     with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         path = Path(tmp) / 'abxbus'

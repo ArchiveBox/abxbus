@@ -80,6 +80,12 @@ pub enum HostToCoreMessage {
     GetEvent {
         event_id: String,
     },
+    EventHistory {
+        bus_id: String,
+        event_id: Option<String>,
+        #[serde(default)]
+        ids_only: bool,
+    },
     EventResult {
         event_id: String,
         #[serde(default)]
@@ -145,6 +151,7 @@ pub enum CoreToHostMessage {
     },
     EventEmitted {
         event_id: String,
+        handle: String,
     },
     InvokeHandler {
         invocation_id: u64,
@@ -154,6 +161,11 @@ pub enum CoreToHostMessage {
     },
     EventSnapshot {
         event: Value,
+    },
+    EventHistory {
+        event_ids: Vec<String>,
+        handles: Vec<String>,
+        events: Vec<Value>,
     },
     EventResult {
         result: Option<Value>,

@@ -3,17 +3,62 @@ from __future__ import annotations
 import asyncio
 import json
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 
 from pydantic_core import to_json
 
 from abxbus import _core
 from abxbus.base_event import BaseEvent, EventStatus
+from abxbus.event_history import EventHistory
 from abxbus.jsonschema import validate_result_against_type
 
 if TYPE_CHECKING:
     from abxbus.event_bus import EventBus
     from abxbus.event_handler import EventHandler
+
+
+class _EventHistory(EventHistory[BaseEvent[Any]]):
+    """Read shared history in insertion order without retaining a local copy."""
+
+    def __init__(self, session: Session, history: EventHistory[BaseEvent[Any]]) -> None:
+        super().__init__(history.max_history_size, history.max_history_drop)
+        self.session = session
+
+    def _read(self, key: str | None = None, ids_only: bool = False) -> dict[str, Any]:
+        return self.session.request('event_history', bus_id=self.session.bus.id, event_id=key, ids_only=ids_only)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and bool(self._read(key, True)['event_ids'])
+
+    def __len__(self) -> int:
+        return len(self._read(ids_only=True)['event_ids'])
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._read(ids_only=True)['event_ids'])
+
+    def __getitem__(self, key: str) -> BaseEvent[Any]:
+        entries = self._read(key)['events']
+        if not entries:
+            raise KeyError(key)
+        return self.session.hydrate(entries[0])
+
+    def get(self, key: object, default: Any = None, /) -> Any:
+        if not isinstance(key, str):
+            return default
+        entries = self._read(key)['events']
+        return self.session.hydrate(entries[0]) if entries else default
+
+    def copy(self) -> dict[str, BaseEvent[Any]]:
+        return {record['event_id']: self.session.hydrate(record) for record in self._read()['events']}
+
+    def keys(self):
+        return self.copy().keys()
+
+    def values(self):
+        return self.copy().values()
+
+    def items(self):
+        return self.copy().items()
 
 
 class Session:
@@ -40,6 +85,12 @@ class Session:
             'max_handler_recursion_depth': bus.max_handler_recursion_depth,
         }
         bus.id = self.request('register_bus', name=bus.name, options=options)['bus_id']
+        bus.event_history = _EventHistory(self, bus.event_history)
+
+    def hydrate(self, record: dict[str, Any]) -> BaseEvent[Any]:
+        event = BaseEvent[Any].model_validate(record)
+        event._session = self  # pyright: ignore[reportPrivateUsage]
+        return event
 
     def request(self, operation: str, **fields: Any) -> dict[str, Any]:
         return json.loads(self.transport.request(to_json({'type': operation, **fields})))
@@ -105,6 +156,7 @@ class Session:
         self.invocation.set(call['invocation_id'])
         try:
             event = self.event_types[handler_id].model_validate(call['event'])
+            event._session = self  # pyright: ignore[reportPrivateUsage]
             handler = self.bus.handlers[handler_id]
             with self.bus._run_with_handler_dispatch_context(event, handler_id):  # pyright: ignore[reportPrivateUsage]
                 callback = handler._handler_async  # pyright: ignore[reportPrivateUsage]
@@ -130,12 +182,24 @@ class Session:
 
     def emit(self, event: BaseEvent[Any]) -> None:
         self.start()
+        source = event._session  # pyright: ignore[reportPrivateUsage]
+        if source is not None and not source.bus._destroyed:  # pyright: ignore[reportPrivateUsage]
+            # Forward the daemon's original event. Only the original emitter
+            # owns a completion subscription and its matching release.
+            snapshot = source.request('forward_event', bus_id=self.bus.id, event_id=event.event_id)['event']
+            event.event_path = snapshot['event_path']
+            event.event_pending_bus_count = snapshot['event_pending_bus_count']
+            return
         invocation = self.invocation.get()
         if invocation is not None and event.event_parent_id is not None:
             self.request('emit_child', invocation_id=invocation, event=event)
         else:
             self.request('emit_event', bus_id=self.bus.id, event=event)
-        event.event_path.append(self.bus.label)
+        if self.bus.label not in event.event_path:
+            event.event_path.append(self.bus.label)
+        if event.event_status == EventStatus.COMPLETED:
+            self.request('release_event', event_id=event.event_id)
+            return
         event.event_pending_bus_count += 1
         event._session = self  # pyright: ignore[reportPrivateUsage]
         # Unawaited events must still receive their terminal state and
@@ -166,15 +230,21 @@ class Session:
             if field != 'event_result_type':
                 setattr(event, field, getattr(snapshot, field))
         if snapshot.event_status == EventStatus.COMPLETED:
-            event._session = None  # pyright: ignore[reportPrivateUsage]
             signal = event.event_completed_signal
             if signal is not None:
                 signal.set()
 
-    async def close(self) -> None:
+    async def close(self, clear: bool) -> None:
+        history = self.bus.event_history
+        detached: EventHistory[BaseEvent[Any]] = EventHistory(history.max_history_size, history.max_history_drop)
+        if not clear:
+            detached.update(history.items())
+        self.bus.event_history = detached
+        current = asyncio.current_task()
         if self.listener is not None:
             self.listener.cancel()
-        for task in self.calls:
+        tasks = [task for task in self.calls if task is not current]
+        for task in tasks:
             task.cancel()
         try:
             self.request('close_session')
@@ -182,7 +252,6 @@ class Session:
             # EOF has already detached this session and its handlers.
             if str(exc) != 'session closed':
                 raise
-        tasks = list(self.calls)
         if self.listener is not None:
             tasks.append(self.listener)
         await asyncio.gather(*tasks, return_exceptions=True)

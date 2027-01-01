@@ -176,6 +176,34 @@ impl TachyonTransport {
         child: bool,
         jump: bool,
     ) -> Result<(), String> {
+        let forwarded = {
+            let inner = event.inner.lock();
+            (!inner.event_path.is_empty()).then(|| inner.event_id.clone())
+        };
+        if let Some(event_id) = forwarded {
+            if let Some(source) = event.event_bus().and_then(|b| b.transport.clone()) {
+                // The existing event already has an owner and a completion
+                // subscriber. Forward by reference, not by re-emitting JSON.
+                let Reply::EventSnapshot { event: payload } =
+                    source.request_sync(Request::ForwardEvent {
+                        bus_id: bus.id.clone(),
+                        event_id,
+                    })?
+                else {
+                    return Err("expected event_snapshot".into());
+                };
+                let snapshot = BaseEvent::try_from_json_value(payload)?;
+                let snapshot = snapshot.inner.lock();
+                let mut inner = event.inner.lock();
+                if inner.event_status != EventStatus::Completed
+                    || snapshot.event_status == EventStatus::Completed
+                {
+                    inner.event_path.clone_from(&snapshot.event_path);
+                    inner.event_pending_bus_count = snapshot.event_pending_bus_count;
+                }
+                return Ok(());
+            }
+        }
         let Value::Object(payload) = event.to_json_value() else {
             return Err("invalid event".into());
         };
@@ -189,7 +217,7 @@ impl TachyonTransport {
                 event: payload,
             },
         };
-        let Reply::EventEmitted { event_id } = self.request_sync(request)? else {
+        let Reply::EventEmitted { event_id, .. } = self.request_sync(request)? else {
             return Err("expected event_emitted".into());
         };
         event.set_runtime_eventbus_id(Some(bus.id_ref.clone()));

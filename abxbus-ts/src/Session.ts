@@ -11,6 +11,7 @@ type Reply = {
   invocation_id: number
   event: unknown
   events: unknown[]
+  event_ids: string[]
   idle: boolean
 }
 
@@ -51,6 +52,19 @@ export class Session {
       event_handler_slow_timeout: bus.event_handler_slow_timeout,
     }
     bus.id = this.transport.request({ type: 'register_bus', name: bus.name, options }).bus_id
+    bus.event_history._session = this
+  }
+
+  history(event_id: string | null, ids_only: boolean): Reply {
+    return this.transport.request({ type: 'event_history', bus_id: this.bus.id, event_id, ids_only })
+  }
+
+  historyEvents<T extends BaseEvent>(event_id: string | null = null): T[] {
+    return this.history(event_id, false).events.map((record) => {
+      const event = BaseEvent.fromJSON(record)
+      event.event_bus = this.bus
+      return event as T
+    })
   }
 
   register(handler: EventHandler): void {
@@ -103,7 +117,10 @@ export class Session {
       const value = await handler._handler_async(scoped)
       result.update({ result: value as typeof result.result })
       if (result.error) throw result.error
-      outcome = { status: 'completed', result: result.result ?? null }
+      // Forwarding handlers may return the event itself. N-API enumerates
+      // live properties (including the bus) instead of invoking toJSON.
+      const returned = result.result
+      outcome = { status: 'completed', result: returned instanceof BaseEvent ? returned.toJSON() : (returned ?? null) }
     } catch (error) {
       outcome = { status: 'error', error: String(error) }
     }
@@ -116,6 +133,18 @@ export class Session {
   }
 
   emit(event: BaseEvent): void {
+    const source = event.event_bus?._session
+    if (source && !source.closed && event.event_path.length) {
+      // The original session owns the event through its final completion.
+      const { event: snapshot } = source.transport.request({
+        type: 'forward_event',
+        bus_id: this.bus.id,
+        event_id: event.event_id,
+      }) as { event: Pick<BaseEvent, 'event_path' | 'event_pending_bus_count'> }
+      event.event_path = snapshot.event_path
+      event.event_pending_bus_count = snapshot.event_pending_bus_count
+      return
+    }
     const invocation_id = this.invocation?.getStore()
     const payload = event.toJSON()
     if (invocation_id && event.event_parent_id) {
@@ -185,7 +214,11 @@ export class Session {
     return reply.idle
   }
 
-  close(): void {
+  close(clear: boolean): void {
+    const history = this.bus.event_history
+    const retained = clear ? [] : this.historyEvents()
+    history._session = undefined
+    for (const event of retained) history.addEvent(event)
     this.closed = true
     this.transport.request({ type: 'close_session' })
   }

@@ -3,12 +3,14 @@ package abxbus
 import (
 	"sync"
 	"time"
+	"weak"
 )
 
 const DefaultMaxHistorySize = 100
 const UnlimitedHistorySize = -1
 
 type EventHistory struct {
+	bus            *EventBus
 	MaxHistorySize *int
 	MaxHistoryDrop bool
 	events         map[string]*BaseEvent
@@ -40,13 +42,41 @@ func (h *EventHistory) AddEvent(event *BaseEvent) {
 	h.trimLocked(nil)
 }
 
+func (h *EventHistory) history(id *string, idsOnly bool) coreReply {
+	reply := h.bus.session.must(map[string]any{"type": "event_history", "bus_id": h.bus.ID, "event_id": id, "ids_only": idsOnly})
+	for i, event := range reply.Events {
+		event.Bus = h.bus
+		if ref, ok := eventHandles.Load(reply.Handles[i]); ok {
+			if original := ref.(weak.Pointer[BaseEvent]).Value(); original != nil {
+				// Always read the current snapshot from Rust, including TTL
+				// pruning that occurred after the original event completed.
+				original.mu.Lock()
+				original.applySnapshot(event)
+				original.mu.Unlock()
+				reply.Events[i] = original
+			}
+		}
+	}
+	return reply
+}
+
 func (h *EventHistory) GetEvent(event_id string) *BaseEvent {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		events := h.history(&event_id, false).Events
+		if len(events) == 0 {
+			return nil
+		}
+		return events[0]
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.events[event_id]
 }
 
 func (h *EventHistory) Has(event_id string) bool {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		return len(h.history(&event_id, true).EventIDs) != 0
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	_, ok := h.events[event_id]
@@ -54,12 +84,18 @@ func (h *EventHistory) Has(event_id string) bool {
 }
 
 func (h *EventHistory) Size() int {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		return len(h.history(nil, true).EventIDs)
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.events)
 }
 
 func (h *EventHistory) Values() []*BaseEvent {
+	if h.bus != nil && h.bus.session.ctx.Err() == nil {
+		return h.history(nil, false).Events
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	out := make([]*BaseEvent, 0, len(h.order))

@@ -957,6 +957,10 @@ impl EventBus {
     }
 
     pub fn event_history_size(&self) -> usize {
+        #[cfg(all(unix, feature = "tachyon"))]
+        if self.transport.is_some() {
+            return self.event_history_ids().len();
+        }
         self.runtime.history_order.lock().len()
     }
 
@@ -1002,12 +1006,18 @@ impl EventBus {
 
     pub fn event_history_ids(&self) -> Vec<String> {
         #[cfg(all(unix, feature = "tachyon"))]
-        if self.transport.is_some() {
-            return pollster::block_on(self.shared_filter("*", FilterOptions::default()))
-                .into_iter()
-                .rev()
-                .map(|event| event.inner.lock().event_id.clone())
-                .collect();
+        if let Some(host) = &self.transport {
+            let crate::protocol::CoreToHostMessage::EventHistory { event_ids, .. } = host
+                .request_sync(crate::protocol::HostToCoreMessage::EventHistory {
+                    bus_id: self.id.clone(),
+                    event_id: None,
+                    ids_only: true,
+                })
+                .expect("event_history")
+            else {
+                unreachable!()
+            };
+            return event_ids;
         }
         self.runtime.history_order.lock().iter().cloned().collect()
     }

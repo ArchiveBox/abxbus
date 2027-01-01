@@ -966,7 +966,7 @@ export class EventBus {
       return Promise.resolve()
     }
     const finish = (): void => {
-      this._session?.close()
+      this._session?.close(clear)
       this.destroyed = true
       this.all_instances.discard(this)
       this.runloop_running = false

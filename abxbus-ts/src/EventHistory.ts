@@ -1,4 +1,5 @@
 import { BaseEvent } from './BaseEvent.js'
+import type { Session } from './Session.js'
 import type { EventPattern, FindWindow } from './types.js'
 import { normalizeEventPattern } from './types.js'
 import { monotonicDatetime } from './helpers.js'
@@ -30,6 +31,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   max_history_drop: boolean
 
   private _events: Map<string, TEvent>
+  _session?: Session
 
   constructor(options: { max_history_size?: number | null; max_history_drop?: boolean } = {}) {
     this.max_history_size = options.max_history_size === undefined ? 100 : options.max_history_size
@@ -38,22 +40,30 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   get size(): number {
+    if (this._session) return this._session.history(null, true).event_ids.length
     return this._events.size
   }
 
   [Symbol.iterator](): Iterator<[string, TEvent]> {
-    return this._events[Symbol.iterator]()
+    return this.entries()
   }
 
   entries(): IterableIterator<[string, TEvent]> {
+    if (this._session)
+      return this._session
+        .historyEvents<TEvent>()
+        .map((event): [string, TEvent] => [event.event_id, event])
+        .values()
     return this._events.entries()
   }
 
   keys(): IterableIterator<string> {
+    if (this._session) return this._session.history(null, true).event_ids.values()
     return this._events.keys()
   }
 
   values(): IterableIterator<TEvent> {
+    if (this._session) return this._session.historyEvents<TEvent>().values()
     return this._events.values()
   }
 
@@ -62,6 +72,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   get(event_id: string): TEvent | undefined {
+    if (this._session) return this._session.historyEvents<TEvent>(event_id)[0]
     return this._events.get(event_id)
   }
 
@@ -71,6 +82,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   has(event_id: string): boolean {
+    if (this._session) return this._session.history(event_id, true).event_ids.length > 0
     return this._events.has(event_id)
   }
 
@@ -83,7 +95,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   getEvent(event_id: string): TEvent | undefined {
-    return this._events.get(event_id)
+    return this.get(event_id)
   }
 
   removeEvent(event_id: string): boolean {
@@ -91,7 +103,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
   }
 
   hasEvent(event_id: string): boolean {
-    return this._events.has(event_id)
+    return this.has(event_id)
   }
 
   static normalizeEventPattern(event_pattern: EventPattern | '*'): string | '*' {
@@ -172,7 +184,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
 
     const results: TEvent[] = []
     if (past !== false) {
-      const history_values = Array.from(this._events.values())
+      const history_values = Array.from(this.values())
       for (let i = history_values.length - 1; i >= 0; i -= 1) {
         const event = history_values[i]
         if (cutoff_at !== null && event.event_created_at < cutoff_at) {
@@ -260,7 +272,7 @@ export class EventHistory<TEvent extends BaseEvent = BaseEvent> implements Itera
         return true
       }
       visited.add(current_parent_id)
-      const parent = this._events.get(current_parent_id)
+      const parent = this.get(current_parent_id)
       if (!parent) {
         return false
       }

@@ -63,7 +63,7 @@ fn emitting_and_handling_on_the_same_connection() {
     else {
         panic!("no handler")
     };
-    let Reply::EventEmitted { event_id } = host
+    let Reply::EventEmitted { event_id, .. } = host
         .request(Request::EmitEvent {
             bus_id,
             event: json!({"event_type":"PyTsIntResultEvent", "value":7, "label":"parent"})
@@ -141,7 +141,7 @@ fn future_find_and_filter_share_the_emitting_connection() {
     );
     let mut emitted = Vec::new();
     for value in [7, 8] {
-        let Reply::EventEmitted { event_id } = host
+        let Reply::EventEmitted { event_id, .. } = host
             .request(Request::EmitEvent {
                 bus_id: bus_id.clone(),
                 event: json!({"event_type":"PyTsIntResultEvent", "value":value})
@@ -195,7 +195,7 @@ fn queue_jump_does_not_block_outcomes_on_its_connection() {
     })
     .unwrap();
     let emit = |value| {
-        let Reply::EventEmitted { event_id } = host
+        let Reply::EventEmitted { event_id, .. } = host
             .request(Request::EmitEvent {
                 bus_id: bus_id.clone(),
                 event: json!({"event_type":"PyTsIntResultEvent", "value":value})
@@ -286,7 +286,7 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
     else {
         panic!("no handler")
     };
-    let Reply::EventEmitted { event_id } = host
+    let Reply::EventEmitted { event_id, .. } = host
         .request(Request::EmitEvent {
             bus_id,
             event: json!({"event_type":"PyTsIntResultEvent","value":7,"label":"parent"})
@@ -312,7 +312,10 @@ fn child_emit_belongs_to_the_live_handler_invocation() {
             .clone(),
     };
     assert!(other.request(emit_child()).is_err());
-    let Reply::EventEmitted { event_id: child_id } = host.request(emit_child()).unwrap() else {
+    let Reply::EventEmitted {
+        event_id: child_id, ..
+    } = host.request(emit_child()).unwrap()
+    else {
         panic!("no child")
     };
     let wait = host.request_async(Request::AwaitEvent {
@@ -403,7 +406,7 @@ fn shared_bus_large_event_and_disconnect() {
             "event_type":"PyTsIntResultEvent","event_result_type":{"type":"integer"},
             "label":label, "value":7
         });
-        let Reply::EventEmitted { event_id } = caller
+        let Reply::EventEmitted { event_id, .. } = caller
             .request(Request::EmitEvent {
                 bus_id: bus_id.clone(),
                 event: event.as_object().unwrap().clone(),

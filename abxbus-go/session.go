@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 )
 
 type session struct {
@@ -27,12 +28,25 @@ type coreReply struct {
 	InvocationID uint64       `json:"invocation_id"`
 	Event        *BaseEvent   `json:"event"`
 	Events       []*BaseEvent `json:"events"`
+	EventIDs     []string     `json:"event_ids"`
+	Handle       string       `json:"handle"`
+	Handles      []string     `json:"handles"`
 	Idle         bool         `json:"idle"`
 	Message      string       `json:"message"`
 }
 
 var replies sync.Map
 var nextReply atomic.Uintptr
+
+// Preserve pointer identity across sessions in this process. Only Rust
+// can return a live handle: this table has no event IDs, ordering, history
+// membership or owned references, and cannot answer a lookup by itself.
+var eventHandles sync.Map
+
+func bindEvent(handle string, event *BaseEvent) {
+	eventHandles.Store(handle, weak.Make(event))
+	runtime.AddCleanup(event, func(key string) { eventHandles.Delete(key) }, handle)
+}
 
 func (s *session) call(operation map[string]any) (coreReply, error) {
 	defer runtime.KeepAlive(s)
@@ -141,15 +155,29 @@ func (s *session) invoke(bus *EventBus, h *EventHandler, call coreReply) {
 }
 
 func (s *session) emit(bus *EventBus, event *BaseEvent) {
+	if source := event.Bus; source != nil && source.session != nil && source.session.ctx.Err() == nil {
+		// Forwarding must not create a second delivery or release the
+		// emitter's event before the last bus has finished.
+		snapshot := source.session.must(map[string]any{"type": "forward_event", "bus_id": bus.ID, "event_id": event.EventID}).Event
+		event.mu.Lock()
+		if event.EventStatus != "completed" || snapshot.EventStatus == "completed" {
+			event.EventPath = snapshot.EventPath
+			event.EventPendingBusCount = snapshot.EventPendingBusCount
+		}
+		event.mu.Unlock()
+		return
+	}
+	var reply coreReply
 	if active := bus.locks.currentHandler().result; active != nil && event.EventParentID != nil && *event.EventParentID == active.EventID {
 		event.invocationID = active.Event.invocationID
-		s.must(map[string]any{"type": "emit_child", "invocation_id": event.invocationID, "event": event})
+		reply = s.must(map[string]any{"type": "emit_child", "invocation_id": event.invocationID, "event": event})
 	} else {
-		s.must(map[string]any{"type": "emit_event", "bus_id": bus.ID, "event": event})
+		reply = s.must(map[string]any{"type": "emit_event", "bus_id": bus.ID, "event": event})
 	}
 	event.Bus = bus
 	event.EventPath = append(event.EventPath, bus.Label())
 	event.EventPendingBusCount++
+	bindEvent(reply.Handle, event)
 	go func() {
 		_, err := s.wait(event, false, EventWaitOptions{})
 		if err != nil {
@@ -185,6 +213,15 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 		return nil, err
 	}
 	snapshot := reply.Event
+	event.applySnapshot(snapshot)
+	event.mu.Unlock()
+	if snapshot.EventStatus == "completed" {
+		event.signalCompleted()
+	}
+	return event, nil
+}
+
+func (event *BaseEvent) applySnapshot(snapshot *BaseEvent) {
 	event.EventStatus = snapshot.EventStatus
 	event.EventStartedAt = snapshot.EventStartedAt
 	event.EventCompletedAt = snapshot.EventCompletedAt
@@ -196,11 +233,6 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 	for _, result := range event.EventResults {
 		result.Event = event
 	}
-	event.mu.Unlock()
-	if snapshot.EventStatus == "completed" {
-		event.signalCompleted()
-	}
-	return event, nil
 }
 
 func (s *session) filter(bus *EventBus, pattern string, where func(*BaseEvent) bool, options *FilterOptions) ([]*BaseEvent, error) {

@@ -56,6 +56,9 @@ pub struct BaseEvent {
     pub completed: Event,
     pub(crate) result_ready: Event,
     runtime_eventbus_id: Mutex<Option<Arc<str>>>,
+    // Distinguish two independent live objects with the same user-supplied
+    // event_id. Never include process handles in the public event JSON.
+    handle: std::sync::OnceLock<uuid::Uuid>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,6 +246,11 @@ impl Serialize for BaseEvent {
 }
 
 impl BaseEvent {
+    #[doc(hidden)]
+    pub fn handle(&self) -> String {
+        self.handle.get_or_init(uuid::Uuid::new_v4).to_string()
+    }
+
     pub fn new(event_type: impl Into<String>, payload: Map<String, Value>) -> Arc<Self> {
         Self::try_new(event_type, payload).expect("invalid base event")
     }
@@ -324,6 +332,7 @@ impl BaseEvent {
             }),
             completed: Event::new(),
             result_ready: Event::new(),
+            handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         }))
     }
@@ -809,6 +818,7 @@ impl BaseEvent {
             inner: Mutex::new(data),
             completed: Event::new(),
             result_ready: Event::new(),
+            handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         })
     }
@@ -1106,6 +1116,7 @@ impl BaseEvent {
             inner: Mutex::new(parsed),
             completed: Event::new(),
             result_ready: Event::new(),
+            handle: Default::default(),
             runtime_eventbus_id: Mutex::new(None),
         }))
     }

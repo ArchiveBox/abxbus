@@ -1585,6 +1585,7 @@ class EventBus:
             matches: list[BaseEvent[Any]] = []
             for record in reply['events']:
                 matched = model.model_validate(record)
+                matched._session = self._session  # pyright: ignore[reportPrivateUsage]
                 if where is None or where(matched):
                     matches.append(matched)
                     if limit is not None and len(matches) >= limit:
@@ -1745,7 +1746,7 @@ class EventBus:
         self._is_running = False
         self._destroyed = True
         if self._session is not None:
-            await self._session.close()
+            await self._session.close(clear)
 
         # Shutdown the queue to unblock any pending get() operations
         if self.pending_event_queue:
