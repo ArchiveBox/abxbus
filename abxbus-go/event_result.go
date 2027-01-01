@@ -42,10 +42,10 @@ type EventResult struct {
 	Event   *BaseEvent    `json:"-"`
 	Handler *EventHandler `json:"-"`
 
-	mu                     sync.Mutex
-	queueJumpPauseReleases map[*EventBus]func()
-	done_ch                chan struct{}
-	once                   sync.Once
+	mu        sync.Mutex
+	queueJump uint64
+	done_ch   chan struct{}
+	once      sync.Once
 }
 
 type EventResultUpdateOptions struct {
@@ -204,48 +204,22 @@ func (r *EventResult) childEvents() []*BaseEvent {
 	return append([]*BaseEvent{}, r.EventChildren...)
 }
 
-func (r *EventResult) ensureQueueJumpPause(bus *EventBus) {
-	if bus == nil {
-		return
-	}
+func (r *EventResult) ensureQueueJumpPause(ctx context.Context, bus *EventBus, event *BaseEvent) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.queueJumpPauseReleases == nil {
-		r.queueJumpPauseReleases = map[*EventBus]func(){}
+	// A timeout may have released the result's pauses after Emit found
+	// the handler. Never strand a new pause on a cancelled callback.
+	if ctx.Err() == nil {
+		r.queueJump = uint64(uint32(dispatchCall("abxbus_queue_jump_pause", r.queueJump, bus.locks.id, 0, eventMode(event.EventConcurrency), eventMode(bus.EventConcurrency))))
 	}
-	if _, ok := r.queueJumpPauseReleases[bus]; ok {
-		return
-	}
-	r.queueJumpPauseReleases[bus] = bus.locks.requestRunloopPause()
 }
 
 func (r *EventResult) releaseQueueJumpPauses() {
 	r.mu.Lock()
-	releases := r.queueJumpPauseReleases
-	r.queueJumpPauseReleases = nil
+	jump := r.queueJump
+	r.queueJump = 0
 	r.mu.Unlock()
-	for _, release := range releases {
-		release()
-	}
-}
-
-func (r *EventResult) releaseQueueJumpPauseFor(bus *EventBus) {
-	if bus == nil {
-		return
-	}
-	r.mu.Lock()
-	var release func()
-	if r.queueJumpPauseReleases != nil {
-		release = r.queueJumpPauseReleases[bus]
-		delete(r.queueJumpPauseReleases, bus)
-		if len(r.queueJumpPauseReleases) == 0 {
-			r.queueJumpPauseReleases = nil
-		}
-	}
-	r.mu.Unlock()
-	if release != nil {
-		release()
-	}
+	releaseQueueJump(jump)
 }
 
 func (r *EventResult) MarshalJSON() ([]byte, error) {

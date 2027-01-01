@@ -1442,11 +1442,9 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 		}
 
 		initiatingLock := b.locks.getLockForEvent(originalEvent)
-		releases := []func(){}
+		var jump uint64
 		for _, bus := range ordered {
-			if bus != b {
-				releases = append(releases, bus.locks.requestRunloopPause())
-			}
+			jump = uint64(uint32(dispatchCall("abxbus_queue_jump_pause", jump, bus.locks.id, b.locks.id, 0, 0)))
 		}
 
 		sawAlreadyInFlight := false
@@ -1473,15 +1471,11 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			}
 
 			if err := bus.processEvent(ctx, originalEvent, bypassEventLocks, nil, nil); err != nil {
-				for _, release := range releases {
-					release()
-				}
+				releaseQueueJump(jump)
 				return nil, err
 			}
 		}
-		for _, release := range releases {
-			release()
-		}
+		releaseQueueJump(jump)
 		if originalEvent.status() == "completed" {
 			return originalEvent, nil
 		}

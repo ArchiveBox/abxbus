@@ -230,6 +230,7 @@ thread_local! {
     static HANDLER_LOCKS: RefCell<(u32, BTreeMap<u32, HandlerExecutionState>)> = const { RefCell::new((0, BTreeMap::new())) };
     static QUEUES: RefCell<(u32, BTreeMap<u32, PendingEventQueue<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static MANAGERS: RefCell<(u32, BTreeMap<u32, LockManager>)> = const { RefCell::new((0, BTreeMap::new())) };
+    static QUEUE_JUMPS: RefCell<(u32, BTreeMap<u32, BTreeMap<u32, u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static FORWARDED: RefCell<(u32, BTreeMap<u32, Vec<u32>>)> = const { RefCell::new((0, BTreeMap::new())) };
     static DISPATCHES: RefCell<(u32, BTreeMap<u32, HandlerDispatch>)> = const { RefCell::new((0, BTreeMap::new())) };
     static LOCKS: RefCell<(u32,BTreeMap<u32, AsyncLockState<u32>>)> = const { RefCell::new((0,BTreeMap::new())) };
@@ -813,6 +814,58 @@ pub extern "C" fn abxbus_next_handler(id: u32, previous: u32) -> u32 {
         } else {
             manager.active[&previous].next
         }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_queue_jump_pause(
+    jump: u32,
+    manager: u32,
+    initiator: u32,
+    event: u32,
+    default: u32,
+) -> u32 {
+    // A handler holds its pause across successive serial children. A
+    // forwarding pass instead pauses only the other accepted buses and
+    // releases them together, independently of the handler's lifetime.
+    if manager == initiator || (initiator == 0 && abxbus_event_lock(event, default) == 0) {
+        return jump;
+    }
+    QUEUE_JUMPS.with_borrow_mut(|entries| {
+        let jump = if jump == 0 {
+            insert(entries, BTreeMap::new())
+        } else {
+            jump
+        };
+        entries
+            .1
+            .get_mut(&jump)
+            .unwrap()
+            .entry(manager)
+            .or_insert_with(|| abxbus_request_runloop_pause(manager));
+        jump
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_release_queue_jump(jump: u32) -> u32 {
+    // Only the final outstanding pause wakes a host channel or promise.
+    // A manager can be cleared or collected while a child is running.
+    QUEUE_JUMPS.with_borrow_mut(|(_, jumps)| {
+        let Some(pauses) = jumps.get_mut(&jump) else {
+            return 0;
+        };
+        while let Some((id, token)) = pauses.pop_first() {
+            if MANAGERS.with_borrow_mut(|(_, entries)| {
+                entries
+                    .get_mut(&id)
+                    .is_some_and(|m| m.pauses.release(token))
+            }) {
+                return id;
+            }
+        }
+        jumps.remove(&jump);
+        0
     })
 }
 

@@ -1302,9 +1302,7 @@ export class EventBus {
     // runs so queued siblings cannot overshoot the suspended parent handler.
     // Parallel events have no event lock, so pausing here would incorrectly
     // block later parallel work emitted by the same parent.
-    if (this.locks.getLockForEvent(original_event) !== null) {
-      currently_active_event_result._ensureQueueJumpPause(this)
-    }
+    currently_active_event_result._ensureQueueJumpPause(this, original_event)
     if (original_event.event_status === 'completed' && !this._eventQueuedOrInFlightAcrossBuses(original_event)) {
       return event
     }
@@ -1335,13 +1333,11 @@ export class EventBus {
       // live acceptance order from Rust on each wake, never display labels.
       const ordered = event._busesOnPath().filter((bus) => !bus._hasProcessedEvent(event))
 
-      const pause_releases: Array<() => void> = []
+      let jump = 0
       let processed_bus = false
       try {
         for (const bus of ordered) {
-          if (bus !== this) {
-            pause_releases.push(bus.locks._requestRunloopPause())
-          }
+          jump = core.abxbus_queue_jump_pause(jump, bus.locks.id, this.locks.id, 0, 0)
         }
 
         for (const bus of ordered) {
@@ -1363,9 +1359,7 @@ export class EventBus {
           })
         }
       } finally {
-        for (const release of pause_releases) {
-          release()
-        }
+        LockManager._releaseQueueJump(jump)
       }
 
       if (event.event_status === 'completed') {

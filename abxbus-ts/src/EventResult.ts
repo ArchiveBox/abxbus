@@ -6,7 +6,7 @@ import { BaseEvent } from './BaseEvent.js'
 import { core } from './core.js'
 import type { EventBus } from './EventBus.js'
 import { EventHandler, EventHandlerCancelledError, EventHandlerResultSchemaError, EventHandlerTimeoutError } from './EventHandler.js'
-import { withResolvers, type HandlerLock } from './LockManager.js'
+import { LockManager, withResolvers, type HandlerLock } from './LockManager.js'
 import type { Deferred } from './LockManager.js'
 import type { EventHandlerCallable, EventResultType } from './types.js'
 import { isZodSchema } from './types.js'
@@ -62,8 +62,7 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
   // during handler execution. Set by runHandler(), used by
   // _processEventImmediately for yield-and-reacquire during queue-jumps.
   _lock: HandlerLock | null
-  // Runloop pause releases keyed by bus for queue-jump; released when handler exits.
-  _queue_jump_pause_releases: Map<EventBus, () => void> | null
+  #queueJump = 0
 
   constructor(params: { event: TEvent; handler: EventHandler }) {
     this.id = uuidv7()
@@ -77,7 +76,6 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     this.event_children = []
     this._abort = null
     this._lock = null
-    this._queue_jump_pause_releases = null
   }
 
   toString(): string {
@@ -219,24 +217,13 @@ export class EventResult<TEvent extends BaseEvent = BaseEvent> {
     }, warn_ms)
   }
 
-  _ensureQueueJumpPause(bus: EventBus): void {
-    if (!this._queue_jump_pause_releases) {
-      this._queue_jump_pause_releases = new Map()
-    }
-    if (this._queue_jump_pause_releases.has(bus)) {
-      return
-    }
-    this._queue_jump_pause_releases.set(bus, bus.locks._requestRunloopPause())
+  _ensureQueueJumpPause(bus: EventBus, event: BaseEvent): void {
+    this.#queueJump = bus.locks._queueJumpPause(this.#queueJump, event)
   }
 
   _releaseQueueJumpPauses(): void {
-    if (!this._queue_jump_pause_releases) {
-      return
-    }
-    for (const release of this._queue_jump_pause_releases.values()) {
-      release()
-    }
-    this._queue_jump_pause_releases.clear()
+    LockManager._releaseQueueJump(this.#queueJump)
+    this.#queueJump = 0
   }
 
   update(params: { status?: EventResultStatus; result?: EventResultType<TEvent> | BaseEvent | undefined; error?: unknown }): this {

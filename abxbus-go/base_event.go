@@ -917,8 +917,8 @@ func (e *BaseEvent) EmitWithContext(ctx context.Context, input any) *BaseEvent {
 			if activeCtx := current.handler; activeCtx != nil && activeCtx.Err() != nil {
 				return event
 			}
-			if bus.session == nil && bus.locks.getLockForEvent(event) != nil {
-				active.ensureQueueJumpPause(bus)
+			if bus.session == nil {
+				active.ensureQueueJumpPause(current.handler, bus, event)
 			}
 			if event.EventEmittedByHandlerID == nil {
 				handlerID := active.HandlerID

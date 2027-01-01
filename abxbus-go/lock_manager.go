@@ -159,17 +159,22 @@ func (l *LockManager) getLockForEvent(event *BaseEvent) *AsyncLock {
 	return [...]*AsyncLock{nil, shared_global_event_lock, l.bus_event_lock}[index]
 }
 
-func (l *LockManager) requestRunloopPause() func() {
+func releaseQueueJump(jump uint64) {
+	if jump == 0 {
+		return
+	}
+	// Wake the native channels before another goroutine can observe
+	// the unpaused manager and start a new pause on the same bus.
 	wasmMemory.Lock()
-	token := lockCall("abxbus_request_runloop_pause", l.id)
-	wasmMemory.Unlock()
-	return func() {
-		defer runtime.KeepAlive(l)
-		wasmMemory.Lock()
-		if lockCall("abxbus_release_runloop_pause", l.id, token) != 0 {
-			l.wakeRunloop()
+	defer wasmMemory.Unlock()
+	for {
+		id := lockCall("abxbus_release_queue_jump", jump)
+		if id == 0 {
+			return
 		}
-		wasmMemory.Unlock()
+		if bus := busByRegistration(id); bus != nil {
+			bus.locks.wakeRunloop()
+		}
 	}
 }
 

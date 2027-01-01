@@ -52,7 +52,17 @@ export type EventHandlerCompletionMode = (typeof EVENT_HANDLER_COMPLETION_MODES)
 
 const lockHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_free(id))
 const handlerLockHandles = new FinalizationRegistry<number>((id) => core.abxbus_handler_lock_exit(id))
-const managerHandles = new FinalizationRegistry<number>((id) => core.abxbus_lock_manager_free(id))
+// A queue jump can wake a different bus, including a subclass with a
+// separate public registry. Only park native waiters, never pause state.
+const resumed = new Map<number, Deferred<void>>()
+function wakeRunloop(id: number): void {
+  resumed.get(id)?.resolve()
+  resumed.delete(id)
+}
+const managerHandles = new FinalizationRegistry<number>((id) => {
+  core.abxbus_lock_manager_free(id)
+  wakeRunloop(id)
+})
 
 export class AsyncLock {
   size: number
@@ -242,7 +252,6 @@ export class LockManager {
   _clearTTL(): void {
     core.abxbus_clear_ttl(this.id)
   }
-  private resumed?: Deferred<void>
   private readonly results = new Map<number, EventResult>()
 
   private idle_waiters: Array<(became_idle: boolean) => void> // Resolvers waiting for stable idle; cleared when idle confirmed.
@@ -289,10 +298,25 @@ export class LockManager {
     const token = core.abxbus_request_runloop_pause(this.id)
     return () => {
       if (core.abxbus_release_runloop_pause(this.id, token)) {
-        this.resumed?.resolve()
-        this.resumed = undefined
+        wakeRunloop(this.id)
       }
     }
+  }
+
+  _queueJumpPause(jump: number, event: BaseEvent): number {
+    return core.abxbus_queue_jump_pause(
+      jump,
+      this.id,
+      0,
+      event.event_concurrency ? EVENT_CONCURRENCY_MODES.indexOf(event.event_concurrency) + 1 : 0,
+      EVENT_CONCURRENCY_MODES.indexOf(this.bus.event_concurrency) + 1
+    )
+  }
+
+  static _releaseQueueJump(jump: number): void {
+    if (!jump) return
+    let id: number
+    while ((id = core.abxbus_release_queue_jump(jump))) wakeRunloop(id)
   }
 
   _ttlBackfillPolicyChanged(event: number | null, result: number | null): boolean {
@@ -303,8 +327,9 @@ export class LockManager {
     if (this.bus._session) return this.bus._session.waitUntilRunloopResumed()
     if (!this._isPaused()) return Promise.resolve()
     // The same wakeup reaches all waiters on the last release.
-    this.resumed ??= withResolvers<void>()
-    return this.resumed.promise
+    const wait = resumed.get(this.id) ?? withResolvers<void>()
+    resumed.set(this.id, wait)
+    return wait.promise
   }
 
   _isPaused(): boolean {
@@ -464,8 +489,7 @@ export class LockManager {
   clear(): void {
     const idle_waiters = this.idle_waiters
     core.abxbus_lock_manager_clear(this.id)
-    this.resumed?.resolve()
-    this.resumed = undefined
+    wakeRunloop(this.id)
     this.results.clear()
     this.idle_waiters = []
     clearTimeout(this.idleTimer)
