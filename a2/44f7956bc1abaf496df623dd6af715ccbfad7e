@@ -1,0 +1,52 @@
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_71e11f45b8642c 3851-3852
+  s_13875c652141e9::t_201bb1323a513b 3853-3854
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_919bab95a1fbf2 7-9,119-123,128-132,137-141,146-147
+  s_13875c652141e9::t_4f3879070cbb94 95,112-118,124-127,133-136,142-145,148
+  s_13875c652141e9::t_760f8344720fe8 149
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_b9b7c03518ba78 30-34
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_ad7ffa61beb485 156-157,160-164,168-169,172-185,188,191-201,203,205,207-217,220-262,264,277
+  s_13875c652141e9::t_8e4fa1fe015580 263,265-272,276,278-280,286
+abxbus-ts/src/LockManager.ts
+  s_13875c652141e9::t_b9b7c03518ba78 41,113,117-118,123,132,136,146-147,362-364,368
+abxbus/lock_manager.py
+  s_13875c652141e9::t_c33e7b92f12584 50,53,63-66,69,74,79,81-82,86,90,93
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_9e7e732116a6f1 173-174,179,183-184,242,251-253
+  s_13875c652141e9::t_36774a9db9360c 52-68
+abxbus-ts/src/EventResult.ts
+  s_13875c652141e9::t_9e7e732116a6f1 378
+  s_13875c652141e9::t_48eb47cc41e7aa 361-363,370-377,379,384-390,394
+abxbus-rust/src/shared.rs
+  s_13875c652141e9::t_71e11f45b8642c 60,62-63
+  s_13875c652141e9::t_201bb1323a513b 64-65
+abxbus-rust/src/dispatch.rs
+  s_13875c652141e9::t_4f3879070cbb94 101-135
+abxbus/_core.pyi
+  s_13875c652141e9::t_be91d5535423b0 2,25-28,30-31
+abxbus-ts/src/BaseEvent.ts
+  s_13875c652141e9::t_b9b7c03518ba78 1172,1176,1179
+abxbus-rust/src/lock_manager.rs
+  s_13875c652141e9::t_4f3879070cbb94 12,182,193,199,210
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_b76452715f3b15 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a244f7956bc1abaf496df623dd6af715ccbfad7e",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
