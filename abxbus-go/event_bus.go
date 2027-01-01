@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 )
 
 var SlowWarningLogger = func(message string) {
@@ -1364,9 +1365,13 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 	}
 	var slow_timer *time.Timer
 	if shouldWarn(resolved_event_slow_timeout, resolved_event_timeout) {
+		// Stop prevents the warning, but the runtime can keep a stopped timer
+		// on its heap until a later sweep. Diagnostics must not pin history.
+		target := weak.Make(event)
+		name := b.Name
 		slow_timer = time.AfterFunc(time.Duration(*resolved_event_slow_timeout*float64(time.Second)), func() {
-			if event.status() != "completed" {
-				SlowWarningLogger(fmt.Sprintf("[abxbus] Slow event processing: %s.on(%s) still running", b.Name, event.EventType))
+			if current := target.Value(); current != nil && current.status() != "completed" {
+				SlowWarningLogger(fmt.Sprintf("[abxbus] Slow event processing: %s.on(%s) still running", name, current.EventType))
 			}
 		})
 	}
@@ -1577,10 +1582,18 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 	}
 	var handler_slow_timer *time.Timer
 	if shouldWarn(resolved_handler_slow_timeout, resolved_handler_timeout) {
+		// EventResult links back to its event. Keep the same lifetime rule
+		// as the event warning even when a child expires before its parent.
+		target := weak.Make(result)
+		name, eventType, handlerName := bus.Name, event.EventType, handler.HandlerName
 		handler_slow_timer = time.AfterFunc(time.Duration(*resolved_handler_slow_timeout*float64(time.Second)), func() {
-			status, _, _, _ := result.snapshot()
+			current := target.Value()
+			if current == nil {
+				return
+			}
+			status, _, _, _ := current.snapshot()
 			if status == EventResultStarted {
-				SlowWarningLogger(fmt.Sprintf("[abxbus] Slow event handler: %s.on(%s, %s) still running", bus.Name, event.EventType, handler.HandlerName))
+				SlowWarningLogger(fmt.Sprintf("[abxbus] Slow event handler: %s.on(%s, %s) still running", name, eventType, handlerName))
 			}
 		})
 	}

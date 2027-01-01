@@ -1334,9 +1334,6 @@ class EventBus:
         # Auto-start if needed
         self._flush_pending_handler_changes()
         self._start()
-        # Ensure every emitted event has a completion signal tied to this loop.
-        # Completion logic always sets this signal; consumers like event_results_* await it.
-        _ = event.event_completed_signal
         already_in_history = event.event_id in self.event_history
         if (already_in_event_path or already_in_history) and self._completed_event_expired_for_history(event):
             self.event_history.pop(event.event_id, None)
@@ -2030,6 +2027,12 @@ class EventBus:
         # should not remain in this bus's active set.
         self.in_flight_event_ids.discard(event.event_id)
 
+        # A completed leaf has already run its completion hooks. Only a
+        # descendant tree may still need a post-order pass after cancellation.
+        if event.event_status == EventStatus.COMPLETED and not event.event_children:
+            if event.event_parent_id:
+                await self._propagate_parent_completion(event)
+            return
         newly_completed_events = self._complete_event_tree_if_ready(event)
         for completed_event in newly_completed_events:
             await self.on_event_change(completed_event, EventStatus.COMPLETED)
@@ -2151,8 +2154,8 @@ class EventBus:
         self.processing_event_ids.add(event.event_id)
         try:
             async with self.locks._run_with_event_lock(self, event):  # pyright: ignore[reportPrivateUsage]
-                completed_signal = event.event_completed_signal
-                if completed_signal is not None and completed_signal.is_set():
+                completed_signal = event._event_completed_signal  # pyright: ignore[reportPrivateUsage]
+                if event._event_is_complete_flag or (completed_signal is not None and completed_signal.is_set()):  # pyright: ignore[reportPrivateUsage]
                     # The active await/queue-jump path may complete this exact
                     # queue item after the runloop has claimed it but before it
                     # acquires the event lock. Consume the claimed queue item
@@ -2572,13 +2575,14 @@ class EventBus:
         event_result = event.event_results[handler_id]
 
         try:
-            result_value = await event_result.run_handler(
+            result_value = await event_result._run_handler(  # pyright: ignore[reportPrivateUsage]
                 event,
                 eventbus=self,
                 timeout=resolved_timeout,
                 handler_slow_timeout=resolved_slow_timeout,
                 notify_event_started=(first_handler_id == handler_id),
                 format_exception_for_log=log_filtered_traceback,
+                event_timeout=timeout,
             )
 
             result_type_name = type(result_value).__name__ if result_value is not None else 'None'

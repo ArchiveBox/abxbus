@@ -36,7 +36,6 @@ from abxbus.event_handler import (
     NormalizedEventHandlerCallable,
 )
 from abxbus.helpers import (  # pyright: ignore[reportPrivateUsage]
-    cancel_and_await,
     extract_basemodel_generic_arg,
     monotonic_datetime,
 )
@@ -571,6 +570,7 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         event: 'BaseEvent[T_EventResultType]',
         handler: NormalizedEventHandlerCallable[T_EventResultType],
         dispatch_context: contextvars.Context | None,
+        event_timeout: float | None,
     ) -> T_EventResultType | 'BaseEvent[Any]' | None:
         handler_task: asyncio.Task[Any] | None = None
         handler_return_value: T_EventResultType | BaseEvent[Any] | None = None
@@ -588,6 +588,11 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
                 )
             if self.timeout is None:
                 handler_return_value = await handler_task
+            elif event_timeout is not None and self.timeout >= event_timeout:
+                # The event timer was armed before this call and wins ties.
+                # Keep the shield so a cancellation-resistant callback cannot
+                # keep the whole event alive after that timer expires.
+                handler_return_value = await asyncio.shield(handler_task)
             else:
                 timeout_scope = asyncio.timeout(self.timeout)
                 try:
@@ -620,8 +625,6 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
                             pass
 
                     handler_task.add_done_callback(consume_late_task_exception)
-            else:
-                await cancel_and_await(handler_task, timeout=0.1)
 
     def _on_handler_timeout(self, event: 'BaseEvent[T_EventResultType]') -> EventHandlerTimeoutError:
         children = f' and interrupted any processing of {len(event.event_children)} child events' if event.event_children else ''
@@ -668,9 +671,6 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
             f'❌ {eventbus} Error in event handler {self.handler_name}({event}) -> \n{red}{type(normalized_error).__name__}({normalized_error}){reset}\n{format_exception_for_log(normalized_error)}',
         )
 
-    async def _on_handler_exit(self) -> None:
-        return
-
     async def run_handler(
         self,
         event: 'BaseEvent[T_EventResultType]',
@@ -690,6 +690,20 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
         - optional slow-handler background monitor
         - handler call + result/error normalization
         """
+        return await self._run_handler(
+            event, eventbus, timeout, handler_slow_timeout, notify_event_started, format_exception_for_log, None
+        )
+
+    async def _run_handler(
+        self,
+        event: 'BaseEvent[T_EventResultType]',
+        eventbus: 'EventBus',
+        timeout: float | None,
+        handler_slow_timeout: float | None,
+        notify_event_started: bool,
+        format_exception_for_log: Callable[[BaseException], str] | None,
+        event_timeout: float | None,
+    ) -> T_EventResultType | 'BaseEvent[Any]' | None:
         _format_exception_for_log_callable = format_exception_for_log or _default_format_exception_for_log
 
         handler: NormalizedEventHandlerCallable[T_EventResultType] | None = self.handler._handler_async  # pyright: ignore[reportPrivateUsage]
@@ -719,7 +733,7 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
                             handler_slow_timeout, self._slow_handler_monitor, event, eventbus
                         )
                     try:
-                        handler_return_value = await self._call_handler(event, handler, dispatch_context)
+                        handler_return_value = await self._call_handler(event, handler, dispatch_context, event_timeout)
                     finally:
                         if warning is not None:
                             warning.cancel()
@@ -744,8 +758,6 @@ class EventResult(BaseModel, Generic[T_EventResultType]):
                 format_exception_for_log=_format_exception_for_log_callable,
             )
             raise
-        finally:
-            await self._on_handler_exit()
 
     def log_tree(
         self,
@@ -1046,13 +1058,13 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         The loop continues until the event's completion signal is set, which
         happens after all handlers on all buses have completed.
         """
-        # Cache the signal - in async context it will always be created
-        completed_signal = self.event_completed_signal
-        assert completed_signal is not None, 'event_completed_signal should exist in async context'
+        # Active dispatch already observes completion directly. Only passive
+        # waiters need an asyncio.Event (and its deque) retained in history.
+        completed_signal = self._event_completed_signal
         claimed_processed_bus_ids: set[int] = set()
         current_loop = asyncio.get_running_loop()
         try:
-            while not completed_signal.is_set():
+            while not self._event_is_complete_flag and not (completed_signal and completed_signal.is_set()):
                 processed_any = False
 
                 # Look for this specific event in all bus queues and process it
@@ -1094,10 +1106,10 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
 
                     if processed_on_bus:
                         processed_any = True
-                        if completed_signal.is_set():
+                        if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
                             break
 
-                if completed_signal.is_set():
+                if self._event_is_complete_flag or (completed_signal and completed_signal.is_set()):
                     break
 
                 if not processed_any:
@@ -1387,6 +1399,8 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             try:
                 asyncio.get_running_loop()
                 self._event_completed_signal = asyncio.Event()
+                if self._event_is_complete_flag:
+                    self._event_completed_signal.set()
             except RuntimeError:
                 pass  # Keep it None if no event loop
         return self._event_completed_signal
