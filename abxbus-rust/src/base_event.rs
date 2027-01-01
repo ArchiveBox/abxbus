@@ -76,7 +76,10 @@ pub struct BaseEvent {
     // Only an IPC caller that needs the state at the first result installs
     // a listener. The event must not retain a snapshot once waiters leave.
     first_snapshot: std::sync::OnceLock<Mutex<std::sync::Weak<std::sync::OnceLock<Value>>>>,
-    runtime_eventbus_id: Mutex<Option<Arc<str>>>,
+    // Display labels and IDs can collide across independent registrations.
+    // Keep only actual acceptances in order, inline for a single bus. Weak
+    // ownership avoids a history -> event -> bus cycle, even after eviction.
+    pub(crate) buses: Mutex<smallvec::SmallVec<[std::sync::Weak<crate::event_bus::EventBus>; 1]>>,
     // Distinguish two independent live objects with the same user-supplied
     // event_id. Never include process handles in the public event JSON.
     handle: std::sync::OnceLock<uuid::Uuid>,
@@ -384,7 +387,7 @@ impl BaseEvent {
             dispatch_context: Default::default(),
             #[cfg(all(unix, feature = "tachyon"))]
             shared_handle: Default::default(),
-            runtime_eventbus_id: Mutex::new(None),
+            buses: Default::default(),
         }))
     }
 
@@ -394,14 +397,6 @@ impl BaseEvent {
 
     pub fn bus(self: &Arc<Self>) -> Option<Arc<crate::event_bus::EventBus>> {
         self.event_bus()
-    }
-
-    pub(crate) fn set_runtime_eventbus_id(&self, eventbus_id: Option<Arc<str>>) {
-        *self.runtime_eventbus_id.lock() = eventbus_id;
-    }
-
-    pub(crate) fn runtime_eventbus_id(&self) -> Option<Arc<str>> {
-        self.runtime_eventbus_id.lock().clone()
     }
 
     fn validate_event_type(event_type: &str, from_host: bool) -> Result<(), String> {
@@ -925,7 +920,7 @@ impl BaseEvent {
             dispatch_context: Default::default(),
             #[cfg(all(unix, feature = "tachyon"))]
             shared_handle: Default::default(),
-            runtime_eventbus_id: Mutex::new(None),
+            buses: Default::default(),
         })
     }
 
@@ -1301,7 +1296,7 @@ impl BaseEvent {
             dispatch_context: Default::default(),
             #[cfg(all(unix, feature = "tachyon"))]
             shared_handle: Default::default(),
-            runtime_eventbus_id: Mutex::new(None),
+            buses: Default::default(),
         }))
     }
 }

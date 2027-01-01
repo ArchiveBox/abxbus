@@ -368,7 +368,7 @@ pub struct EventBus {
     pub(crate) transport: Option<Arc<crate::tachyon::TachyonTransport>>,
     pub name: String,
     pub id: String,
-    id_ref: Arc<str>,
+    registration: Weak<Self>,
     pub event_concurrency: EventConcurrencyMode,
     pub event_timeout: Option<f64>,
     pub event_slow_timeout: Option<f64>,
@@ -643,47 +643,42 @@ impl EventBus {
             .filter_map(|entry| entry.upgrade())
     }
 
-    fn buses_on_path(path: &[String]) -> Vec<Self> {
-        let mut buses = Vec::new();
-        for bus in Self::live_instances() {
-            let label = bus.label();
-            if let Some(position) = path.iter().position(|value| *value == label) {
-                // As with the runner, share runtime state but never hold the
-                // caller's Arc past the idle notification that releases it.
-                buses.push((position, (*bus).clone()));
-            }
-        }
-        buses.sort_by_key(|(position, _)| *position);
-        buses.into_iter().map(|(_, bus)| bus).collect()
+    fn buses_on_path(event: &BaseEvent) -> Vec<Self> {
+        // As with the runner, share runtime state but never hold the caller's
+        // Arc past the idle notification that releases it.
+        event
+            .buses
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|bus| !bus.runtime.runloop.lock().destroyed())
+            .map(|bus| (*bus).clone())
+            .collect()
     }
 
     pub fn live_instance_by_id(eventbus_id: &str) -> Option<Arc<EventBus>> {
         Self::live_instances().find(|bus| bus.id == eventbus_id)
     }
     pub fn event_bus_for_event(event: &Arc<BaseEvent>) -> Option<Arc<EventBus>> {
-        // Deserializing a snapshot preserves its public ID, not its live
-        // transport. Match the emitting instance even when both are alive.
-        let owner = event.runtime_eventbus_id();
-        let resolve = |id: &str| match &owner {
-            Some(original) if &**original == id => {
-                Self::live_instances().find(|bus| Arc::ptr_eq(&bus.id_ref, original))
-            }
-            _ => Self::live_instance_by_id(id),
-        };
-        let event_id = event.inner.lock().event_id.clone();
-        if let Some(current_bus_id) = CURRENT_EVENT_ID.with(|current_event_id| {
-            CURRENT_BUS_ID.with(|current_bus_id| {
-                (current_event_id.borrow().as_deref() == Some(event_id.as_str()))
-                    .then(|| current_bus_id.borrow().clone())
-                    .flatten()
+        // Inside a forwarding callback prefer that participant. Outside a
+        // callback the latest accepting bus owns the public event reference.
+        let current = CURRENT_EVENT_ID.with_borrow(|id| {
+            let id = id.as_ref()?;
+            (*id == event.inner.lock().event_id)
+                .then(|| CURRENT_BUS_ID.with_borrow(Clone::clone))
+                .flatten()
+        });
+        let buses = event.buses.lock();
+        current
+            .and_then(|id| {
+                buses
+                    .iter()
+                    .rev()
+                    .filter_map(Weak::upgrade)
+                    .find(|bus| bus.id == id)
             })
-        }) {
-            if let Some(bus) = resolve(&current_bus_id) {
-                return Some(bus);
-            }
-        }
-
-        owner.as_deref().and_then(resolve)
+            .or_else(|| buses.last()?.upgrade())
+            .filter(|bus| !bus.runtime.runloop.lock().destroyed())
     }
 
     pub fn event_bus_for_event_id(event_id: &str) -> Option<Arc<EventBus>> {
@@ -815,11 +810,11 @@ impl EventBus {
         } else {
             requested_name
         };
-        let mut bus = Arc::new(Self {
+        let mut initialized = Self {
             #[cfg(all(unix, feature = "tachyon"))]
             transport,
             name: resolved_name,
-            id_ref: Arc::from(id.as_str()),
+            registration: Weak::new(),
             id,
             event_concurrency: options.event_concurrency,
             event_timeout,
@@ -860,9 +855,15 @@ impl EventBus {
             }),
             bus_serial_lock: Arc::new(ReentrantLock::default()),
             global_serial_lock,
+        };
+        let owner = Arc::new(RunloopOwner(Arc::downgrade(&initialized.runtime)));
+        // All clones used by the runner must refer to the public registration.
+        // Construct the self reference only once the runtime owner is installed.
+        initialized.owner = Some(owner);
+        let bus = Arc::new_cyclic(|registration| {
+            initialized.registration = registration.clone();
+            initialized
         });
-        let owner = Arc::new(RunloopOwner(Arc::downgrade(&bus.runtime)));
-        Arc::get_mut(&mut bus).unwrap().owner = Some(owner);
         #[cfg(all(unix, feature = "tachyon"))]
         if bus.transport.is_some() {
             bus.locks.shared_bus.set(Arc::downgrade(&bus)).unwrap();
@@ -1176,7 +1177,7 @@ impl EventBus {
                 return None;
             };
             let event = BaseEvent::from_json_value(event);
-            event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+            event.buses.lock().push(self.registration.clone());
             return Some(event);
         }
         self.runtime.events.lock().get(event_id).cloned()
@@ -1244,7 +1245,7 @@ impl EventBus {
                 .into_iter()
                 .map(|(id, value)| {
                     let event = BaseEvent::from_json_value(value);
-                    event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+                    event.buses.lock().push(self.registration.clone());
                     (id, event)
                 })
                 .collect();
@@ -1826,6 +1827,7 @@ impl EventBus {
         if let Some(Value::Object(raw_event_history)) = payload.get("event_history") {
             for (event_id_hint, event_value) in raw_event_history {
                 let event = BaseEvent::from_json_value(event_value.clone());
+                event.buses.lock().push(bus.registration.clone());
                 let event_id = event.inner.lock().event_id.clone();
                 if event_id.is_empty() {
                     event.inner.lock().event_id = event_id_hint.clone();
@@ -2266,7 +2268,7 @@ impl EventBus {
             return Ok(event);
         }
         self.register_in_history(event.clone(), pruned)?;
-        event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+        event.buses.lock().push(self.registration.clone());
 
         {
             let mut inner = event.inner.lock();
@@ -2490,13 +2492,8 @@ impl EventBus {
             .as_ref()
             .and_then(|bus| bus.locks.get_lock_for_event(bus, &event));
 
-        let event_path = event.inner.lock().event_path.clone();
-        if event_path.is_empty() {
-            return;
-        }
-
         let initiating_runtime = initiating_bus.map(|bus| bus.runtime.clone());
-        for bus in Self::buses_on_path(&event_path) {
+        for bus in Self::buses_on_path(&event) {
             let initiating = initiating_runtime
                 .as_ref()
                 .is_some_and(|runtime| Arc::ptr_eq(&bus.runtime, runtime));
@@ -3568,8 +3565,7 @@ impl EventBus {
         let event_id = event.inner.lock().event_id.clone();
         let start = Instant::now();
         loop {
-            let event_path = event.inner.lock().event_path.clone();
-            let attached_buses = Self::buses_on_path(&event_path);
+            let attached_buses = Self::buses_on_path(&event);
             // Subscribe before checking state so a runner clearing its final
             // active/processing marker cannot leave us asleep after its notify.
             let listeners: Vec<_> = attached_buses
@@ -3731,6 +3727,7 @@ impl EventBus {
         }
 
         let first = dispatch.first();
+        let depths = self.handler_depths(&event, &handlers);
         match dispatch.start() {
             Dispatch::Complete => {}
             Dispatch::Cancel | Dispatch::Wait => unreachable!("no outcome before invocation"),
@@ -3740,6 +3737,7 @@ impl EventBus {
                         .run_handler(
                             event.clone(),
                             &handlers[index],
+                            depths.as_ref().map_or(0, |d| d.depth(&handlers[index].id)),
                             event_deadline,
                             event_timeout,
                             first.then_some(&handlers[index + 1..]),
@@ -3780,11 +3778,13 @@ impl EventBus {
                 let first_mode_handlers = first.then_some(handlers.as_slice());
                 for handler in &handlers {
                     let event = &event;
+                    let depth = depths.as_ref().map_or(0, |d| d.depth(&handler.id));
                     pending.push(async move {
                         let timed_out = self
                             .run_handler(
                                 event.clone(),
                                 handler,
+                                depth,
                                 event_deadline,
                                 event_timeout,
                                 first_mode_handlers,
@@ -4097,63 +4097,54 @@ impl EventBus {
         children
     }
 
-    fn handler_dispatched_ancestor(&self, event: &Arc<BaseEvent>, handler_id: &str) -> usize {
-        Self::handler_dispatched_ancestor_inner(
-            event,
-            handler_id,
-            &mut std::collections::HashSet::new(),
-            0,
-        )
-    }
-
-    fn handler_dispatched_ancestor_inner(
-        event: &Arc<BaseEvent>,
-        handler_id: &str,
-        visited: &mut std::collections::HashSet<String>,
-        depth: usize,
-    ) -> usize {
-        let (event_id, parent_id) = {
-            let inner = event.inner.lock();
-            (inner.event_id.clone(), inner.event_parent_id.clone())
-        };
-        if !visited.insert(event_id) {
-            return depth;
+    fn handler_depths(
+        &self,
+        event: &BaseEvent,
+        handlers: &[EventHandler],
+    ) -> Option<crate::dispatch::HandlerDepths> {
+        if handlers.is_empty() {
+            return None;
         }
-        let Some(parent_id) = parent_id else {
-            return depth;
-        };
-
-        let parent_event = Self::event_for_event_id(&parent_id);
-        let Some(parent_event) = parent_event else {
-            return depth;
-        };
-
-        let parent_result_status = parent_event
-            .inner
-            .lock()
-            .event_results
-            .get(handler_id)
-            .map(|result| result.status);
-        let next_depth = if matches!(
-            parent_result_status,
-            Some(
-                EventResultStatus::Pending
-                    | EventResultStatus::Started
-                    | EventResultStatus::Completed
-            )
-        ) {
-            depth + 1
-        } else {
-            depth
-        };
-
-        Self::handler_dispatched_ancestor_inner(&parent_event, handler_id, visited, next_depth)
+        let mut parent = Some(event.inner.lock().event_parent_id.clone()?);
+        let mut depths = crate::dispatch::HandlerDepths::default();
+        while let Some(id) = parent {
+            if !depths.visit(&id) {
+                break;
+            }
+            // Most children stay on the same bus. Forwarded ancestry may
+            // span other buses in this store but never an unrelated core.
+            let local = self.runtime.events.lock().get(&id).cloned();
+            let Some(ancestor) = local.or_else(|| {
+                Self::live_instances()
+                    .filter(|bus| Arc::ptr_eq(&bus.global_serial_lock, &self.global_serial_lock))
+                    .find_map(|bus| bus.runtime.events.lock().get(&id).cloned())
+            }) else {
+                break;
+            };
+            let data = ancestor.inner.lock();
+            // A single child handler under a large fanout should not have
+            // to scan every sibling result just to check its own recursion.
+            if handlers.len() < data.event_results.len() {
+                for handler in handlers {
+                    if let Some(result) = data.event_results.get(&handler.id) {
+                        depths.record(&handler.id, result.status);
+                    }
+                }
+            } else {
+                for (handler, result) in &data.event_results {
+                    depths.record(handler, result.status);
+                }
+            }
+            parent = data.event_parent_id.clone();
+        }
+        Some(depths)
     }
 
     async fn run_handler(
         &self,
         event: Arc<BaseEvent>,
         handler: &EventHandler,
+        recursion_depth: usize,
         event_deadline: Option<(Instant, f64)>,
         event_timeout: Option<f64>,
         first_mode_handlers: Option<&[EventHandler]>,
@@ -4182,7 +4173,6 @@ impl EventBus {
         if parent_expired() {
             return true;
         }
-        let recursion_depth = self.handler_dispatched_ancestor(&event, &handler.id);
         if recursion_depth > self.max_handler_recursion_depth {
             let mut inner = event.inner.lock();
             let mut result = inner

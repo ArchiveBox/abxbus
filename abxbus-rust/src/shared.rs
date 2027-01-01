@@ -247,7 +247,7 @@ impl EventBus {
                 return event;
             }
             let event = BaseEvent::from_json_value(payload);
-            event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+            event.buses.lock().push(self.registration.clone());
             refs.insert(handle.clone(), Arc::downgrade(&event));
             let _ = event.shared_handle.set(EventHandle(handle));
             event
@@ -294,7 +294,7 @@ impl EventBus {
         owner: Weak<BaseEvent>,
     ) -> Result<Value, String> {
         let event = BaseEvent::try_from_json_value(payload)?;
-        event.set_runtime_eventbus_id(Some(self.id_ref.clone()));
+        event.buses.lock().push(self.registration.clone());
         let (event_id, pattern, mode) = {
             let inner = event.inner.lock();
             // The caller may already be inspecting the original Arc when
@@ -416,7 +416,12 @@ impl TachyonTransport {
             // last Arc being dropped unregisters itself under the same lock.
             let event = HANDLES.lock().get(&handle).and_then(Weak::upgrade);
             let Some(event) = event else { continue };
-            if event.runtime_eventbus_id().as_deref() != Some(&bus.id) {
+            if !event
+                .buses
+                .lock()
+                .last()
+                .is_some_and(|owner| owner.ptr_eq(&bus.registration))
+            {
                 continue;
             }
             let data = event.inner.lock();
@@ -542,7 +547,7 @@ impl TachyonTransport {
         };
         prune(pruned_results);
         bind(handle, event);
-        event.set_runtime_eventbus_id(Some(bus.id_ref.clone()));
+        event.buses.lock().push(bus.registration.clone());
         {
             let mut inner = event.inner.lock();
             inner.event_parent_id = event_parent_id;

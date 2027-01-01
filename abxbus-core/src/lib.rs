@@ -630,6 +630,160 @@ mod _core {
         Ok(completed)
     }
 
+    fn handler_depths<'py>(
+        bus: &Bound<'py, PyAny>,
+        event: &Bound<'py, PyAny>,
+        handlers: &Bound<'py, pyo3::types::PyDict>,
+    ) -> PyResult<abxbus::dispatch::HandlerDepths> {
+        use abxbus::event_result::EventResultStatus::*;
+        let py = bus.py();
+        let mut depths = abxbus::dispatch::HandlerDepths::default();
+        let parent = pyo3::intern!(py, "event_parent_id");
+        let mut id = event.getattr(parent)?;
+        while id.is_truthy()? && depths.visit(id.extract()?) {
+            let mut found = false;
+            for owner in bus.get_type().getattr("all_instances")?.try_iter()? {
+                let history = owner?.getattr(pyo3::intern!(py, "event_history"))?;
+                let Some(ancestor) = history.cast::<pyo3::types::PyDict>()?.get_item(&id)? else {
+                    continue;
+                };
+                let results = ancestor.getattr(pyo3::intern!(py, "event_results"))?;
+                let results = results.cast::<pyo3::types::PyDict>()?;
+                // Use the smaller side of the intersection: a single handler
+                // may have emitted a child from a very large parent fanout.
+                let smaller = if handlers.len() < results.len() {
+                    handlers
+                } else {
+                    results
+                };
+                for (key, _) in smaller.iter() {
+                    let Some(result) = results.get_item(&key)? else {
+                        continue;
+                    };
+                    let status = match result
+                        .getattr(pyo3::intern!(py, "status"))?
+                        .extract::<&str>()?
+                    {
+                        "pending" => Pending,
+                        "started" => Started,
+                        "completed" => Completed,
+                        _ => Error,
+                    };
+                    depths.record(key.extract()?, status);
+                }
+                id = ancestor.getattr(parent)?;
+                found = true;
+                break;
+            }
+            if !found {
+                break;
+            }
+        }
+        Ok(depths)
+    }
+
+    #[pyfunction]
+    fn handlers_for_event<'py>(
+        bus: &Bound<'py, PyAny>,
+        event: &Bound<'py, PyAny>,
+        bus_type: &Bound<'py, pyo3::types::PyType>,
+        method_type: &Bound<'py, pyo3::types::PyType>,
+        logger: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        use pyo3::types::PyDict;
+        let py = bus.py();
+        let handlers = bus.getattr(pyo3::intern!(py, "handlers"))?;
+        let handlers = handlers.cast::<PyDict>()?;
+        let keys = bus.getattr(pyo3::intern!(py, "handlers_by_key"))?;
+        let keys = keys.cast::<PyDict>()?;
+        let results = event.getattr(pyo3::intern!(py, "event_results"))?;
+        let results = results.cast::<PyDict>()?;
+        let started = event
+            .getattr(pyo3::intern!(py, "event_status"))?
+            .eq("started")?;
+        let max_depth = bus
+            .getattr(pyo3::intern!(py, "max_handler_recursion_depth"))?
+            .extract::<usize>()?;
+        let selected = PyDict::new(py);
+        let depths = if event
+            .getattr(pyo3::intern!(py, "event_parent_id"))?
+            .is_truthy()?
+        {
+            Some(handler_depths(bus, event, handlers)?)
+        } else {
+            None
+        };
+        // Exact matches precede wildcards. Read the live registration and
+        // result objects: neither off() nor replay should need a shadow index.
+        let kind = event.getattr(pyo3::intern!(py, "event_type"))?;
+        for pattern in [&kind, pyo3::intern!(py, "*").as_any()] {
+            let Some(ids) = keys.get_item(pattern)? else {
+                continue;
+            };
+            for id in ids.try_iter()? {
+                let Some(entry) = handlers.get_item(id?)? else {
+                    continue;
+                };
+                let id = entry.getattr(pyo3::intern!(py, "id"))?;
+                let handler = entry.getattr(pyo3::intern!(py, "handler"))?;
+                if handler.is_none() {
+                    selected.set_item(id, entry)?;
+                    continue;
+                }
+                let mut forward = false;
+                if handler.is_instance(method_type)?
+                    && matches!(
+                        handler.getattr("__name__")?.extract::<&str>()?,
+                        "emit" | "dispatch"
+                    )
+                {
+                    let target = handler.getattr("__self__")?;
+                    forward = target.is_instance(bus_type)?;
+                    if forward
+                        && event
+                            .getattr("event_path")?
+                            .contains(target.getattr("label")?)?
+                    {
+                        logger
+                            .call_method1("debug", ("Skipping forwarding loop for %s", &entry))?;
+                        continue;
+                    }
+                }
+                // A rehydrated pending placeholder can run until the enclosing
+                // event starts. Started and settled callbacks must never reenter.
+                if let Some(result) = results.get_item(&id)? {
+                    if started
+                        || !result.getattr("status")?.eq("pending")?
+                        || !result.getattr("completed_at")?.is_none()
+                    {
+                        logger.call_method1(
+                            "debug",
+                            ("Skipping existing handler result for %s", &entry),
+                        )?;
+                        continue;
+                    }
+                }
+                if !forward && (depths.is_some() || max_depth == 0) {
+                    let depth = match &depths {
+                        Some(counts) => counts.depth(id.extract()?),
+                        None => 0,
+                    };
+                    if depth >= max_depth {
+                        let label = entry.getattr("label")?;
+                        if depth > max_depth {
+                            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "Infinite loop detected: Handler {label} has recursively processed {depth} levels of events. Current event: {event}, Handler: {id}"
+                            )));
+                        }
+                        logger.call_method1("warning", ("⚠️ %s handler %s at maximum recursion depth (%s levels) - next level will raise exception", bus, label, max_depth))?;
+                    }
+                }
+                selected.set_item(id, entry)?;
+            }
+        }
+        Ok(selected)
+    }
+
     #[pyfunction]
     fn start_handler(result: &Bound<'_, PyAny>) -> PyResult<bool> {
         use abxbus::event_result::EventResultStatus::*;

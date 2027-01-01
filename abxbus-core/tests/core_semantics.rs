@@ -281,6 +281,64 @@ fn global_serial_is_scoped_to_the_core() {
 }
 
 #[test]
+fn now_does_not_wait_for_an_unrelated_bus_with_the_same_ids() {
+    let core = Arc::new(Core::new(InMemoryStore::default()));
+    let id = abxbus_core::abxbus::id::uuid_v7_string();
+    let event_id = abxbus_core::abxbus::id::uuid_v7_string();
+    let create = || {
+        let session = core.connect();
+        session
+            .dispatch(Request::RegisterBus {
+                name: "HistoryOrderBus".into(),
+                process_id: Some(std::process::id()),
+                options: EventBusOptions {
+                    id: Some(id.clone()),
+                    ..Default::default()
+                },
+                include_result_metadata: false,
+                first_result_snapshot: false,
+            })
+            .unwrap();
+        session
+    };
+    let first = create();
+    let second = create();
+    let handler = register(&first, &id, "blocked");
+    let submit = || Request::EmitEvent {
+        dispatch_context: None,
+        integer_fields: vec![],
+        bus_id: id.clone(),
+        event: json!({"event_id":event_id,"event_type":"PyTsIntResultEvent","value":7})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    first.dispatch(submit()).unwrap();
+    let invocation = receive(&first, &handler);
+    second.dispatch(submit()).unwrap();
+    // Both the serialized path and event ID match, but only the first
+    // registration has a running callback. Don't release it until now returns.
+    let result = second.dispatch(Request::AwaitEvent {
+        event_id: event_id.clone(),
+        invocation_id: None,
+        waiter_id: None,
+        options: EventWaitOptions {
+            first_result: false,
+            timeout: Some(1.),
+        },
+    });
+    first.dispatch(outcome(invocation, 7)).unwrap();
+    let Reply::EventSnapshot { event, .. } = result.unwrap() else {
+        panic!("missing event")
+    };
+    assert_eq!(event["event_status"], "completed");
+    assert_eq!(event["event_id"], event_id);
+    assert!(!event.as_object().unwrap().contains_key("event_results"));
+    let completed = wait(&first, &event_id, false);
+    assert_eq!(completed["event_results"][&handler]["result"], 7);
+}
+
+#[test]
 fn independent_buses_with_the_same_explicit_id() {
     let core = Arc::new(Core::new(InMemoryStore::default()));
     let id = abxbus_core::abxbus::id::uuid_v7_string();

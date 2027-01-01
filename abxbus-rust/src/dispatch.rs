@@ -54,6 +54,33 @@ pub fn matches_pattern(pattern: &[u8], kind: &[u8]) -> bool {
     pattern == b"*" || pattern == kind
 }
 
+// Resolve each ancestor once, irrespective of fanout. Only the live
+// statuses at dispatch count: a failed ancestor does not consume depth.
+// This is deliberately local to the dispatch, never stored on the bus.
+#[cfg(not(abxbus_dispatch))]
+#[derive(Default)]
+pub struct HandlerDepths {
+    counts: HashMap<String, usize>,
+    visited: HashSet<String>,
+}
+
+#[cfg(not(abxbus_dispatch))]
+impl HandlerDepths {
+    pub fn visit(&mut self, id: &str) -> bool {
+        self.visited.insert(id.to_owned())
+    }
+
+    pub fn record(&mut self, handler: &str, status: EventResultStatus) {
+        if status != EventResultStatus::Error {
+            *self.counts.entry(handler.to_owned()).or_default() += 1;
+        }
+    }
+
+    pub fn depth(&self, handler: &str) -> usize {
+        self.counts.get(handler).copied().unwrap_or_default()
+    }
+}
+
 // Automatic handler transitions cannot overwrite a result that was
 // cancelled or timed out while host code was still running. Explicit
 // EventResult.update calls are user edits and have separate semantics.

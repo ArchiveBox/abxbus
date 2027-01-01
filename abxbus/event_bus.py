@@ -2195,18 +2195,7 @@ class EventBus:
         self._trim_event_history_if_needed(include_ttl=False)
 
     def _get_handlers_for_event(self, event: BaseEvent[Any]) -> dict[PythonIdStr, EventHandler]:
-        """Get all handlers that should process the given event, filtering out those that would create loops"""
-        # Preserve type-before-wildcard order and distinct IDs, without
-        # copying the whole fanout into a second temporary collection.
-        filtered_handlers: dict[PythonIdStr, EventHandler] = {}
-        for key in (event.event_type, '*'):
-            for handler_id in self.handlers_by_key.get(key, ()):
-                handler_entry = self.handlers.get(handler_id)
-                if handler_entry is not None and not self._would_create_loop(event, handler_entry):
-                    assert handler_entry.id is not None
-                    filtered_handlers[handler_entry.id] = handler_entry
-
-        return filtered_handlers
+        return _core.handlers_for_event(self, event, EventBus, MethodType, logger)
 
     @contextmanager
     def _run_with_handler_dispatch_context(self, event: BaseEvent[T_EventResultType], handler_id: str):
@@ -2319,95 +2308,6 @@ class EventBus:
         except Exception:
             await self.on_event_result_change(event, event_result, EventStatus.COMPLETED)
             raise
-
-    def _would_create_loop(self, event: BaseEvent[Any], handler_entry: EventHandler) -> bool:
-        """Check if calling this handler would create a loop"""
-        handler = handler_entry.handler
-        if handler is None:
-            return False
-
-        # First check: If handler is another EventBus emit/dispatch method, check if we're forwarding to another bus that it's already been processed by
-        target_bus = handler.__self__ if inspect.ismethod(handler) and handler.__name__ in ('emit', 'dispatch') else None
-        if isinstance(target_bus, EventBus) and target_bus.label in event.event_path:
-            logger.debug(
-                f'⚠️ {self} handler {handler_entry.label}({event}) skipped to prevent infinite forwarding loop with {target_bus.label}'
-            )
-            return True
-
-        # Second check: if this handler already has an in-flight/completed result for this
-        # event on this bus, avoid re-entrancy. Rehydrated events can legitimately contain
-        # pending placeholders from a previous process; those must remain runnable.
-        handler_id = handler_entry.id
-        if handler_id in event.event_results:
-            existing_result = event.event_results[handler_id]
-            if existing_result.status == 'started':
-                logger.debug(
-                    f'⚠️ {self} handler {handler_entry.label}({event}) is already {existing_result.status} for event {event.event_id} (preventing recursive call)'
-                )
-                return True
-            if existing_result.status == 'pending' and event.event_status == EventStatus.STARTED:
-                logger.debug(
-                    f'⚠️ {self} handler {handler_entry.label}({event}) is already pending while event is started for event {event.event_id} (preventing recursive call)'
-                )
-                return True
-            if existing_result.status in ('completed', 'error') or existing_result.completed_at is not None:
-                logger.debug(
-                    f'⚠️ {self} handler {handler_entry.label}({event}) already completed @ {existing_result.completed_at} for event {event.event_id} (will not re-run)'
-                )
-                return True
-
-        # Third check: For non-forwarding handlers, check recursion depth
-        # Forwarding handlers (EventBus.emit / EventBus.dispatch) are allowed to forward at any depth
-        if not isinstance(target_bus, EventBus):
-            # Only check recursion for regular handlers, not forwarding
-            recursion_depth = self._handler_dispatched_ancestor(event, handler_id)
-            if recursion_depth > self.max_handler_recursion_depth:
-                raise RuntimeError(
-                    f'Infinite loop detected: Handler {handler_entry.label} '
-                    f'has recursively processed {recursion_depth} levels of events. '
-                    f'Current event: {event}, Handler: {handler_id}'
-                )
-            elif recursion_depth == self.max_handler_recursion_depth:
-                logger.warning(
-                    f'⚠️ {self} handler {handler_entry.label} '
-                    f'at maximum recursion depth ({self.max_handler_recursion_depth} levels) - next level will raise exception'
-                )
-
-        return False
-
-    def _handler_dispatched_ancestor(
-        self, event: BaseEvent[Any], handler_id: str, visited: set[str] | None = None, depth: int = 0
-    ) -> int:
-        """Check how many times this handler appears in the ancestry chain. Returns the depth count."""
-        if not event.event_parent_id:
-            return depth
-        # Prevent infinite recursion in case of circular parent references
-        if visited is None:
-            visited = set()
-        if event.event_id in visited:
-            return depth
-        visited.add(event.event_id)
-
-        # Find parent event in any bus's history
-        parent_event = None
-        # Create a list copy to avoid "Set changed size during iteration" error
-        for bus in list(type(self).all_instances):
-            if event.event_parent_id in bus.event_history:
-                parent_event = bus.event_history[event.event_parent_id]
-                break
-
-        if not parent_event:
-            return depth
-
-        # Check if this handler processed the parent event
-        if handler_id in parent_event.event_results:
-            result = parent_event.event_results[handler_id]
-            if result.status in ('pending', 'started', 'completed'):
-                # This handler processed the parent event, increment depth
-                depth += 1
-
-        # Recursively check the parent's ancestry
-        return self._handler_dispatched_ancestor(parent_event, handler_id, visited, depth)
 
     def log_tree(self) -> str:
         """Print a nice pretty formatted tree view of all events in the history including their results and child events recursively"""

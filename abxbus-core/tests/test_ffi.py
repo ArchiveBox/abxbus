@@ -181,12 +181,12 @@ def test_shared_dispatch(runtime: str):
     if runtime != 'rust':
         suites += ('eventbus_history_gc' if runtime == 'ts' else 'history_gc',)
 
-    def run(args: list[str]) -> None:
+    def run(args: list[str], directory: Path = cwd) -> None:
         with TemporaryDirectory(dir='/tmp') as tmp, process(TARGET / 'abxbusd', Path(tmp) / 'abxbus') as daemon:
             assert daemon.stdout is not None
             assert 'listening' in daemon.stdout.readline()
             env = {**os.environ, 'ABXBUS_CORE_SOCKET': str(Path(tmp) / 'abxbus'), 'ABXBUS_CORE_LIBRARY': str(library)}
-            subprocess.run(args, cwd=cwd, env=env, check=True)
+            subprocess.run(args, cwd=directory, env=env, check=True)
 
     if runtime == 'python':
         suites += ('otel_export', 'history_filter_cost')
@@ -205,15 +205,22 @@ def test_shared_dispatch(runtime: str):
         return
     elif runtime == 'go':
         suites += ('eventbus_admission',)
-        # Build the whole package so file-local selections still have access
-        # to helpers defined in other test files.
-        names = []
-        for suite in suites:
-            source = (cwd / 'tests' / f'{suite}_test.go').read_text()
-            tests = re.findall(r'^func (Test\w+)\(', source, re.MULTILINE)
-            assert tests, suite
-            names.extend(tests)
-        args = ['go', 'test', '-count=1', '-v', '-run', '^(' + '|'.join(names) + ')$', './tests']
+        # Match Go CI's process boundary. Tests that keep buses alive until
+        # exit also retain their Tachyon connections and receiver threads.
+        # Compile once so each file still has all package-level helpers.
+        with TemporaryDirectory() as tmp:
+            binary = str(Path(tmp) / 'tests.test')
+            subprocess.run(['go', 'test', '-c', '-o', binary, './tests'], cwd=cwd, check=True)
+
+            def go(suite: str) -> None:
+                source = (cwd / 'tests' / f'{suite}_test.go').read_text()
+                tests = re.findall(r'^func (Test\w+)\(', source, re.MULTILINE)
+                assert tests, suite
+                run([binary, '-test.v', '-test.run', '^(' + '|'.join(tests) + ')$', '-test.timeout=10m'], cwd / 'tests')
+
+            with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+                list(pool.map(go, suites))
+        return
     else:
         args = ['cargo', 'test', '--locked', '--features', 'tachyon']
         for suite in suites:
