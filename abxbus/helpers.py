@@ -128,7 +128,7 @@ class CleanShutdownQueue(asyncio.Queue[QueueEntryType]):
     """asyncio.Queue subclass that handles shutdown cleanly without warnings."""
 
     _is_shutdown: bool = False
-    _queue: _core.PendingEventQueue[QueueEntryType]
+    _queue: '_core.PendingEventQueue[QueueEntryType]'
     _getters: deque[asyncio.Future[QueueEntryType]]
     _putters: deque[asyncio.Future[QueueEntryType]]
 

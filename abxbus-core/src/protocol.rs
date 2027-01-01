@@ -5,6 +5,7 @@ use abxbus::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
@@ -66,9 +67,24 @@ pub enum HostToCoreMessage {
     ReleaseEvent {
         event_id: String,
     },
+    Find {
+        bus_id: String,
+        event_pattern: String,
+        #[serde(default)]
+        past: bool,
+        past_window: Option<f64>,
+        future: Option<f64>,
+        child_of: Option<String>,
+        where_filter: Option<HashMap<String, Value>>,
+    },
     Filter {
         bus_id: String,
         event_pattern: String,
+        past: Option<bool>,
+        past_window: Option<f64>,
+        future: Option<f64>,
+        child_of: Option<String>,
+        where_filter: Option<HashMap<String, Value>>,
         limit: Option<usize>,
     },
     WaitBusIdle {

@@ -51,7 +51,31 @@ struct FindWaiter {
     child_of_event_id: Option<String>,
     where_filter: Option<HashMap<String, Value>>,
     where_predicate: Option<FindPredicate>,
-    sender: std_mpsc::Sender<Option<Arc<BaseEvent>>>,
+    sender: futures::channel::oneshot::Sender<Arc<BaseEvent>>,
+}
+
+// A transport disconnect drops the waiting future, just like a cancelled
+// embedded search. Neither should retain a predicate or a dead receiver.
+struct FindRegistration<'a> {
+    runtime: &'a BusRuntime,
+    id: u64,
+    receiver: futures::channel::oneshot::Receiver<Arc<BaseEvent>>,
+}
+
+impl Drop for FindRegistration<'_> {
+    fn drop(&mut self) {
+        self.runtime.find_waiters.lock().retain(|w| w.id != self.id);
+    }
+}
+
+impl FindRegistration<'_> {
+    async fn wait(mut self, timeout: f64) -> Option<Arc<BaseEvent>> {
+        let timer = Delay::new(Duration::from_secs_f64(timeout));
+        match futures::future::select(&mut self.receiver, timer).await {
+            futures::future::Either::Left((result, _)) => result.ok(),
+            futures::future::Either::Right(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -849,16 +873,8 @@ impl EventBus {
     }
 
     fn clear_runtime_state(&self, clear: bool) {
-        let waiters = {
-            let mut find_waiters = self.runtime.find_waiters.lock();
-            find_waiters
-                .drain(..)
-                .map(|waiter| waiter.sender)
-                .collect::<Vec<_>>()
-        };
-        for sender in waiters {
-            let _ = sender.send(None);
-        }
+        let waiters = std::mem::take(&mut *self.runtime.find_waiters.lock());
+        drop(waiters);
         self.runtime.queue.lock().clear();
         self.runtime.active_event_ids.lock().clear();
         self.runtime.processing_event_ids.lock().clear();
@@ -2528,6 +2544,34 @@ impl EventBus {
         .await
     }
 
+    fn register_find_waiter(
+        &self,
+        pattern: &str,
+        child_of_event_id: Option<String>,
+        where_filter: Option<HashMap<String, Value>>,
+        where_predicate: Option<FindPredicate>,
+    ) -> FindRegistration<'_> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let id = {
+            let mut next = self.runtime.next_waiter_id.lock();
+            *next += 1;
+            *next
+        };
+        self.runtime.find_waiters.lock().push(FindWaiter {
+            id,
+            pattern: pattern.to_string(),
+            child_of_event_id,
+            where_filter,
+            where_predicate,
+            sender,
+        });
+        FindRegistration {
+            runtime: &self.runtime,
+            id,
+            receiver,
+        }
+    }
+
     pub async fn find_with_options(
         &self,
         pattern: &str,
@@ -2539,67 +2583,32 @@ impl EventBus {
             .as_ref()
             .map(|event| event.inner.lock().event_id.clone());
 
-        let mut waiter_id: Option<u64> = None;
-        let mut waiter_rx: Option<std_mpsc::Receiver<Option<Arc<BaseEvent>>>> = None;
-
-        if options.future.is_some() {
-            let (tx, rx) = std_mpsc::channel();
-            let id = {
-                let mut next = self.runtime.next_waiter_id.lock();
-                *next += 1;
-                *next
-            };
-            self.runtime.find_waiters.lock().push(FindWaiter {
-                id,
-                pattern: pattern.to_string(),
-                child_of_event_id: child_of_event_id.clone(),
-                where_filter: options.where_filter.clone(),
-                where_predicate: options.where_predicate.clone(),
-                sender: tx,
-            });
-            waiter_id = Some(id);
-            waiter_rx = Some(rx);
-
-            if options.past {
-                if let Some(matched) = self.find_in_history(
+        // Subscribe before scanning history so a concurrent emit cannot fall
+        // between the last history entry and installation of the waiter.
+        let waiter = options.future.map(|timeout| {
+            (
+                self.register_find_waiter(
                     pattern,
-                    child_of_event_id.as_deref(),
-                    options.where_filter.as_ref(),
-                    options.where_predicate.as_ref(),
-                    options.past_window,
-                ) {
-                    self.runtime
-                        .find_waiters
-                        .lock()
-                        .retain(|waiter| waiter.id != id);
-                    return Some(matched);
-                }
-            }
-        } else if options.past {
-            return self.find_in_history(
+                    child_of_event_id.clone(),
+                    options.where_filter.clone(),
+                    options.where_predicate.clone(),
+                ),
+                timeout,
+            )
+        });
+        if options.past {
+            if let Some(matched) = self.find_in_history(
                 pattern,
                 child_of_event_id.as_deref(),
                 options.where_filter.as_ref(),
                 options.where_predicate.as_ref(),
                 options.past_window,
-            );
+            ) {
+                return Some(matched);
+            }
         }
-
-        let timeout = options.future?;
-        let result = waiter_rx.and_then(|rx| {
-            rx.recv_timeout(Duration::from_secs_f64(timeout))
-                .ok()
-                .flatten()
-        });
-
-        if let Some(id) = waiter_id {
-            self.runtime
-                .find_waiters
-                .lock()
-                .retain(|waiter| waiter.id != id);
-        }
-
-        result
+        let (registration, timeout) = waiter?;
+        registration.wait(timeout).await
     }
 
     pub async fn filter(
@@ -2642,28 +2651,19 @@ impl EventBus {
             .map(|event| event.inner.lock().event_id.clone());
 
         let mut results = Vec::new();
-        let mut waiter_id: Option<u64> = None;
-        let mut waiter_rx: Option<std_mpsc::Receiver<Option<Arc<BaseEvent>>>> = None;
-
-        if options.future.is_some() {
-            let (tx, rx) = std_mpsc::channel();
-            let id = {
-                let mut next = self.runtime.next_waiter_id.lock();
-                *next += 1;
-                *next
-            };
-            self.runtime.find_waiters.lock().push(FindWaiter {
-                id,
-                pattern: pattern.to_string(),
-                child_of_event_id: child_of_event_id.clone(),
-                where_filter: options.where_filter.clone(),
-                where_predicate: options.where_predicate.clone(),
-                sender: tx,
-            });
-            waiter_id = Some(id);
-            waiter_rx = Some(rx);
-        }
-
+        // Subscribe before scanning history so a concurrent emit cannot fall
+        // between the last history entry and installation of the waiter.
+        let waiter = options.future.map(|timeout| {
+            (
+                self.register_find_waiter(
+                    pattern,
+                    child_of_event_id.clone(),
+                    options.where_filter.clone(),
+                    options.where_predicate.clone(),
+                ),
+                timeout,
+            )
+        });
         if options.past {
             results.extend(self.filter_in_history(
                 pattern,
@@ -2674,35 +2674,16 @@ impl EventBus {
                 options.limit,
             ));
             if options.limit.is_some_and(|limit| results.len() >= limit) {
-                if let Some(id) = waiter_id {
-                    self.runtime
-                        .find_waiters
-                        .lock()
-                        .retain(|waiter| waiter.id != id);
-                }
                 return results;
             }
         }
-
-        let Some(timeout) = options.future else {
-            return results;
-        };
-
-        if let Some(future_match) = waiter_rx.and_then(|rx| {
-            rx.recv_timeout(Duration::from_secs_f64(timeout))
-                .ok()
-                .flatten()
-        }) {
-            results.push(future_match);
+        if let Some((registration, timeout)) = waiter {
+            if let Some(matched) = registration.wait(timeout).await {
+                if !results.iter().any(|r| Arc::ptr_eq(r, &matched)) {
+                    results.push(matched);
+                }
+            }
         }
-
-        if let Some(id) = waiter_id {
-            self.runtime
-                .find_waiters
-                .lock()
-                .retain(|waiter| waiter.id != id);
-        }
-
         results
     }
 
@@ -2806,39 +2787,24 @@ impl EventBus {
 
     fn notify_find_waiters(&self, event: Arc<BaseEvent>) {
         let event_id = event.inner.lock().event_id.clone();
-        let mut matched_waiter_ids = Vec::new();
-        let mut matched_senders = Vec::new();
-
-        {
-            let waiters = self.runtime.find_waiters.lock();
-            for waiter in waiters.iter() {
-                if !self.matches_pattern(&event, &waiter.pattern) {
-                    continue;
-                }
-                if let Some(parent_id) = waiter.child_of_event_id.as_deref() {
-                    if !self.event_is_child_of_ids(&event_id, parent_id) {
-                        continue;
-                    }
-                }
-                if !Self::matches_where_filter(&event, waiter.where_filter.as_ref()) {
-                    continue;
-                }
-                if !Self::matches_where_predicate(&event, waiter.where_predicate.as_ref()) {
-                    continue;
-                }
-                matched_waiter_ids.push(waiter.id);
-                matched_senders.push(waiter.sender.clone());
-            }
+        let mut waiters = self.runtime.find_waiters.lock();
+        if waiters.is_empty() {
+            return;
         }
-
-        if !matched_waiter_ids.is_empty() {
-            self.runtime
-                .find_waiters
-                .lock()
-                .retain(|waiter| !matched_waiter_ids.contains(&waiter.id));
-            for sender in matched_senders {
-                let _ = sender.send(Some(event.clone()));
-            }
+        let matched: Vec<_> = waiters
+            .extract_if(.., |waiter| {
+                self.matches_pattern(&event, &waiter.pattern)
+                    && waiter
+                        .child_of_event_id
+                        .as_deref()
+                        .is_none_or(|id| self.event_is_child_of_ids(&event_id, id))
+                    && Self::matches_where_filter(&event, waiter.where_filter.as_ref())
+                    && Self::matches_where_predicate(&event, waiter.where_predicate.as_ref())
+            })
+            .collect();
+        drop(waiters);
+        for waiter in matched {
+            let _ = waiter.sender.send(event.clone());
         }
     }
 

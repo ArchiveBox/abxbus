@@ -120,6 +120,61 @@ fn emitting_and_handling_on_the_same_connection() {
 }
 
 #[test]
+fn future_find_and_filter_share_the_emitting_connection() {
+    let (_dir, _daemon, path) = start();
+    let host = TachyonTransport::connect(&path).unwrap();
+    let Reply::BusRegistered { bus_id } = host
+        .request(Request::RegisterBus {
+            name: "CrossRuntime".into(),
+            options: Default::default(),
+        })
+        .unwrap()
+    else {
+        panic!("no bus")
+    };
+    let find = host.request_async(
+        serde_json::from_value(json!({
+            "type":"find", "bus_id":bus_id, "event_pattern":"PyTsIntResultEvent",
+            "future":3.0, "where_filter":{"value":8}
+        }))
+        .unwrap(),
+    );
+    let mut emitted = Vec::new();
+    for value in [7, 8] {
+        let Reply::EventEmitted { event_id } = host
+            .request(Request::EmitEvent {
+                bus_id: bus_id.clone(),
+                event: json!({"event_type":"PyTsIntResultEvent", "value":value})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .unwrap()
+        else {
+            panic!("no event")
+        };
+        emitted.push(event_id);
+    }
+    let Reply::EventSnapshot { event } = futures::executor::block_on(find).unwrap() else {
+        panic!("no match")
+    };
+    assert_eq!(event["event_id"], emitted[1]);
+    let Reply::EventList { events } = host
+        .request(
+            serde_json::from_value(json!({
+                "type":"filter", "bus_id":bus_id, "event_pattern":"*", "where_filter":{"value":7}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    else {
+        panic!("no history")
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event_id"], emitted[0]);
+}
+
+#[test]
 fn queue_jump_does_not_block_outcomes_on_its_connection() {
     let (_dir, _daemon, path) = start();
     let host = TachyonTransport::connect(&path).unwrap();

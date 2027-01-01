@@ -1,7 +1,7 @@
 use crate::protocol::{CoreToHostMessage as Reply, HandlerOutcome, HostToCoreMessage as Request};
 use abxbus::{
     base_event::BaseEvent,
-    event_bus::{EventBus, EventBusOptions},
+    event_bus::{EventBus, EventBusOptions, FilterOptions, FindOptions},
     event_result::EventResultStatus,
 };
 use async_channel::{unbounded, Receiver, Sender};
@@ -474,14 +474,59 @@ impl<S: EventStore + 'static> Session<S> {
                     idle: self.bus(&bus_id)?.wait_until_idle(timeout).await,
                 })
             }
+            Request::Find {
+                bus_id,
+                event_pattern,
+                past,
+                past_window,
+                future,
+                child_of,
+                where_filter,
+            } => {
+                future.map(duration).transpose()?;
+                let event = self
+                    .bus(&bus_id)?
+                    .find_with_options(
+                        &event_pattern,
+                        FindOptions {
+                            past,
+                            past_window,
+                            future,
+                            child_of: child_of.as_deref().map(|id| self.event(id)).transpose()?,
+                            where_filter,
+                            where_predicate: None,
+                        },
+                    )
+                    .await;
+                Ok(Reply::EventSnapshot {
+                    event: event.map_or(serde_json::Value::Null, |e| e.to_json_value()),
+                })
+            }
             Request::Filter {
                 bus_id,
                 event_pattern,
+                past,
+                past_window,
+                future,
+                child_of,
+                where_filter,
                 limit,
             } => {
+                future.map(duration).transpose()?;
                 let events = self
                     .bus(&bus_id)?
-                    .filter(&event_pattern, true, None, None, limit)
+                    .filter_with_options(
+                        &event_pattern,
+                        FilterOptions {
+                            past: past.unwrap_or(FilterOptions::default().past),
+                            past_window,
+                            future,
+                            child_of: child_of.as_deref().map(|id| self.event(id)).transpose()?,
+                            where_filter,
+                            where_predicate: None,
+                            limit,
+                        },
+                    )
                     .await;
                 Ok(Reply::EventList {
                     events: events.iter().map(|e| e.to_json_value()).collect(),
