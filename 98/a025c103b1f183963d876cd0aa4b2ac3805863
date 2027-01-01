@@ -1,0 +1,65 @@
+abxbus/_session.py
+  s_13875c652141e9::t_b704f5fb33d564 497-505,508,511-512
+abxbus-core/Cargo.lock
+  s_13875c652141e9::t_611cdfcb791db8 7
+abxbus-core/src/lib.rs
+  s_13875c652141e9::t_bd7d6ffbf1e1c3 349-357,360,365
+abxbus-core/src/session.rs
+  s_13875c652141e9::t_b8f2bbfa5fefe0 209-224,227,261,275,332-334,895-897,928-930,1073,1079,1085-1086,1090-1092,1094-1120,1123-1124,1143-1159,1260,1316-1318
+abxbus-core/tests/core_semantics.rs
+  s_13875c652141e9::t_b9706995f8b223 140,328-385
+abxbus-core/tests/tachyon.rs
+  s_f7f091a1158b0b::t_214acf2d18b518 138,309,400,443,526
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_ad7e25db021baf 10,183-190,195-205,220
+abxbus-go/session.go
+  s_2cf435ee058639::t_86a9edd53179a7 511-517
+abxbus-rust/src/protocol.rs
+  s_557010352b5004::t_2c0c815f70d254 149,155-156,302
+abxbus-rust/src/shared.rs
+  s_13875c652141e9::t_e9c10818bf6331 72-83,568,575,622-623,636,642-646
+abxbus-ts/src/Session.ts
+  s_557010352b5004::t_aba9ca3c40571c 27,485-488,504-505,507,511
+abxbus/_core.pyi
+  s_2cf435ee058639::t_6eefbeba36b658 14-17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "98a025c103b1f183963d876cd0aa4b2ac3805863",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_2cf435ee058639": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c6a5-5896-7562-9855-cdcf73958cae",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_557010352b5004": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a272de-befb-7641-b94a-9064172da766",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_f7f091a1158b0b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cfe8-e04a-7a70-9c00-d88fe4c07914",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
