@@ -12,18 +12,26 @@ use std::path::Path;
 static HANDLES: std::sync::LazyLock<Mutex<HashMap<String, Weak<BaseEvent>>>> =
     std::sync::LazyLock::new(Default::default);
 
-pub(crate) struct EventHandle(String);
+pub(crate) struct EventHandle {
+    id: String,
+    // Only the emitting Arc has an outstanding completion subscription.
+    // A peer's history snapshot has a handle but no delivery to await.
+    delivery: Option<OnceLock<Result<(), String>>>,
+}
 
 impl Drop for EventHandle {
     fn drop(&mut self) {
-        HANDLES.lock().remove(&self.0);
+        HANDLES.lock().remove(&self.id);
     }
 }
 
-fn bind(handle: String, event: &Arc<BaseEvent>) {
+fn bind(handle: String, event: &Arc<BaseEvent>, subscribed: bool) {
     event.shared_handle.get_or_init(|| {
         HANDLES.lock().insert(handle.clone(), Arc::downgrade(event));
-        EventHandle(handle)
+        EventHandle {
+            id: handle,
+            delivery: subscribed.then(OnceLock::new),
+        }
     });
 }
 
@@ -249,7 +257,10 @@ impl EventBus {
             let event = BaseEvent::from_json_value(payload);
             event.buses.lock().push(self.registration.clone());
             refs.insert(handle.clone(), Arc::downgrade(&event));
-            let _ = event.shared_handle.set(EventHandle(handle));
+            let _ = event.shared_handle.set(EventHandle {
+                id: handle,
+                delivery: None,
+            });
             event
         };
         let limit = options.limit.unwrap_or(usize::MAX);
@@ -554,7 +565,7 @@ impl TachyonTransport {
             return Err("expected event_emitted".into());
         };
         prune(pruned_results);
-        bind(handle, event);
+        bind(handle, event, settled.is_none());
         event.buses.lock().push(bus.registration.clone());
         {
             let mut inner = event.inner.lock();
@@ -577,6 +588,7 @@ impl TachyonTransport {
         }
         let completion = if jump {
             Request::AwaitEvent {
+                include_event: true,
                 waiter_id: None,
                 event_id: event_id.clone(),
                 invocation_id: INVOCATION.get(),
@@ -601,8 +613,13 @@ impl TachyonTransport {
         EventBus::handler_call_executor().spawn_ok(async move {
             let reply = pending.await;
             drop(context);
-            if let (Some(event), Ok(reply)) = (event.upgrade(), reply) {
-                let _ = Self::apply(&event, reply);
+            if let Some(event) = event.upgrade() {
+                let result = reply.and_then(|reply| Self::apply(&event, reply));
+                if let Some(delivery) = event.shared_handle.get().and_then(|h| h.delivery.as_ref())
+                {
+                    let _ = delivery.set(result);
+                    event.notify_completed();
+                }
             }
             if runtime.deliveries.fetch_sub(1, Ordering::AcqRel) == 1 {
                 runtime.idle_notify.notify(usize::MAX);
@@ -631,6 +648,15 @@ impl TachyonTransport {
             }
             inner.event_id.clone()
         };
+        let delivery = event
+            .shared_handle
+            .get()
+            .and_then(|h| h.delivery.as_ref())
+            .filter(|d| {
+                !matches!(d.get(), Some(Ok(())))
+                    && !options.first_result
+                    && (immediate || options.timeout.is_none())
+            });
         let waiter = (immediate || options.first_result).then(|| Waiter(self, uuid_v7_string()));
         let waiter_id = waiter.as_ref().map(|w| w.1.clone());
         let request = if immediate {
@@ -646,6 +672,7 @@ impl TachyonTransport {
                 }
             });
             Request::AwaitEvent {
+                include_event: delivery.is_none(),
                 waiter_id,
                 event_id,
                 invocation_id: INVOCATION.get(),
@@ -658,9 +685,29 @@ impl TachyonTransport {
                 waiter_id,
             }
         };
-        let reply = self.request_async(request).await;
-        if event.inner.lock().event_status != EventStatus::Completed {
-            Self::apply(event, reply?)?;
+        if immediate || delivery.is_none() {
+            let reply = self.request_async(request).await;
+            if event.inner.lock().event_status != EventStatus::Completed {
+                match reply? {
+                    Reply::Ok if delivery.is_some() => (),
+                    snapshot => Self::apply(event, snapshot)?,
+                }
+            }
+        }
+        if let Some(delivery) = delivery {
+            // Subscribe before checking the terminal delivery. A disconnect
+            // must wake all local waiters just as a successful snapshot does.
+            loop {
+                let notified = event.completed.listen();
+                if event.inner.lock().event_status == EventStatus::Completed {
+                    break;
+                }
+                if let Some(result) = delivery.get() {
+                    result.clone()?;
+                    break;
+                }
+                notified.await;
+            }
         }
         Ok(event.clone())
     }

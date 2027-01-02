@@ -319,6 +319,7 @@ fn now_does_not_wait_for_an_unrelated_bus_with_the_same_ids() {
     // Both the serialized path and event ID match, but only the first
     // registration has a running callback. Don't release it until now returns.
     let result = second.dispatch(Request::AwaitEvent {
+        include_event: true,
         event_id: event_id.clone(),
         invocation_id: None,
         waiter_id: None,

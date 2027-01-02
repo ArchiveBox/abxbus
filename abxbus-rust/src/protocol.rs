@@ -142,6 +142,7 @@ pub enum HostToCoreMessage {
     },
     AwaitEvent {
         event_id: String,
+        include_event: bool,
         invocation_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiter_id: Option<String>,

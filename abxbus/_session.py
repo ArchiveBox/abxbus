@@ -491,8 +491,9 @@ class Session:
         if event.event_status == EventStatus.COMPLETED:
             return
         fields: dict[str, Any] = {'event_id': event.event_id, 'options': {'timeout': timeout, 'first_result': first}}
+        completion = event._completion_task  # pyright: ignore[reportPrivateUsage]
         active, waiter_id = self.transport.await_event(
-            event._completion_task,  # pyright: ignore[reportPrivateUsage]
+            completion,
             asyncio.get_running_loop(),
             immediate,
             first,
@@ -501,9 +502,14 @@ class Session:
             fields['waiter_id'] = waiter_id
         if active:
             fields['invocation_id'] = self.active_invocation()
+            fields['include_event'] = first or completion is None
         try:
             reply = await self.submit('await_event' if active else 'wait_event_completed', **fields)
-            self.apply_snapshot(event, reply)
+            if reply['type'] == 'ok' and completion is not None:
+                # Cancelling one waiter must not cancel the shared delivery.
+                await asyncio.shield(completion)
+            else:
+                self.apply_snapshot(event, reply)
         finally:
             if waiter_id is not None:
                 self.transport.delivered(waiter_id)

@@ -507,10 +507,14 @@ export class Session {
 
   async wait<T extends BaseEvent>(event: T, immediate: boolean, options: EventWaitOptions): Promise<T> {
     const waiter_id = immediate || options.first_result ? uuidv7() : undefined
-    const operation = immediate ? { type: 'await_event', invocation_id: this.activeInvocation() } : { type: 'wait_event_completed' }
+    const completion = event._completion
+    const operation = immediate
+      ? { type: 'await_event', invocation_id: this.activeInvocation(), include_event: !completion || !!options.first_result }
+      : { type: 'wait_event_completed' }
     try {
       const reply = await this.transport.requestAsync({ ...operation, event_id: event.event_id, options, waiter_id })
-      if (event.event_status !== 'completed') this.applySnapshot(event, reply.event)
+      if (reply.type === 'ok') await completion
+      else if (event.event_status !== 'completed') this.applySnapshot(event, reply.event)
       return event
     } finally {
       if (waiter_id && !this.closed) this.transport.request({ type: 'release_waiter', waiter_id })

@@ -65,6 +65,7 @@ type BaseEvent struct {
 	eventResultOrder  []string
 	eventBuses        uint64
 	invocationID      uint64
+	delivery          <-chan struct{}
 	deliveryErr       error
 	dispatchCtx       context.Context `json:"-"`
 	mu                sync.Mutex
@@ -554,6 +555,8 @@ func resetBaseEventForDispatch(event *BaseEvent, options EventResetOptions) {
 	event.EventPendingBusCount = 0
 	event.Bus = nil
 	event.eventBuses = 0
+	event.delivery = nil
+	event.deliveryErr = nil
 	event.dispatchCtx = nil
 	event.done_ch = make(chan struct{})
 	event.resultReady.Store(nil)
@@ -753,10 +756,11 @@ func (e *BaseEvent) waitWithContext(ctx context.Context, options ...*EventWaitOp
 	}
 	e.mu.Lock()
 	bus, completed := e.Bus, e.EventStatus == "completed"
+	delivery := e.delivery
 	e.mu.Unlock()
-	// Events discovered through another runtime do not have a local
-	// emitter to close doneCh. Wait passively on their Rust owner.
-	if !completed && bus != nil && bus.session != nil {
+	// Only the emitter already has a completion subscription. A peer's
+	// history snapshot and first-result waits need their own delivery.
+	if !completed && bus != nil && bus.session != nil && (delivery == nil || opts.FirstResult || opts.Timeout != nil) {
 		return bus.session.wait(e, false, opts)
 	}
 	if opts.FirstResult {
@@ -769,9 +773,11 @@ func (e *BaseEvent) waitWithContext(ctx context.Context, options ...*EventWaitOp
 		e.signalCompleted()
 		return e, nil
 	}
-	doneCh := e.doneChan()
+	if delivery == nil {
+		delivery = e.doneChan()
+	}
 	select {
-	case <-doneCh:
+	case <-delivery:
 		e.mu.Lock()
 		err := e.deliveryErr
 		e.mu.Unlock()

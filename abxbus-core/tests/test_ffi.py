@@ -155,9 +155,10 @@ def test_embedded():
         host(
             'handler_outcome', invocation_id=call['invocation_id'], outcome={'status': 'completed', 'result': received.value + 1}
         )
-        response = emit('await_event', event_id=event.event_id, options={'timeout': 5})
+        response = emit('await_event', event_id=event.event_id, include_event=True, options={'timeout': 5})
         completed = PyTsIntResultEvent.model_validate(response['event'])
         assert asyncio.run(completed.event_result()) == 8
+        assert emit('await_event', event_id=event.event_id, include_event=False, options={'timeout': 5}) == {'type': 'ok'}
         target = host('register_bus', name='Target')
         forwarded = emit('forward_event', handle=target['handle'], event_id=event.event_id)
         assert forwarded['type'] == 'event_emitted'

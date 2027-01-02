@@ -486,6 +486,10 @@ func (s *session) emit(bus *EventBus, event *BaseEvent) {
 		s.must(map[string]any{"type": "release_event", "event_id": event.EventID})
 		return
 	}
+	if event.done_ch == nil {
+		event.done_ch = make(chan struct{})
+	}
+	event.delivery = event.done_ch
 	event.mu.Unlock()
 	bindEvent(reply.Handle, event)
 	s.deliveries.Add(1)
@@ -520,6 +524,9 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 	}
 	if immediate {
 		operation["type"] = "await_event"
+		event.mu.Lock()
+		operation["include_event"] = event.delivery == nil || options.FirstResult
+		event.mu.Unlock()
 		// A child may be awaited later by a completely unrelated caller.
 		// Only the handler actually issuing Now can block its own completion.
 		if active := event.Bus.locks.currentHandler().result; active != nil {
@@ -531,6 +538,11 @@ func (s *session) wait(event *BaseEvent, immediate bool, options EventWaitOption
 
 func (s *session) readEvent(event *BaseEvent, operation map[string]any) (*BaseEvent, error) {
 	reply, err := s.call(operation)
+	if err == nil && reply.Type == "ok" {
+		// Keep the jump's pause until the completion goroutine publishes
+		// the terminal snapshot, even if the acknowledgement arrived first.
+		return event.waitWithContext(context.Background())
+	}
 	if err != nil && strings.HasPrefix(err.Error(), "Timed out waiting for ") {
 		err = context.DeadlineExceeded
 	}
@@ -550,6 +562,9 @@ func (s *session) readEvent(event *BaseEvent, operation map[string]any) (*BaseEv
 	}
 	snapshot := reply.Event
 	event.applySnapshot(event.Bus, snapshot)
+	if snapshot.EventStatus == "completed" {
+		event.delivery = nil
+	}
 	event.mu.Unlock()
 	if snapshot.EventStatus == "completed" {
 		event.signalCompleted()

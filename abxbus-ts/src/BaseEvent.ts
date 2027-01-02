@@ -1769,6 +1769,7 @@ export class BaseEvent {
     original.#eventBuses = undefined
     original._setDispatchContext(undefined)
     original._event_completed_signal = null
+    original._completion = undefined
     original._result_ready = undefined
     original._dispatch_changed = undefined
     original._lock_for_event_handler = null

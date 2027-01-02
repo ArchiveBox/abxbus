@@ -1187,6 +1187,18 @@ impl<S: EventStore + 'static> Session<S> {
                     if let Some(delivered) = pending {
                         delivered.await;
                     }
+                    // The emitter already consumes one full terminal reply.
+                    // A jump still has to acquire its pause and run to
+                    // completion; only the second serialization is redundant.
+                    if matches!(
+                        request,
+                        Request::AwaitEvent {
+                            include_event: false,
+                            ..
+                        }
+                    ) {
+                        return Ok(Reply::Ok);
+                    }
                 }
                 Ok(Reply::EventSnapshot {
                     pruned_results: HashMap::new(),
