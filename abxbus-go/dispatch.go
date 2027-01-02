@@ -37,8 +37,8 @@ var dispatchModule, dispatchMemory = func() (map[string]api.Function, api.Memory
 var wasmMemory sync.Mutex
 
 func lockCall(name string, args ...uint64) uint64 {
-	// CallWithStack needs space for the widest export (abxbus_dispatch_new).
-	var stack [5]uint64
+	// CallWithStack needs space for the widest export (abxbus_claim_immediate).
+	var stack [7]uint64
 	copy(stack[:], args)
 	if err := dispatchModule[name].CallWithStack(context.Background(), stack[:]); err != nil {
 		panic(err)
@@ -105,23 +105,23 @@ func (q *pendingEventQueue) pop() *BaseEvent {
 	return event
 }
 
-func (q *pendingEventQueue) claimHead(manager *LockManager) *BaseEvent {
+func (q *pendingEventQueue) claimHead(manager *LockManager) (*BaseEvent, uint64) {
 	wasmMemory.Lock()
 	defer wasmMemory.Unlock()
 	token := lockCall("abxbus_queue_get", q.id, 0)
 	event := q.events[uint32(token)]
 	if event == nil {
-		return nil
+		return nil, 0
 	}
 	transferEventID(event.EventID)
-	claim := lockCall("abxbus_claim_queue_head", manager.id, q.id, token)
+	claim := lockCall("abxbus_claim_queue_head", manager.id, q.id, token, 1)
 	if claim != 0 {
 		delete(q.events, uint32(token))
 	}
 	if claim == 1 {
-		return event
+		return event, token
 	}
-	return nil
+	return nil, 0
 }
 
 func (l *LockManager) matchWaiters(kind string, waiters map[uint64]*findWaiter, event *BaseEvent) {
@@ -141,7 +141,7 @@ func (l *LockManager) matchWaiters(kind string, waiters map[uint64]*findWaiter, 
 	}
 }
 
-func (q *pendingEventQueue) claimImmediate(manager *LockManager, event *BaseEvent, reentrant, running bool) uint64 {
+func (q *pendingEventQueue) claimImmediate(manager, initiator *LockManager, event *BaseEvent) uint64 {
 	var token uint32
 	for id, queued := range q.events {
 		if queued == event {
@@ -152,7 +152,7 @@ func (q *pendingEventQueue) claimImmediate(manager *LockManager, event *BaseEven
 	wasmMemory.Lock()
 	defer wasmMemory.Unlock()
 	transferEventID(event.EventID)
-	claim := lockCall("abxbus_claim_immediate", manager.id, q.id, uint64(token), flag(reentrant), flag(running))
+	claim := lockCall("abxbus_claim_immediate", manager.id, q.id, uint64(token), initiator.id, initiator.eventLockID(event), manager.eventLockID(event), 0)
 	delete(q.events, token)
 	return claim
 }

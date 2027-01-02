@@ -4,10 +4,71 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	abxbus "github.com/ArchiveBox/abxbus/abxbus-go/v2"
 )
+
+type startedMiddleware struct {
+	forwardingRecordingMiddleware
+	starts           atomic.Int32
+	started, release chan struct{}
+}
+
+func (m *startedMiddleware) OnEventChange(_ *abxbus.EventBus, event *abxbus.BaseEvent, status string) {
+	if status == "started" && event.EventType == "ChildEvent" && m.starts.Add(1) == 1 {
+		close(m.started)
+		<-m.release
+	}
+}
+
+func (*startedMiddleware) OnEventResultChange(*abxbus.EventBus, *abxbus.BaseEvent, *abxbus.EventResult, string) {
+}
+
+func TestConcurrentNowDuringStartedMiddleware(t *testing.T) {
+	m := &startedMiddleware{started: make(chan struct{}), release: make(chan struct{})}
+	bus := abxbus.NewEventBus("ConcurrentNow", &abxbus.EventBusOptions{
+		EventConcurrency: abxbus.EventConcurrencyBusSerial,
+		Middlewares:      []abxbus.EventBusMiddleware{m},
+	})
+	defer bus.Destroy()
+	var runs atomic.Int32
+	bus.On("ChildEvent", "child", func(*abxbus.BaseEvent, context.Context) (any, error) {
+		return runs.Add(1), nil
+	}, nil)
+	children := make(chan *abxbus.BaseEvent, 1)
+	bus.On("ParentEvent", "parent", func(*abxbus.BaseEvent, context.Context) (any, error) {
+		child := bus.Emit(abxbus.NewBaseEvent("ChildEvent", nil))
+		children <- child
+		_, err := child.Now()
+		return nil, err
+	}, nil)
+	parent := bus.Emit(abxbus.NewBaseEvent("ParentEvent", nil))
+	select {
+	case <-m.started:
+	case <-time.After(5 * time.Second):
+		close(m.release)
+		t.Fatal("child did not start")
+	}
+	// The serial parent is suspended. Reentry must not run the child a
+	// second time even though it has not created any handler results yet.
+	child := <-children
+	timeout := 0.1
+	_, err := child.Now(&abxbus.EventWaitOptions{Timeout: &timeout})
+	close(m.release)
+	if err != context.DeadlineExceeded {
+		t.Errorf("second Now returned before middleware finished: %v", err)
+	}
+	timeout = 5
+	if _, err := parent.Wait(&abxbus.EventWaitOptions{Timeout: &timeout}); err != nil {
+		t.Fatal(err)
+	}
+	if m.starts.Load() != 1 || runs.Load() != 1 {
+		t.Fatalf("child started %d times and ran %d times", m.starts.Load(), runs.Load())
+	}
+}
 
 func TestHistoryRejectionLeavesEventDispatchable(t *testing.T) {
 	limit := 1

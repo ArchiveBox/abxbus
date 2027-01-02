@@ -852,7 +852,7 @@ func (b *EventBus) startParallelEventTaskFromQueue(event *BaseEvent, token uint3
 
 	firstHandlerStarted := make(chan struct{})
 	go func() {
-		if err := b.processEvent(context.Background(), event, false, nil, firstHandlerStarted); err != nil && !errors.Is(err, context.Canceled) {
+		if err := b.processEvent(context.Background(), event, false, 0, firstHandlerStarted); err != nil && !errors.Is(err, context.Canceled) {
 			// no-op log hook
 		}
 	}()
@@ -1060,7 +1060,7 @@ func settleEventProcessing(event *BaseEvent, pendingBusCountDecrement int) {
 	}
 }
 
-func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_event_locks bool, pre_acquired_lock *AsyncLock, first_handler_started chan struct{}) error {
+func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_event_locks bool, queueToken uint64, first_handler_started chan struct{}) error {
 	signalFirstHandlerStarted := func() {}
 	if first_handler_started != nil {
 		var signal_once sync.Once
@@ -1069,12 +1069,30 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 		}
 		defer signalFirstHandlerStarted()
 	}
+	// The runloop claims before waiting for a permit. A queue jump may
+	// have taken ownership in the meantime, even if the handler has not
+	// started yet. Only the winner may mutate the event or release its ID.
+	var lockErr error
+	if !bypass_event_locks {
+		if lock := b.locks.getLockForEvent(event); lock != nil {
+			lockErr = lock.Acquire(ctx)
+			if lockErr == nil {
+				defer lock.Release()
+			}
+		}
+	}
+	if queueToken != 0 && b.locks.eventCall("abxbus_begin_event", event.EventID, queueToken) == 0 {
+		return nil
+	}
 	defer func() {
 		b.mu.Lock()
 		b.locks.eventCall("abxbus_event_finished", event.EventID)
 		b.mu.Unlock()
 		b.locks.notifyIdleListeners()
 	}()
+	if lockErr != nil {
+		return lockErr
+	}
 	if event.shouldSkipHandlerExecution() {
 		// A queue item can lose the race to an immediate .Now() path, or a caller
 		// can provide an already sealed event. In both cases this bus has consumed
@@ -1103,28 +1121,6 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 	event.mu.Unlock()
 	if shouldRestoreBus {
 		defer func() { event.mu.Lock(); event.Bus = previousBus; event.mu.Unlock() }()
-	}
-	var event_lock *AsyncLock
-	if !bypass_event_locks {
-		event_lock = b.locks.getLockForEvent(event)
-	}
-	if pre_acquired_lock != nil {
-		event_lock = pre_acquired_lock
-	}
-	if event_lock != nil && pre_acquired_lock == nil {
-		if err := event_lock.Acquire(ctx); err != nil {
-			return err
-		}
-		defer event_lock.Release()
-		if b.eventHasLocalActiveResults(event) {
-			signalFirstHandlerStarted()
-			_, err := event.waitWithContext(ctx)
-			return err
-		}
-		if b.eventHasLocalSettledResults(event) {
-			signalFirstHandlerStarted()
-			return nil
-		}
 	}
 	event.markStarted()
 	b.notifyEventChange(event, "started")
@@ -1441,7 +1437,6 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			return originalEvent, nil
 		}
 
-		initiatingLock := b.locks.getLockForEvent(originalEvent)
 		var jump uint64
 		for _, bus := range ordered {
 			jump = uint64(uint32(dispatchCall("abxbus_queue_jump_pause", jump, bus.locks.id, b.locks.id, 0, 0)))
@@ -1452,25 +1447,14 @@ func (b *EventBus) processEventImmediatelyAcrossBuses(ctx context.Context, event
 			if bus.eventHasLocalSettledResults(originalEvent) {
 				continue
 			}
-			busEventLock := bus.locks.getLockForEvent(originalEvent)
-			bypassEventLocks := dispatchCall("abxbus_bypass_event_lock", b.locks.id, flag(bus == b), flag(initiatingLock != nil && busEventLock == initiatingLock)) != 0
 			bus.mu.Lock()
-			claim := bus.pendingEventQueue.claimImmediate(bus.locks, originalEvent, bypassEventLocks, bypassEventLocks && bus.eventHasLocalActiveResults(originalEvent))
+			claim := bus.pendingEventQueue.claimImmediate(bus.locks, b.locks, originalEvent)
 			bus.mu.Unlock()
 			if claim == 0 {
 				sawAlreadyInFlight = true
 				continue
 			}
-			if bus.eventHasLocalSettledResults(originalEvent) {
-				if claim == 1 {
-					bus.mu.Lock()
-					bus.locks.eventCall("abxbus_event_finished", originalEvent.EventID)
-					bus.mu.Unlock()
-				}
-				continue
-			}
-
-			if err := bus.processEvent(ctx, originalEvent, bypassEventLocks, nil, nil); err != nil {
+			if err := bus.processEvent(ctx, originalEvent, claim == 2, 0, nil); err != nil {
 				releaseQueueJump(jump)
 				return nil, err
 			}
@@ -1514,14 +1498,14 @@ func (b *EventBus) runloop(ctx context.Context) {
 			}
 			continue
 		}
-		next_event := b.pendingEventQueue.claimHead(b.locks)
+		next_event, token := b.pendingEventQueue.claimHead(b.locks)
 		if next_event == nil {
 			b.mu.Unlock()
 			continue
 		}
 		b.mu.Unlock()
 		process := func(event *BaseEvent, first_handler_started chan struct{}) {
-			if err := b.processEvent(ctx, event, false, nil, first_handler_started); err != nil && !errors.Is(err, context.Canceled) {
+			if err := b.processEvent(ctx, event, false, token, first_handler_started); err != nil && !errors.Is(err, context.Canceled) {
 				// no-op log hook
 			}
 		}

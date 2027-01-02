@@ -66,7 +66,7 @@ const managerHandles = new FinalizationRegistry<number>((id) => {
 
 export class AsyncLock {
   size: number
-  private readonly id = core.abxbus_lock_new()
+  readonly id = core.abxbus_lock_new()
   private next = 0
   private callbacks?: Map<number, () => void>
 

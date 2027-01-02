@@ -1341,22 +1341,18 @@ export class EventBus {
         }
 
         for (const bus of ordered) {
-          if (bus._hasProcessedEvent(event) || !bus.queue.claimImmediate(event, event.event_id, bus.locks._inFlight)) {
-            continue
-          }
-          processed_bus = true
-
-          // Bypass event lock on the initiating bus (we're already inside a handler
-          // that acquired it). For other buses, only bypass if they resolve to the same
-          // lock instance (global-serial shares one lock across all buses).
-          const bus_event_lock = bus.locks.getLockForEvent(event)
-          const should_bypass_event_lock = Boolean(
-            core.abxbus_bypass_event_lock(0, bus === this, initiating_event_lock !== null && bus_event_lock === initiating_event_lock)
+          if (bus._hasProcessedEvent(event)) continue
+          const claim = bus.queue.claimImmediate(
+            event,
+            event.event_id,
+            bus.locks.id,
+            this.locks.id,
+            initiating_event_lock?.id ?? 0,
+            bus.locks.getLockForEvent(event)?.id ?? 0
           )
-
-          await bus._processEvent(event, {
-            bypass_event_locks: should_bypass_event_lock,
-          })
+          if (!claim) continue
+          processed_bus = true
+          await bus._processEvent(event, { bypass_event_locks: claim === 2 })
         }
       } finally {
         LockManager._releaseQueueJump(jump)

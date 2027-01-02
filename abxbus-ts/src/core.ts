@@ -16,15 +16,22 @@ export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)
   abxbus_handler_slow_timeout: (handler: number, event: number, bus: number) => number
   abxbus_event_lock: (event: number, defaultMode: number) => 0 | 1 | 2
   abxbus_parallel_handlers: (event: number, defaultMode: number) => number
-  abxbus_bypass_event_lock: (manager: number, initiating: boolean, shared: boolean) => number
   memory: WebAssembly.Memory
   abxbus_event_id: (size: number) => number
   abxbus_register_find_waiter: (id: number) => number
   abxbus_release_waiter: (id: number, token: number) => number
   abxbus_next_match: (id: number, after: number) => number
-  abxbus_claim_event: (id: number, reentrant: boolean, running: boolean) => number
-  abxbus_claim_immediate: (id: number, queue: number, token: number, reentrant: boolean, running: boolean) => number
-  abxbus_claim_queue_head: (id: number, queue: number, expected: number) => 0 | 1 | 2
+  abxbus_claim_event: (id: number) => number
+  abxbus_claim_immediate: (
+    id: number,
+    queue: number,
+    token: number,
+    initiator: number,
+    initiating_lock: number,
+    target_lock: number,
+    permit_before_dequeue: boolean
+  ) => 0 | 1 | 2
+  abxbus_claim_queue_head: (id: number, queue: number, expected: number, waiting_for_lock: boolean) => 0 | 1 | 2
   abxbus_claim_parallel: (id: number, queue: number, token: number) => number
   abxbus_history_full: (size: number, limit: number, drop: boolean) => number
   abxbus_should_skip_handler_execution: (completed: boolean, stamped: boolean) => number
@@ -121,25 +128,18 @@ export class InFlightEventIDs extends Set<string> {
     transferEventID(value)
     return this.owner.id
   }
-  claim(value: string): boolean {
-    return Boolean(core.abxbus_claim_event(this.transfer(value), false, false))
-  }
-  claimImmediate(key: string, queue: number, token: number): boolean {
-    // JS takes the serial permit before claiming the head. An in-flight
-    // invocation can therefore never be waiting for our own permit.
-    return Boolean(core.abxbus_claim_immediate(this.transfer(key), queue, token, false, false))
-  }
   next(queue: number): -1 | 0 | 1 {
     return core.abxbus_runloop_next(this.owner.id, queue)
   }
   claimHead(key: string, queue: number, token: number): 0 | 1 | 2 {
-    return core.abxbus_claim_queue_head(this.transfer(key), queue, token)
+    // JS takes the serial permit before claiming the head.
+    return core.abxbus_claim_queue_head(this.transfer(key), queue, token, false)
   }
   claimParallel(key: string, queue: number, token: number): boolean {
     return Boolean(core.abxbus_claim_parallel(this.transfer(key), queue, token))
   }
   override add(value: string): this {
-    this.claim(value)
+    core.abxbus_claim_event(this.transfer(value))
     return this
   }
   override has(value: string): boolean {
@@ -273,16 +273,19 @@ export class PendingEventQueue<T extends object> {
     return result === 1
   }
 
-  claimImmediate(event: T, key: string, active: InFlightEventIDs): boolean {
+  claimImmediate(event: T, key: string, id: number, initiator: number, initiating_lock: number, target_lock: number): 0 | 1 | 2 {
     // Resolve the opaque object reference without crossing into WASM
     // for every preceding queue item. Only Rust changes queue order.
-    for (const [token, ref] of this.refs) {
+    let token = 0
+    for (const [handle, ref] of this.refs) {
       if (ref !== event) continue
-      const claimed = active.claimImmediate(key, this.id, token)
-      this.refs.delete(token)
-      return claimed
+      token = handle
+      break
     }
-    return active.claimImmediate(key, this.id, 0)
+    transferEventID(key)
+    const claim = core.abxbus_claim_immediate(id, this.id, token, initiator, initiating_lock, target_lock, true)
+    if (token) this.refs.delete(token)
+    return claim
   }
 
   indexOf(event: T): number {

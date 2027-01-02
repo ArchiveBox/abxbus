@@ -108,16 +108,9 @@ pub extern "C" fn abxbus_parallel_handlers(event: u32, default: u32) -> bool {
     dispatch::parallel_handlers(mode(event), mode(default).unwrap_or(Serial))
 }
 
-#[no_mangle]
-pub extern "C" fn abxbus_bypass_event_lock(
-    manager: u32,
-    initiating_bus: bool,
-    shared_lock: bool,
-) -> bool {
-    // A queue jump can run on another goroutine. Inspect the initiating
-    // bus, not the stack or context of the task doing the actual work.
-    (manager == 0 || abxbus_active_handler(manager, 0) != 0)
-        && dispatch::bypass_event_lock(initiating_bus, shared_lock)
+struct EventClaim {
+    sequence: u64,
+    waiting_for_lock: u32,
 }
 
 #[derive(Default)]
@@ -125,7 +118,7 @@ struct LockManager {
     runloop: dispatch::Runloop,
     deadlines: dispatch::TTLDeadlines,
     find_waiters: (u32, BTreeMap<u32, Vec<u8>>),
-    in_flight: BTreeMap<Vec<u8>, u64>,
+    in_flight: BTreeMap<Vec<u8>, EventClaim>,
     sequence: u64,
     ttl: dispatch::TTLBackfillPolicy,
     idle: dispatch::IdleCheck,
@@ -439,10 +432,7 @@ pub extern "C" fn abxbus_claim_parallel(id: u32, queue: u32, token: u32) -> bool
     // pending hook. In that case it already owns both dispatch and cleanup.
     QUEUES.with_borrow_mut(|(_, entries)| {
         let queue = entries.get_mut(&queue).unwrap();
-        if token == 0
-            || !queue.iter().rev().any(|&item| item == token)
-            || abxbus_claim_event(id, false, false) != 1
-        {
+        if token == 0 || !queue.iter().rev().any(|&item| item == token) || !abxbus_claim_event(id) {
             return false;
         }
         queue.take_last(|&item| item == token);
@@ -451,18 +441,23 @@ pub extern "C" fn abxbus_claim_parallel(id: u32, queue: u32, token: u32) -> bool
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_claim_queue_head(id: u32, queue: u32, expected: u32) -> u32 {
+pub extern "C" fn abxbus_claim_queue_head(
+    id: u32,
+    queue: u32,
+    expected: u32,
+    waiting_for_lock: bool,
+) -> u32 {
     // A handler can pause the runner or jump the head while the host
     // awaits a permit. Check both again before committing the claim.
     // No callback may run between testing ownership and removing the item.
     if expected == 0 || abxbus_is_paused(id) != 0 || abxbus_queue_get(queue, 0) != expected {
         return 0;
     }
-    let claimed = abxbus_claim_event(id, false, false);
+    let claimed = claim_event(id, false, if waiting_for_lock { expected } else { 0 });
     abxbus_queue_remove(queue, 0);
     // A duplicate queue entry for an active event still consumes the
     // reference, but must not start the same event twice.
-    if claimed == 1 {
+    if claimed {
         1
     } else {
         2
@@ -474,8 +469,10 @@ pub extern "C" fn abxbus_claim_immediate(
     id: u32,
     queue: u32,
     token: u32,
-    reentrant: bool,
-    running: bool,
+    initiator: u32,
+    initiating_lock: u32,
+    target_lock: u32,
+    permit_before_dequeue: bool,
 ) -> u32 {
     // A normal dequeue can win before now() reaches the queue. Only a
     // runner waiting on the caller's lock can then be reentered. Consume
@@ -485,28 +482,76 @@ pub extern "C" fn abxbus_claim_immediate(
             entries.get_mut(&queue).unwrap().take(|&item| item == token)
         });
     }
-    abxbus_claim_event(id, reentrant, running)
+    // JS acquires before dequeue. A Go runner can already hold the claim
+    // while blocked on the caller's permit. Only an active handler can
+    // lend that permit, including to a child on a shared global lock.
+    let bypass = (permit_before_dequeue || abxbus_active_handler(initiator, 0) != 0)
+        && dispatch::bypass_event_lock(
+            id == initiator,
+            initiating_lock != 0 && initiating_lock == target_lock,
+        );
+    if !claim_event(id, bypass, 0) {
+        return 0;
+    }
+    if bypass {
+        2
+    } else {
+        1
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn abxbus_claim_event(id: u32, reentrant: bool, running: bool) -> u32 {
+pub extern "C" fn abxbus_claim_event(id: u32) -> bool {
+    claim_event(id, false, 0)
+}
+
+fn claim_event(id: u32, reentrant: bool, waiting_for_lock: u32) -> bool {
     MANAGERS.with_borrow_mut(|(_, entries)| {
         let bus = entries.get_mut(&id).unwrap();
         EVENT_ID.with_borrow(|key| {
-            let available = !bus.in_flight.contains_key(key);
+            let current = bus.in_flight.get_mut(key);
             if bus.runloop.destroyed()
-                || !dispatch::claim_event(available, reentrant, !available && running)
+                || !dispatch::claim_event(
+                    current.is_none(),
+                    reentrant,
+                    current
+                        .as_ref()
+                        .is_some_and(|claim| claim.waiting_for_lock == 0),
+                )
             {
-                return 0;
+                return false;
             }
-            // Reentry consumes no new claim. The original runner might
-            // still be suspended waiting to acquire the serial lock.
-            if !available {
-                return 2;
+            if let Some(claim) = current {
+                claim.waiting_for_lock = 0;
+            } else {
+                bus.sequence += 1;
+                bus.in_flight.insert(
+                    key.clone(),
+                    EventClaim {
+                        sequence: bus.sequence,
+                        waiting_for_lock,
+                    },
+                );
             }
-            bus.sequence += 1;
-            bus.in_flight.insert(key.clone(), bus.sequence);
-            1
+            true
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn abxbus_begin_event(id: u32, token: u32) -> bool {
+    // The original runner and Now race for this transition, not for the
+    // first handler result: started middleware can suspend before results
+    // exist. Only the winner owns the eventual event_finished call.
+    MANAGERS.with_borrow_mut(|(_, entries)| {
+        EVENT_ID.with_borrow(|key| {
+            entries
+                .get_mut(&id)
+                .unwrap()
+                .in_flight
+                .get_mut(key)
+                .filter(|claim| claim.waiting_for_lock == token)
+                .is_some_and(|claim| std::mem::take(&mut claim.waiting_for_lock) != 0)
         })
     })
 }
@@ -591,7 +636,7 @@ pub extern "C" fn abxbus_active_ids(id: u32) -> usize {
     MANAGERS.with_borrow(|(_, entries)| {
         EVENT_ID.with_borrow_mut(|buf| {
             let mut ids: Vec<_> = entries[&id].in_flight.iter().collect();
-            ids.sort_unstable_by_key(|(_, seq)| **seq);
+            ids.sort_unstable_by_key(|(_, claim)| claim.sequence);
             buf.clear();
             for (key, _) in ids {
                 buf.extend_from_slice(&(key.len() as u32).to_le_bytes());

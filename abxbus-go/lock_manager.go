@@ -159,6 +159,13 @@ func (l *LockManager) getLockForEvent(event *BaseEvent) *AsyncLock {
 	return [...]*AsyncLock{nil, shared_global_event_lock, l.bus_event_lock}[index]
 }
 
+// Called under wasmMemory: pass the actual permit handles so Rust can
+// decide whether the initiating handler and target share a serial lock.
+func (l *LockManager) eventLockID(event *BaseEvent) uint64 {
+	index := lockCall("abxbus_event_lock", eventMode(event.EventConcurrency), eventMode(l.bus.EventConcurrency))
+	return [...]uint64{0, shared_global_event_lock.id, l.bus_event_lock.id}[index]
+}
+
 func releaseQueueJump(jump uint64) {
 	if jump == 0 {
 		return
