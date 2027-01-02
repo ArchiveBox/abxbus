@@ -131,23 +131,17 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 	// object only at this boundary, leaving public JSON round trips alone.
 	if len(wire.Event) != 0 && string(wire.Event) != "null" {
 		reply.Event = &BaseEvent{}
-		if err := reply.Event.decodeJSON(wire.Event, s.bus); err != nil {
+		if err := reply.Event.decodeJSON(wire.Event, s.bus, reply.IntegerFields, nil); err != nil {
 			return reply, err
 		}
 		reply.Event.decodeErrors()
-		if err := reply.Event.restoreIntegers(wire.Event, reply.IntegerFields); err != nil {
-			return reply, err
-		}
 	}
 	for _, raw := range wire.Events {
 		event := &BaseEvent{}
-		if err := event.decodeJSON(raw, s.bus); err != nil {
+		if err := event.decodeJSON(raw, s.bus, nil, reply.IntegerFieldsByID); err != nil {
 			return reply, err
 		}
 		event.decodeErrors()
-		if err := event.restoreIntegers(raw, reply.IntegerFieldsByID[event.EventID]); err != nil {
-			return reply, err
-		}
 		reply.Events = append(reply.Events, event)
 	}
 	for handle, removed := range reply.PrunedResults {
@@ -174,23 +168,6 @@ func (s *session) call(operation map[string]any) (coreReply, error) {
 		}
 	}
 	return reply, nil
-}
-
-func (event *BaseEvent) restoreIntegers(data json.RawMessage, keys []string) error {
-	if len(keys) == 0 {
-		return nil
-	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	for _, key := range keys {
-		var value int
-		if _, ok := event.EventExtraPayload[key]; ok && json.Unmarshal(raw[key], &value) == nil {
-			event.EventExtraPayload[key] = value
-		}
-	}
-	return nil
 }
 
 func (event *BaseEvent) decodeErrors() {

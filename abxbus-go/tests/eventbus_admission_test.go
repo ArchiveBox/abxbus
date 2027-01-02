@@ -2,6 +2,7 @@ package abxbus_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -10,6 +11,32 @@ import (
 
 	abxbus "github.com/ArchiveBox/abxbus/abxbus-go/v2"
 )
+
+func TestTidyEventPreservesIntegerResults(t *testing.T) {
+	// Typed integer results must stay exact through both flat and tidy
+	// envelopes, even when the number cannot be represented by float64.
+	want := int(^uint(0) >> 1)
+	metadata := map[string]any{
+		"event_id":   abxbus.NewBaseEvent("IntegerResultEvent", nil).EventID,
+		"event_type": "IntegerResultEvent",
+		"event_results": map[string]any{
+			"count": map[string]any{"status": "completed", "result_type": "integer", "result": want},
+		},
+	}
+	for _, record := range []map[string]any{metadata, {"metadata": metadata}} {
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err := abxbus.BaseEventFromJSON(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := event.EventResults["count"].Result; got != want {
+			t.Fatalf("expected %d, got %v (%T)", want, got, got)
+		}
+	}
+}
 
 type startedMiddleware struct {
 	forwardingRecordingMiddleware

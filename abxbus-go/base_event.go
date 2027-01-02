@@ -243,18 +243,26 @@ func (e *BaseEvent) MarshalJSON() ([]byte, error) {
 }
 
 func (e *BaseEvent) UnmarshalJSON(data []byte) error {
-	return e.decodeJSON(data, nil)
+	return e.decodeJSON(data, nil, nil, nil)
 }
 
-func (e *BaseEvent) decodeJSON(data []byte, bus *EventBus) error {
-	var record map[string]any
+func (e *BaseEvent) decodeJSON(data []byte, bus *EventBus, integerFields []string, integerFieldsByID map[string][]string) error {
+	// Keep results raw until the handler's return type is known. Decoding
+	// through any here both builds a second result tree and rounds large
+	// integers when a tidy envelope is flattened.
+	var record map[string]json.RawMessage
 	if err := json.Unmarshal(data, &record); err != nil {
 		return err
 	}
 	// Keep flat wire records byte-for-byte intact unless the entire event
 	// envelope is nested. User payloads may themselves contain metadata.
-	if metadata, ok := record["metadata"].(map[string]any); ok && metadata["event_id"] != nil && metadata["event_type"] != nil {
-		tidy := true
+	if raw := record["metadata"]; len(raw) != 0 && raw[0] == '{' {
+		var metadata map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &metadata); err != nil {
+			return err
+		}
+		tidy := metadata["event_id"] != nil && metadata["event_type"] != nil &&
+			string(metadata["event_id"]) != "null" && string(metadata["event_type"]) != "null"
 		for k := range record {
 			if strings.HasPrefix(k, "event_") {
 				tidy = false
@@ -270,11 +278,7 @@ func (e *BaseEvent) decodeJSON(data []byte, bus *EventBus) error {
 			for k, v := range metadata {
 				record[k] = v
 			}
-			encoded, err := json.Marshal(record)
-			if err != nil {
-				return err
-			}
-			data = encoded
+			data = raw
 		}
 	}
 	if _, ok := record["event_extra_payload"]; ok {
@@ -358,11 +362,31 @@ func (e *BaseEvent) decodeJSON(data []byte, bus *EventBus) error {
 	e.EventHandlerCompletion = m.EventHandlerCompletion
 	e.EventBlocksParentCompletion = m.EventBlocksParentCompletion
 	e.EventExtraPayload = map[string]any{}
-	known := map[string]bool{"event_id": true, "event_created_at": true, "event_type": true, "event_version": true, "event_timeout": true, "event_slow_timeout": true, "event_handler_timeout": true, "event_handler_slow_timeout": true, "event_ttl": true, "event_result_ttl": true, "event_parent_id": true, "event_path": true, "event_result_type": true, "event_emitted_by_handler_id": true, "event_pending_bus_count": true, "event_status": true, "event_started_at": true, "event_completed_at": true, "event_concurrency": true, "event_handler_concurrency": true, "event_handler_completion": true, "event_blocks_parent_completion": true, "event_results": true}
-	for k, v := range record {
-		if !known[k] {
-			e.EventExtraPayload[k] = v
+	if integerFieldsByID != nil {
+		integerFields = integerFieldsByID[e.EventID]
+	}
+	// Consume tagged fields once. Searching the list for every key is
+	// quadratic on wide payloads, while most events have no tags at all.
+	for _, key := range integerFields {
+		raw, ok := record[key]
+		if !ok || isEventMetadataKey(key) {
+			continue
 		}
+		var value int
+		if json.Unmarshal(raw, &value) == nil {
+			e.EventExtraPayload[key] = value
+			delete(record, key)
+		}
+	}
+	for key, raw := range record {
+		if isEventMetadataKey(key) {
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return err
+		}
+		e.EventExtraPayload[key] = value
 	}
 	e.EventResults = map[string]*EventResult{}
 	e.eventResultOrder = []string{}
@@ -401,6 +425,21 @@ func (e *BaseEvent) decodeJSON(data []byte, bus *EventBus) error {
 		e.signalCompleted()
 	}
 	return nil
+}
+
+func isEventMetadataKey(key string) bool {
+	// Payload fields can also start with event_. Match only the defined
+	// metadata keys, without allocating a lookup table per decoded event.
+	switch key {
+	case "event_id", "event_created_at", "event_type", "event_version",
+		"event_timeout", "event_slow_timeout", "event_handler_timeout", "event_handler_slow_timeout",
+		"event_ttl", "event_result_ttl", "event_parent_id", "event_path", "event_result_type",
+		"event_emitted_by_handler_id", "event_pending_bus_count", "event_status", "event_started_at",
+		"event_completed_at", "event_concurrency", "event_handler_concurrency", "event_handler_completion",
+		"event_blocks_parent_completion", "event_results":
+		return true
+	}
+	return false
 }
 
 func (e *BaseEvent) ToJSON() ([]byte, error) { return json.Marshal(e) }
