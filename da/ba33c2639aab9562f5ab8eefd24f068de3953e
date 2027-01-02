@@ -1,0 +1,31 @@
+abxbus-core/tests/handler.mjs
+  s_13875c652141e9::t_480213fb1ad2ec 34-35,37-41
+abxbus-core/examples/handler.rs
+  s_13875c652141e9::t_480213fb1ad2ec 78,85,104
+  s_13875c652141e9::t_0943d03a3ee9ac 1-5,86-103
+abxbus-core/tests/test_ffi.py
+  s_13875c652141e9::t_0943d03a3ee9ac 471,478,488-489,491-492,506-507
+  s_13875c652141e9::t_480213fb1ad2ec 418-419,479-480,490,493-498,508-516
+abxbus-core/tests/handler.go
+  s_13875c652141e9::t_a5a06e9506f525 62-70
+  s_13875c652141e9::t_480213fb1ad2ec 56-57,60-61,71
+abxbus-rust/src/event_bus.rs
+  s_13875c652141e9::t_0fbcb42e652238 2729-2730,3000-3006,3849-3851,3857,3887,3889,3936-3938
+  s_13875c652141e9::t_332c658bf9d0b1 2670-2679,2728
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "daba33c2639aab9562f5ab8eefd24f068de3953e",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
