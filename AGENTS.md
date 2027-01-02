@@ -1,3 +1,4 @@
+<!-- This guide includes verbatim copies of shared rules from https://github.com/ArchiveBox/monorepo/blob/main/AGENTS.md -->
 # abxbus Agent Guide
 
 `abxbus` is the multi-runtime event bus used for typed events, handler execution, event history, timeout handling, and cross-language event contracts. Keep this repo on `main`.
