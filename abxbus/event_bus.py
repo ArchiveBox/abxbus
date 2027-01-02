@@ -1826,6 +1826,8 @@ class EventBus:
                     else:
                         try:
                             await bus.step(event=event)
+                            if handoff := bus._runloop.handoff(event, asyncio.Event):
+                                await handoff.wait()
                         finally:
                             try:
                                 queue.task_done()

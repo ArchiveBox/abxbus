@@ -1028,7 +1028,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             return list(type(current_bus).all_instances)
         return list(EventBus.iter_all_instances())
 
-    async def _process_self_on_all_buses(self) -> None:
+    async def _process_self_on_all_buses(self, jump: _core.QueueJump) -> None:
         """
         Process this specific event on all buses where it's queued.
 
@@ -1039,7 +1039,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         The loop continues until the event's completion signal is set, which
         happens after all handlers on all buses have completed.
         """
-        jump = _core.QueueJump()
         current_loop = asyncio.get_running_loop()
         try:
             while (action := jump.advance(self, current_loop, asyncio.Event)) is not None:
@@ -1060,15 +1059,6 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug('Event processing cancelled for %s', self)
             raise
-
-    async def _wait_for_completion_inside_handler(self) -> None:
-        """
-        Wait for this event to complete when called from inside a handler.
-
-        Processes this specific event on all buses where it appears (handling
-        the forwarding case), but doesn't process other events (avoiding overshoot).
-        """
-        await self._process_self_on_all_buses()
 
     def __await__(self) -> Generator[Self, Any, Any]:
         """Immediate await path (queue-jump when inside a handler), returns self."""
@@ -1173,27 +1163,21 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                 await self._session.wait(self, True, timeout, first_result)
                 return self
             self._mark_blocks_parent_completion_if_awaited_from_emitting_handler()
-            processing_task = asyncio.create_task(self._process_self_on_all_buses())
-            if first_result:
-                try:
+            jump = _core.QueueJump()
+            processing_task = asyncio.create_task(self._process_self_on_all_buses(jump))
+            try:
+                if first_result:
                     await self._wait_for_first_included_result_or_completion(
                         timeout=timeout, include=self._event_result_is_truthy
                     )
-                finally:
-                    if not processing_task.done():
-                        processing_task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
-                return self
-            resolved_timeout = timeout
-            if resolved_timeout is not None and resolved_timeout <= 0:
-                resolved_timeout = None
-            if resolved_timeout is None:
-                await processing_task
-            else:
-                try:
-                    await asyncio.wait_for(asyncio.shield(processing_task), timeout=resolved_timeout)
-                finally:
-                    if not processing_task.done():
-                        processing_task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+                elif timeout is not None and timeout > 0:
+                    await asyncio.wait_for(asyncio.shield(processing_task), timeout=timeout)
+                else:
+                    await processing_task
+            finally:
+                jump.release()
+                if not processing_task.done():
+                    processing_task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
         return self
 
     @classmethod

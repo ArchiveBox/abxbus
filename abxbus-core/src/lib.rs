@@ -37,6 +37,10 @@ mod _core {
         // its parent. Once middleware runs it is no longer reentrant, even
         // if no result exists. The awaiting step keeps the object alive.
         waiting_for_lock: std::collections::HashSet<usize>,
+        // Only observers of an already-running serial event need a
+        // handoff. Never pause a bus for unrelated or parallel work.
+        observers:
+            std::collections::HashMap<usize, (abxbus::dispatch::RunloopPauses, Option<Py<PyAny>>)>,
         #[pyo3(get)]
         in_flight: Py<PySet>,
         #[pyo3(get)]
@@ -59,6 +63,7 @@ mod _core {
                 ttl: Default::default(),
                 history_changes: 0,
                 waiting_for_lock: Default::default(),
+                observers: Default::default(),
                 in_flight: PySet::empty(py)?.unbind(),
                 processing: PySet::empty(py)?.unbind(),
                 parallel_tasks: PySet::empty(py)?.unbind(),
@@ -194,6 +199,23 @@ mod _core {
             }
             Ok(Some(!event_is_complete(event)?))
         }
+        fn handoff<'py>(
+            &mut self,
+            event: &Bound<'py, PyAny>,
+            signal_factory: &Bound<'py, PyAny>,
+        ) -> PyResult<Option<Bound<'py, PyAny>>> {
+            let Some((_, signal)) = self.observers.get_mut(&(event.as_ptr() as usize)) else {
+                return Ok(None);
+            };
+            // An unfinished forwarded event may still depend on queued
+            // work. Only the final completion yields to its awaiters.
+            if !event_is_complete(event)? {
+                return Ok(None);
+            }
+            let wake = signal_factory.call0()?;
+            *signal = Some(wake.clone().unbind());
+            Ok(Some(wake))
+        }
         fn claim_parallel(
             &self,
             event: &Bound<'_, PyAny>,
@@ -260,10 +282,14 @@ mod _core {
         }
         fn clear(&mut self, py: Python<'_>) {
             self.waiting_for_lock.clear();
+            self.observers.clear();
             self.in_flight.bind(py).clear();
             self.processing.bind(py).clear()
         }
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            for (_, wake) in self.observers.values() {
+                visit.call(wake)?;
+            }
             visit.call(&self.in_flight)?;
             visit.call(&self.find_waiters)?;
             visit.call(&self.parallel_tasks)?;
@@ -1451,6 +1477,8 @@ mod _core {
     #[derive(Default)]
     struct QueueJump {
         next: usize,
+        observers: Vec<(Py<Runloop>, usize, u32)>,
+        released: bool,
     }
 
     #[pymethods]
@@ -1458,6 +1486,32 @@ mod _core {
         #[new]
         fn new() -> Self {
             Self::default()
+        }
+
+        fn release(&mut self, py: Python<'_>) -> PyResult<()> {
+            // first_result and timed waits can finish while dispatch
+            // continues. They cannot install new pauses after returning.
+            self.released = true;
+            for (runner, key, token) in self.observers.drain(..) {
+                let mut runner = runner.borrow_mut(py);
+                if runner
+                    .observers
+                    .get_mut(&key)
+                    .is_some_and(|(pauses, _)| pauses.release(token))
+                {
+                    if let Some((_, Some(wake))) = runner.observers.remove(&key) {
+                        wake.call_method0(py, "set")?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            for (runner, _, _) in &self.observers {
+                visit.call(runner)?;
+            }
+            Ok(())
         }
 
         fn advance<'py>(
@@ -1482,7 +1536,7 @@ mod _core {
                 let Some(bus) = attached_bus(&item, event, &id)? else {
                     continue;
                 };
-                if let Some(queued) = Self::claim(&bus, event, event_loop)? {
+                if let Some(queued) = self.claim(&bus, event, event_loop)? {
                     self.next = index + 1;
                     return Ok(Some((bus, queued).into_pyobject(py)?.into_any()));
                 }
@@ -1504,6 +1558,7 @@ mod _core {
 
     impl QueueJump {
         fn claim(
+            &mut self,
             bus: &Bound<'_, PyAny>,
             event: &Bound<'_, PyAny>,
             event_loop: &Bound<'_, PyAny>,
@@ -1540,8 +1595,9 @@ mod _core {
             }
             if !runner
                 .borrow()
-                .waiting_for_lock
-                .contains(&(event.as_ptr() as usize))
+                .processing
+                .bind(py)
+                .contains(event.getattr(pyo3::intern!(py, "event_id"))?)?
             {
                 return Ok(None);
             }
@@ -1550,14 +1606,27 @@ mod _core {
             let lock = bus
                 .getattr("locks")?
                 .call_method1("get_lock_for_event", (bus, event))?;
-            if lock.is_none() || !lock.call_method0("_depth")?.is_truthy()? {
+            if lock.is_none() {
                 return Ok(None);
             }
-            Ok(runner
-                .borrow_mut()
-                .waiting_for_lock
-                .remove(&(event.as_ptr() as usize))
-                .then_some(false))
+            let key = event.as_ptr() as usize;
+            if runner.borrow().waiting_for_lock.contains(&key)
+                && lock.call_method0("_depth")?.is_truthy()?
+            {
+                runner.borrow_mut().waiting_for_lock.remove(&key);
+                return Ok(Some(false));
+            }
+            if !self.released && !self.observers.iter().any(|(owner, _, _)| owner.is(runner)) {
+                let token = runner
+                    .borrow_mut()
+                    .observers
+                    .entry(key)
+                    .or_default()
+                    .0
+                    .request();
+                self.observers.push((runner.clone().unbind(), key, token));
+            }
+            Ok(None)
         }
     }
 
