@@ -561,7 +561,7 @@ func (s *session) readEvent(event *BaseEvent, operation map[string]any) (*BaseEv
 		return nil, err
 	}
 	snapshot := reply.Event
-	event.applySnapshot(event.Bus, snapshot)
+	event.applySnapshot(snapshot)
 	if snapshot.EventStatus == "completed" {
 		event.delivery = nil
 	}
@@ -601,7 +601,7 @@ func (s *session) resolveChildren(bus *EventBus, event *BaseEvent) error {
 	return nil
 }
 
-func (event *BaseEvent) applySnapshot(bus *EventBus, snapshot *BaseEvent) {
+func (event *BaseEvent) applySnapshot(snapshot *BaseEvent) {
 	event.EventStatus = snapshot.EventStatus
 	event.EventStartedAt = snapshot.EventStartedAt
 	event.EventCompletedAt = snapshot.EventCompletedAt
@@ -610,15 +610,8 @@ func (event *BaseEvent) applySnapshot(bus *EventBus, snapshot *BaseEvent) {
 	event.EventPendingBusCount = snapshot.EventPendingBusCount
 	event.EventResults = snapshot.EventResults
 	event.eventResultOrder = snapshot.eventResultOrder
-	// Direct writes to history don't set event.Bus. Resolve callbacks on
-	// the bus that supplied the snapshot without changing event ownership.
-	bus.mu.Lock()
-	defer bus.mu.Unlock()
 	for _, result := range event.EventResults {
 		result.Event = event
-		if result.EventBusID == bus.ID {
-			result.Handler = bus.handlers[result.HandlerID]
-		}
 	}
 }
 

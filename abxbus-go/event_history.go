@@ -72,7 +72,7 @@ func (h *EventHistory) history(id *string, idsOnly bool) coreReply {
 				// A completion delivery can overtake this history request.
 				// Never rewind the caller or strand an existing Done waiter.
 				if original.EventStatus != "completed" || event.EventStatus == "completed" {
-					original.applySnapshot(h.bus, event)
+					original.applySnapshot(event)
 				}
 				original.mu.Unlock()
 				if event.EventStatus == "completed" {

@@ -1581,9 +1581,16 @@ func (b *EventBus) IsIdleAndQueueEmpty() bool {
 }
 
 func (b *EventBus) ToJSON() ([]byte, error) {
-	// Hydrating a remote history resolves handler references under b.mu.
-	// Never hold that mutex over the transport request or acquire it twice.
-	history := b.EventHistory.Values()
+	// Hydrating a remote history resolves handlers and marshaling each
+	// event locks it. Neither operation belongs under the bus mutex.
+	eventHistoryJSONEntries := []jsonObjectEntry{}
+	for _, event := range b.EventHistory.Values() {
+		eventHistoryJSONEntries = append(eventHistoryJSONEntries, jsonObjectEntry{key: event.EventID, value: event})
+	}
+	eventHistoryJSON, err := marshalOrderedObject(eventHistoryJSONEntries)
+	if err != nil {
+		return nil, err
+	}
 	var pending []string
 	if b.session != nil && b.session.ctx.Err() == nil {
 		reply, err := b.session.call(map[string]any{"type": "pending_event_queue", "bus_id": b.ID, "ids_only": true})
@@ -1665,15 +1672,6 @@ func (b *EventBus) ToJSON() ([]byte, error) {
 		handlerJSONEntries = append(handlerJSONEntries, jsonObjectEntry{key: handler.ID, value: handler})
 	}
 	handlersJSON, err := marshalOrderedObject(handlerJSONEntries)
-	if err != nil {
-		return nil, err
-	}
-
-	eventHistoryJSONEntries := []jsonObjectEntry{}
-	for _, event := range history {
-		eventHistoryJSONEntries = append(eventHistoryJSONEntries, jsonObjectEntry{key: event.EventID, value: event})
-	}
-	eventHistoryJSON, err := marshalOrderedObject(eventHistoryJSONEntries)
 	if err != nil {
 		return nil, err
 	}

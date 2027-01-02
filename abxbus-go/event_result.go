@@ -381,12 +381,16 @@ func (r *EventResult) decodeJSON(data []byte, bus *EventBus) error {
 	r.CompletedAt = parsed.CompletedAt
 	r.Result = nil
 	var target reflect.Type
-	if bus != nil && parsed.Status == EventResultCompleted && parsed.EventBusID == bus.ID {
+	if bus != nil && parsed.EventBusID == bus.ID {
+		// Resolve the callback while the decoded result is still private.
+		// Publishing it under event.mu must never reacquire the bus mutex:
+		// emit and shutdown can be reading the same event under bus.mu.
 		bus.mu.Lock()
-		if h := bus.handlers[parsed.HandlerID]; h != nil {
-			target = h.resultType
-		}
+		r.Handler = bus.handlers[parsed.HandlerID]
 		bus.mu.Unlock()
+		if r.Handler != nil && parsed.Status == EventResultCompleted {
+			target = r.Handler.resultType
+		}
 	}
 	if target != nil && len(parsed.Result) != 0 && string(parsed.Result) != "null" {
 		// Converting through map[string]any first loses integer precision.
