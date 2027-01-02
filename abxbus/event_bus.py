@@ -1944,17 +1944,12 @@ class EventBus:
         self._on_idle.clear()
 
         # Acquire the event lock selected by event/bus concurrency policy.
-        self._runloop.begin(event.event_id)
+        self._runloop.begin(event)
+        claimed = None
         try:
             async with self.locks._run_with_event_lock(self, event):  # pyright: ignore[reportPrivateUsage]
-                completed_signal = event._event_completed_signal  # pyright: ignore[reportPrivateUsage]
-                if event._event_is_complete_flag or (completed_signal is not None and completed_signal.is_set()):  # pyright: ignore[reportPrivateUsage]
-                    # The active await/queue-jump path may complete this exact
-                    # queue item after the runloop has claimed it but before it
-                    # acquires the event lock. Consume the claimed queue item
-                    # without running handlers or emitting a second lifecycle.
-                    pass
-                else:
+                claimed = self._runloop.begin_event(event)
+                if claimed:
                     await self._process_event(event, timeout=timeout)
 
                 # Queue lifecycle:
@@ -1965,7 +1960,10 @@ class EventBus:
                 if from_queue:
                     self.pending_event_queue.task_done()
         finally:
-            await self._finalize_local_event_processing(event)
+            # Cancellation during acquisition still consumes a waiting
+            # claim. If a queue jump took it, that task owns finalization.
+            if claimed is not None or self._runloop.begin_event(event) is not None:
+                await self._finalize_local_event_processing(event)
             # Idle lifecycle reconciliation:
             # - The runloop normally restores `_on_idle` after each queue turn.
             # - Direct `step(event=...)` calls have no subsequent runloop turn, so if

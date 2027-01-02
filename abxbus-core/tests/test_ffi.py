@@ -14,9 +14,17 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from abxbus import EventBus, EventHandlerAbortedError, EventHandlerCompletionMode, EventHandlerConcurrencyMode
+from abxbus import (
+    BaseEvent,
+    EventBus,
+    EventBusMiddleware,
+    EventHandlerAbortedError,
+    EventHandlerCompletionMode,
+    EventHandlerConcurrencyMode,
+    EventStatus,
+)
 from abxbus.lock_manager import ReentrantLock
-from tests.test_cross_runtime_roundtrip import PyTsIntResultEvent
+from tests.test_cross_runtime_roundtrip import PyTsIntResultEvent, PyTsStringResultEvent
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / 'abxbus-core' / 'target' / 'debug'
@@ -49,6 +57,51 @@ def connect(path: Path | None = None):
         yield request
     finally:
         lib.abxbus_disconnect(handle)
+
+
+async def test_concurrent_now_during_pending_middleware():
+    pending, release = asyncio.Event(), asyncio.Event()
+    notifications: list[EventStatus] = []
+    calls: list[str] = []
+
+    class Middleware(EventBusMiddleware):
+        async def on_event_change(self, eventbus: EventBus, event: BaseEvent, status: EventStatus) -> None:
+            if isinstance(event, PyTsIntResultEvent):
+                notifications.append(status)
+                if status == EventStatus.PENDING:
+                    pending.set()
+                    await release.wait()
+
+    bus = EventBus(name='ConcurrentNow', middlewares=[Middleware()])
+
+    async def parent(event: PyTsStringResultEvent) -> str:
+        child = bus.emit(PyTsIntResultEvent(value=7, label=event.marker))
+        # Both waits inherit the serial parent's reentrant lock context.
+        # Neither is allowed to run a second lifecycle for the same child.
+        first = asyncio.create_task(child.now())
+        await pending.wait()
+        try:
+            with pytest.raises(TimeoutError):
+                await child.now(timeout=0.05)
+        finally:
+            release.set()
+        assert await first is child
+        return str(await child.event_result())
+
+    def handle(event: PyTsIntResultEvent) -> int:
+        calls.append(event.label)
+        return event.value
+
+    bus.on(PyTsStringResultEvent, parent)
+    bus.on(PyTsIntResultEvent, handle)
+    try:
+        event = await bus.emit(PyTsStringResultEvent(marker='parent')).wait(timeout=5)
+        assert await event.event_result() == '7'
+        assert notifications == [EventStatus.PENDING, EventStatus.STARTED, EventStatus.COMPLETED]
+        assert calls == ['parent']
+    finally:
+        release.set()
+        await bus.destroy()
 
 
 @pytest.mark.parametrize('copy_after_enqueue', [False, True])

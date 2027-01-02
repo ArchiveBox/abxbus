@@ -33,6 +33,10 @@ mod _core {
         deadlines: abxbus::dispatch::TTLDeadlines,
         ttl: abxbus::dispatch::TTLBackfillPolicy,
         history_changes: usize,
+        // A dequeued event waiting for a serial permit can be claimed by
+        // its parent. Once middleware runs it is no longer reentrant, even
+        // if no result exists. The awaiting step keeps the object alive.
+        waiting_for_lock: std::collections::HashSet<usize>,
         #[pyo3(get)]
         in_flight: Py<PySet>,
         #[pyo3(get)]
@@ -54,6 +58,7 @@ mod _core {
                 deadlines: Default::default(),
                 ttl: Default::default(),
                 history_changes: 0,
+                waiting_for_lock: Default::default(),
                 in_flight: PySet::empty(py)?.unbind(),
                 processing: PySet::empty(py)?.unbind(),
                 parallel_tasks: PySet::empty(py)?.unbind(),
@@ -173,8 +178,21 @@ mod _core {
                         .extract::<usize>()?
                         > 1))
         }
-        fn begin(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
-            self.processing.bind(id.py()).add(id)
+        fn begin(&mut self, event: &Bound<'_, PyAny>) -> PyResult<()> {
+            let py = event.py();
+            self.processing
+                .bind(py)
+                .add(event.getattr(pyo3::intern!(py, "event_id"))?)?;
+            self.waiting_for_lock.insert(event.as_ptr() as usize);
+            Ok(())
+        }
+        fn begin_event(&mut self, event: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+            // A transferred claim is finalized by now(). A completed item
+            // still owned by the runner requires bookkeeping but no callback.
+            if !self.waiting_for_lock.remove(&(event.as_ptr() as usize)) {
+                return Ok(None);
+            }
+            Ok(Some(!event_is_complete(event)?))
         }
         fn claim_parallel(
             &self,
@@ -201,7 +219,9 @@ mod _core {
                     return Ok(false);
                 }
             }
-            self.begin(&event.getattr(pyo3::intern!(py, "event_id"))?)?;
+            self.processing
+                .bind(py)
+                .add(event.getattr(pyo3::intern!(py, "event_id"))?)?;
             Ok(true)
         }
         fn complete(&self, id: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -238,7 +258,8 @@ mod _core {
             signal.call_method0(pyo3::intern!(py, "set"))?;
             Ok(true)
         }
-        fn clear(&self, py: Python<'_>) {
+        fn clear(&mut self, py: Python<'_>) {
+            self.waiting_for_lock.clear();
             self.in_flight.bind(py).clear();
             self.processing.bind(py).clear()
         }
@@ -1411,10 +1432,24 @@ mod _core {
         abxbus::dispatch::handler_ttl_changed();
     }
 
+    fn event_is_complete(event: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = event.py();
+        if event
+            .getattr(pyo3::intern!(py, "_event_is_complete_flag"))?
+            .is_truthy()?
+        {
+            return Ok(true);
+        }
+        let signal = event.getattr(pyo3::intern!(py, "_event_completed_signal"))?;
+        Ok(!signal.is_none()
+            && signal
+                .call_method0(pyo3::intern!(py, "is_set"))?
+                .is_truthy()?)
+    }
+
     #[pyclass]
     #[derive(Default)]
     struct QueueJump {
-        reentered: std::collections::HashSet<usize>,
         next: usize,
     }
 
@@ -1432,14 +1467,7 @@ mod _core {
             signal_factory: &Bound<'py, PyAny>,
         ) -> PyResult<Option<Bound<'py, PyAny>>> {
             let py = event.py();
-            if event
-                .getattr(pyo3::intern!(py, "_event_is_complete_flag"))?
-                .is_truthy()?
-            {
-                return Ok(None);
-            }
-            let completed = event.getattr(pyo3::intern!(py, "_event_completed_signal"))?;
-            if !completed.is_none() && completed.call_method0("is_set")?.is_truthy()? {
+            if event_is_complete(event)? {
                 return Ok(None);
             }
             // Forwarding during a callback appends a new attachment. Resume
@@ -1454,7 +1482,7 @@ mod _core {
                 let Some(bus) = attached_bus(&item, event, &id)? else {
                     continue;
                 };
-                if let Some(queued) = self.claim(&bus, event, event_loop)? {
+                if let Some(queued) = Self::claim(&bus, event, event_loop)? {
                     self.next = index + 1;
                     return Ok(Some((bus, queued).into_pyobject(py)?.into_any()));
                 }
@@ -1476,7 +1504,6 @@ mod _core {
 
     impl QueueJump {
         fn claim(
-            &mut self,
             bus: &Bound<'_, PyAny>,
             event: &Bound<'_, PyAny>,
             event_loop: &Bound<'_, PyAny>,
@@ -1501,34 +1528,36 @@ mod _core {
                     (event,),
                 )?
                 .is_truthy()?;
-            let id = event.getattr(pyo3::intern!(py, "event_id"))?;
-            let serial = !queued
-                && !bus
-                    .getattr("locks")?
-                    .call_method1("get_lock_for_event", (bus, event))?
-                    .is_none();
-            let processing = serial
-                && bus
-                    .call_method1("is_event_processing", (&id,))?
-                    .is_truthy()?;
-            let key = bus.as_ptr() as usize;
-            let can_claim = abxbus::dispatch::claim_event(
-                queued,
-                serial && processing,
-                !queued && self.reentered.contains(&key),
-            );
-            // A forwarded event can be enqueued again, but a single
-            // already-dequeued invocation must only be reentered once.
-            if can_claim && !queued {
-                self.reentered.insert(key);
-            }
-            if can_claim && queued {
-                bus.getattr(pyo3::intern!(py, "_runloop"))?
-                    .cast::<Runloop>()?
+            let runner = bus.getattr(pyo3::intern!(py, "_runloop"))?;
+            let runner = runner.cast::<Runloop>()?;
+            if queued {
+                runner
                     .borrow()
-                    .begin(&id)?;
+                    .processing
+                    .bind(py)
+                    .add(event.getattr(pyo3::intern!(py, "event_id"))?)?;
+                return Ok(Some(true));
             }
-            Ok(can_claim.then_some(queued))
+            if !runner
+                .borrow()
+                .waiting_for_lock
+                .contains(&(event.as_ptr() as usize))
+            {
+                return Ok(None);
+            }
+            // Only the context already holding this permit can unblock
+            // its own child. An unrelated now() waits for the runner.
+            let lock = bus
+                .getattr("locks")?
+                .call_method1("get_lock_for_event", (bus, event))?;
+            if lock.is_none() || !lock.call_method0("_depth")?.is_truthy()? {
+                return Ok(None);
+            }
+            Ok(runner
+                .borrow_mut()
+                .waiting_for_lock
+                .remove(&(event.as_ptr() as usize))
+                .then_some(false))
         }
     }
 
