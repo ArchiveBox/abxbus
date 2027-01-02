@@ -59,6 +59,79 @@ def connect(path: Path | None = None):
         lib.abxbus_disconnect(handle)
 
 
+async def test_cancel_dequeued_step_before_serial_permit():
+    bus = EventBus(name='CancelStep', event_concurrency='bus-serial')
+    entered, release = asyncio.Event(), asyncio.Event()
+    handled: list[int] = []
+
+    async def handle(event: PyTsIntResultEvent) -> int:
+        if not handled:
+            entered.set()
+            await release.wait()
+        handled.append(event.value)
+        return event.value
+
+    bus.on(PyTsIntResultEvent, handle)
+    try:
+        bus.emit(PyTsIntResultEvent(value=1, label='first'))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        queue = bus.pending_event_queue
+        assert queue is not None
+        second = bus.emit(PyTsIntResultEvent(value=2, label='second'))
+        step = asyncio.create_task(bus.step())
+        # get() on a nonempty queue doesn't suspend. The first yield in
+        # step is the permit held by the automatic runner's first callback.
+        await asyncio.sleep(0)
+        assert bus.is_event_processing(second.event_id)
+        bus.emit(PyTsIntResultEvent(value=3, label='third'))
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        release.set()
+        await bus.wait_until_idle(timeout=2)
+        assert handled == [1, 2, 3]
+        assert await second.event_result() == 2
+        await asyncio.wait_for(queue.join(), timeout=2)
+    finally:
+        release.set()
+        await bus.destroy()
+
+
+async def test_cancel_dequeued_step_inside_callback():
+    bus = EventBus(name='CancelActiveStep', event_concurrency='bus-serial')
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls: list[int] = []
+
+    async def handle(event: PyTsIntResultEvent) -> int:
+        calls.append(event.value)
+        entered.set()
+        await release.wait()
+        return event.value
+
+    bus.on(PyTsIntResultEvent, handle)
+    try:
+        # Emit and enter step in the same turn so the manual consumer,
+        # not the automatic runner, owns the entry.
+        async def consume():
+            bus.emit(PyTsIntResultEvent(value=1, label='first'))
+            await bus.step()
+
+        step = asyncio.create_task(consume())
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        release.set()
+        await bus.emit(PyTsIntResultEvent(value=2, label='second')).wait(timeout=2)
+        await bus.wait_until_idle(timeout=2)
+        assert calls == [1, 2]
+        assert bus.pending_event_queue is not None
+        await asyncio.wait_for(bus.pending_event_queue.join(), timeout=2)
+    finally:
+        release.set()
+        await bus.destroy()
+
+
 async def test_concurrent_now_during_pending_middleware():
     pending, release = asyncio.Event(), asyncio.Event()
     notifications: list[EventStatus] = []

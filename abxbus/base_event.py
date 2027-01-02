@@ -1045,15 +1045,13 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
                 if isinstance(action, asyncio.Event):
                     await action.wait()
                     continue
-                bus, queued = action
                 try:
-                    await bus._process_event(self)  # pyright: ignore[reportPrivateUsage]
+                    await action._process_event(self)  # pyright: ignore[reportPrivateUsage]
                 finally:
-                    await bus._finalize_local_event_processing(self)  # pyright: ignore[reportPrivateUsage]
-                    # A runner waiting for our permit already took its
-                    # item and remains responsible for task_done().
-                    if queued:
-                        bus.mark_pending_queue_task_done()
+                    try:
+                        await action._finalize_local_event_processing(self)  # pyright: ignore[reportPrivateUsage]
+                    finally:
+                        jump.finish()
 
         except asyncio.CancelledError:
             if logger.isEnabledFor(logging.DEBUG):

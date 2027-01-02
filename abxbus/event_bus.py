@@ -817,14 +817,8 @@ class EventBus:
         if not self._runloop.claim_parallel(event, self.pending_event_queue, claimed):
             return
 
-        async def process_parallel_event() -> None:
-            try:
-                await self.step(event=event)
-            finally:
-                self.mark_pending_queue_task_done()
-
         task = asyncio.create_task(
-            process_parallel_event(),
+            self._step(event, self.pending_event_queue, None),
             name=f'{self}._process_parallel_event({event.event_id[-4:]})',
             context=contextvars.Context(),
         )
@@ -1818,22 +1812,12 @@ class EventBus:
                     break
 
                 try:
-                    if bus._on_idle:
-                        bus._on_idle.clear()
-
                     if bus.locks.get_lock_for_event(bus, event) is None:
                         bus._start_parallel_event_task_from_queue(event, claimed=True)
                     else:
-                        try:
-                            await bus.step(event=event)
-                            if handoff := bus._runloop.handoff(event, asyncio.Event):
-                                await handoff.wait()
-                        finally:
-                            try:
-                                queue.task_done()
-                            except ValueError:
-                                pass
-                        bus._runloop.notify_idle(bus.pending_event_queue, bus._on_idle)
+                        await bus._step(event, queue, None)
+                        if handoff := bus._runloop.handoff(event, asyncio.Event):
+                            await handoff.wait()
                 except QueueShutDown:
                     break
                 except asyncio.CancelledError:
@@ -1924,25 +1908,20 @@ class EventBus:
         """
         assert self._on_idle and self.pending_event_queue, 'EventBus._start() must be called before step()'
 
-        # Track if we got the event from the queue
-        from_queue = False
-
-        # Wait for next event with timeout to periodically check idle state
+        # A direct step has no queue entry to return on cancellation.
+        queue = self.pending_event_queue if event is None else None
         if event is None:
             event = await self._get_next_event(wait_for_timeout=wait_for_timeout)
-            from_queue = True
         if event is None:
             return None
+        await self._step(event, queue, timeout)
+        return event
 
+    async def _step(self, event: BaseEvent[Any], queue: CleanShutdownQueue[BaseEvent[Any]] | None, timeout: float | None) -> None:
+        assert self._on_idle is not None
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('🏃 %s.step(%s) STARTING', self, event)
 
-        # Lifecycle note:
-        # - Every `step()` transition starts in "not idle" state.
-        # - The caller may be the runloop (`from_queue=True`) or a direct queue-jump
-        #   call (`from_queue=False`) from `BaseEvent._process_self_on_all_buses()`.
-        # - Idle can be restored only after queue bookkeeping and in-flight markers
-        #   are both fully reconciled in `finally`.
         self._on_idle.clear()
 
         # Acquire the event lock selected by event/bus concurrency policy.
@@ -1953,31 +1932,15 @@ class EventBus:
                 claimed = self._runloop.begin_event(event)
                 if claimed:
                     await self._process_event(event, timeout=timeout)
-
-                # Queue lifecycle:
-                # - `queue.get()` increments `_unfinished_tasks`.
-                # - We must call `task_done()` exactly once for that consume path.
-                # - Direct `step(event=...)` calls bypass `queue.get()` and therefore
-                #   must not call `task_done()`.
-                if from_queue:
-                    self.pending_event_queue.task_done()
         finally:
-            # Cancellation during acquisition still consumes a waiting
-            # claim. If a queue jump took it, that task owns finalization.
-            if claimed is not None or self._runloop.begin_event(event) is not None:
-                await self._finalize_local_event_processing(event)
-            # Idle lifecycle reconciliation:
-            # - The runloop normally restores `_on_idle` after each queue turn.
-            # - Direct `step(event=...)` calls have no subsequent runloop turn, so if
-            #   this step drained the last in-flight work, `_on_idle` could remain
-            #   permanently cleared and `wait_until_idle()` would block forever.
-            # - Setting `_on_idle` here when queue+inflight are both empty keeps idle
-            #   semantics identical for runloop and direct-step execution paths.
-            self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
+            try:
+                if self._runloop.end_step(event, queue, claimed):
+                    await self._finalize_local_event_processing(event)
+            finally:
+                self._runloop.notify_idle(self.pending_event_queue, self._on_idle)
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('✅ %s.step(%s) COMPLETE', self, event)
-        return event
 
     @staticmethod
     def _event_completed_epoch_seconds(event: BaseEvent[Any]) -> float | None:

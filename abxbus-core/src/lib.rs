@@ -199,6 +199,38 @@ mod _core {
             }
             Ok(Some(!event_is_complete(event)?))
         }
+        #[pyo3(signature = (event, queue, claimed))]
+        fn end_step(
+            &mut self,
+            event: &Bound<'_, PyAny>,
+            queue: &Bound<'_, PyAny>,
+            claimed: Option<bool>,
+        ) -> PyResult<bool> {
+            // Cancellation while acquiring the permit is different from
+            // cancellation inside a callback. Only the former can be replayed,
+            // and only if a reentrant now() hasn't already taken ownership.
+            let waiting = self.waiting_for_lock.remove(&(event.as_ptr() as usize));
+            let py = event.py();
+            if !queue.is_none() {
+                if waiting && self.running() && !event_is_complete(event)? {
+                    self.processing
+                        .bind(py)
+                        .discard(event.getattr(pyo3::intern!(py, "event_id"))?)?;
+                    // Restore the original entry, not a new put(): asyncio
+                    // still counts this item and later emits must follow it.
+                    queue
+                        .getattr("_queue")?
+                        .cast::<PendingEventQueue>()?
+                        .borrow_mut()
+                        .0
+                        .enqueue(event.clone().unbind(), true);
+                    queue.call_method1("_wakeup_next", (queue.getattr("_getters")?,))?;
+                    return Ok(false);
+                }
+                queue.call_method0(pyo3::intern!(py, "task_done"))?;
+            }
+            Ok(waiting || claimed.is_some())
+        }
         fn handoff<'py>(
             &mut self,
             event: &Bound<'py, PyAny>,
@@ -1494,6 +1526,7 @@ mod _core {
     #[derive(Default)]
     struct QueueJump {
         next: usize,
+        queue: Option<Py<PyAny>>,
         observers: Vec<(Py<Runloop>, usize, u32)>,
         released: bool,
     }
@@ -1503,6 +1536,15 @@ mod _core {
         #[new]
         fn new() -> Self {
             Self::default()
+        }
+
+        fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+            // A transferred claim still has a runner owning its queue
+            // entry. Only a direct removal gives us a task to acknowledge.
+            if let Some(queue) = self.queue.take() {
+                queue.call_method0(py, pyo3::intern!(py, "task_done"))?;
+            }
+            Ok(())
         }
 
         fn release(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -1525,6 +1567,7 @@ mod _core {
         }
 
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            visit.call(&self.queue)?;
             for (runner, _, _) in &self.observers {
                 visit.call(runner)?;
             }
@@ -1555,7 +1598,13 @@ mod _core {
                 };
                 if let Some(queued) = self.claim(&bus, event, event_loop)? {
                     self.next = index + 1;
-                    return Ok(Some((bus, queued).into_pyobject(py)?.into_any()));
+                    if queued {
+                        self.queue = Some(
+                            bus.getattr(pyo3::intern!(py, "pending_event_queue"))?
+                                .unbind(),
+                        );
+                    }
+                    return Ok(Some(bus));
                 }
             }
             // Arm the wakeup in the same turn as the unsuccessful scan.
