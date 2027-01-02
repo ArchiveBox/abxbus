@@ -2,7 +2,7 @@ import { BaseEvent, validateOptionalSecondsAtLeastMinusOne, type BaseEventJSON, 
 import { EventHistory } from './EventHistory.js'
 import { core, PendingEventQueue } from './core.js'
 import { Session } from './Session.js'
-import { EventResult } from './EventResult.js'
+import { EventResult, interruptHandler } from './EventResult.js'
 import { captureAsyncContext } from './async_context.js'
 import { _runWithSlowMonitor, _runWithTimeout } from './timing.js'
 import {
@@ -338,13 +338,9 @@ export class EventBus {
 
     for (const entry of pending_entries) {
       const result = entry.result
-      if (result.status === 'completed') {
-        continue
-      }
-      if (result.status === 'error') {
-        continue
-      }
-      if (result.status === 'started') {
+      const action = interruptHandler(result.status)
+      if (!action) continue
+      if (action === 'abort') {
         result._lock?.exitHandlerRun()
         result._releaseQueueJumpPauses()
         const aborted_error = new EventHandlerAbortedError(`Aborted running handler due to event timeout`, {

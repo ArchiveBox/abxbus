@@ -93,6 +93,26 @@ pub fn handler_transition(current: EventResultStatus, next: EventResultStatus) -
     }
 }
 
+// Timeouts and first-completion races interrupt only live invocations.
+// A pending callback has no task to abort. Consult its status, not the
+// timestamp: explicit updates can supply a timestamp independently.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HandlerInterruption {
+    None,
+    Cancel,
+    Abort,
+}
+
+pub fn interrupt_handler(status: EventResultStatus) -> HandlerInterruption {
+    use EventResultStatus::*;
+    match status {
+        Pending => HandlerInterruption::Cancel,
+        Started => HandlerInterruption::Abort,
+        Completed | Error => HandlerInterruption::None,
+    }
+}
+
 pub struct ResultUpdate {
     pub status: EventResultStatus,
     pub start: bool,

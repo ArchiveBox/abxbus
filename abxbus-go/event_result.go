@@ -157,6 +157,10 @@ func (r *EventResult) markCompleted(result any) bool {
 func (r *EventResult) markError(err error) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.markErrorLocked(err)
+}
+
+func (r *EventResult) markErrorLocked(err error) bool {
 	stamp := r.transition(EventResultError)
 	if stamp == nil {
 		return false
@@ -470,16 +474,17 @@ func (r *EventResult) Update(options *EventResultUpdateOptions) *EventResult {
 	return r
 }
 
-func (r *EventResult) replaceError(message string) bool {
+func (r *EventResult) interrupt(reason string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.Status == EventResultCompleted || r.Status == EventResultError {
+	// Keep the native result locked across the decision and publication.
+	// A pending handler can start between a snapshot and a later markError.
+	switch dispatchCall("abxbus_interrupt_handler", uint64(slices.Index(resultStatuses[:], r.Status))) {
+	case 1:
+		return r.markErrorLocked(&EventHandlerCancelledError{Message: "Cancelled pending handler due to " + reason})
+	case 2:
+		return r.markErrorLocked(&EventHandlerAbortedError{Message: "Aborted running handler due to " + reason})
+	default:
 		return false
 	}
-	r.Status = EventResultError
-	r.Error = message
-	now := monotonicDatetime()
-	r.CompletedAt = &now
-	r.once.Do(func() { close(r.done_ch) })
-	return true
 }

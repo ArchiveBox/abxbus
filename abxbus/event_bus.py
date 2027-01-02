@@ -2200,20 +2200,22 @@ class EventBus:
         )
         event._cancel_pending_child_processing(timeout_error)  # pyright: ignore[reportPrivateUsage]
         for event_result in event.event_results.values():
-            if event_result.status == 'pending':
+            action = _core.interrupt_handler(event_result.status)
+            if action == 'cancel':
                 event_result.update(
                     error=EventHandlerCancelledError(
                         f'Cancelled: event {event.event_type}#{event.event_id[-4:]} timed out after {timeout_seconds}s'
                     )
                 )
-                await self.on_event_result_change(event, event_result, EventStatus.COMPLETED)
-            elif event_result.status == 'started':
+            elif action == 'abort':
                 event_result.update(
                     error=EventHandlerAbortedError(
                         f'Event handler {event_result.handler.label}({event}) was interrupted because the event timed out after {timeout_seconds}s'
                     )
                 )
-                await self.on_event_result_change(event, event_result, EventStatus.COMPLETED)
+            else:
+                continue
+            await self.on_event_result_change(event, event_result, EventStatus.COMPLETED)
 
     async def _run_handler(
         self,

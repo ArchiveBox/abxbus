@@ -934,6 +934,23 @@ mod _core {
     }
 
     #[pyfunction]
+    fn interrupt_handler(status: &str) -> Option<&'static str> {
+        use abxbus::dispatch::HandlerInterruption;
+        use abxbus::event_result::EventResultStatus::*;
+        let current = match status {
+            "pending" => Pending,
+            "started" => Started,
+            "completed" => Completed,
+            _ => Error,
+        };
+        match abxbus::dispatch::interrupt_handler(current) {
+            HandlerInterruption::Cancel => Some("cancel"),
+            HandlerInterruption::Abort => Some("abort"),
+            HandlerInterruption::None => None,
+        }
+    }
+
+    #[pyfunction]
     fn start_handler(result: &Bound<'_, PyAny>) -> PyResult<bool> {
         use abxbus::event_result::EventResultStatus::*;
         let py = result.py();

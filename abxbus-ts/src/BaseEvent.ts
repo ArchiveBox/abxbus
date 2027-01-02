@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { v7 as uuidv7 } from 'uuid'
 
 import { EventBus } from './EventBus.js'
-import { EventResult } from './EventResult.js'
+import { EventResult, interruptHandler } from './EventResult.js'
 import { EventHandler, EventHandlerAbortedError, EventHandlerCancelledError, EventHandlerTimeoutError } from './EventHandler.js'
 import type { EventConcurrencyMode, EventHandlerConcurrencyMode, EventHandlerCompletionMode, Deferred } from './LockManager.js'
 import {
@@ -1423,14 +1423,15 @@ export class BaseEvent {
       if (result === winner) continue
       if (result.eventbus_id !== bus_id) continue
 
-      if (result.status === 'pending') {
+      const action = interruptHandler(result.status)
+      if (action === 'cancel') {
         result._markError(
           new EventHandlerCancelledError(`Cancelled: event_handler_completion='first' resolved`, {
             event_result: result,
             cause,
           })
         )
-      } else if (result.status === 'started') {
+      } else if (action === 'abort') {
         // Cancel child events emitted by this handler before aborting it
         for (const child of result.event_children) {
           const original_child = child._event_original ?? child
@@ -1466,14 +1467,15 @@ export class BaseEvent {
       const handler_entries = original._createPendingHandlerResults(bus)
       let updated = false
       for (const entry of handler_entries) {
-        if (entry.result.status === 'pending') {
+        const action = interruptHandler(entry.result.status)
+        if (action === 'cancel') {
           const cancelled_error = new EventHandlerCancelledError(`Cancelled pending handler due to parent error: ${cause.message}`, {
             event_result: entry.result,
             cause,
           })
           entry.result._markError(cancelled_error)
           updated = true
-        } else if (entry.result.status === 'started') {
+        } else if (action === 'abort') {
           entry.result._lock?.exitHandlerRun()
           const aborted_error = new EventHandlerAbortedError(`Aborted running handler due to parent error: ${cause.message}`, {
             event_result: entry.result,

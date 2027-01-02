@@ -17,6 +17,8 @@ import { handlerTransition, monotonicDatetime } from './helpers.js'
 // More precise than event.event_status, includes separate 'error' state for handlers that throw errors during execution
 export type EventResultStatus = 'pending' | 'started' | 'completed' | 'error'
 const resultStatuses = ['pending', 'started', 'completed', 'error'] as const
+const interruptions = [null, 'cancel', 'abort'] as const
+export const interruptHandler = (status: EventResultStatus) => interruptions[core.abxbus_interrupt_handler(resultStatuses.indexOf(status))]
 
 export const EventResultJSONSchema = z
   .object({

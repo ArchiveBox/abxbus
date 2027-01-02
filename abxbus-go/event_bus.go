@@ -1193,27 +1193,11 @@ func (b *EventBus) processEvent(ctx context.Context, event *BaseEvent, bypass_ev
 	}
 	if err != nil {
 		for _, r := range pending_entries {
-			status, _, _, startedAt := r.snapshot()
 			if _, is_timeout := err.(*EventTimeoutError); is_timeout {
-				if status == EventResultCompleted {
-					continue
+				if r.interrupt("event timeout") {
+					b.notifyEventResultChange(event, r, "completed")
 				}
-				if startedAt != nil {
-					if !r.replaceError((&EventHandlerAbortedError{Message: "Aborted running handler due to event timeout"}).Error()) {
-						continue
-					}
-				} else {
-					if !r.replaceError((&EventHandlerCancelledError{Message: "Cancelled pending handler due to event timeout"}).Error()) {
-						continue
-					}
-				}
-				b.notifyEventResultChange(event, r, "completed")
-				continue
-			}
-			if status == EventResultCompleted || status == EventResultError {
-				continue
-			}
-			if r.markError(err) {
+			} else if r.markError(err) {
 				b.notifyEventResultChange(event, r, "completed")
 			}
 		}
@@ -1310,17 +1294,7 @@ func (e *BaseEvent) runHandlers(ctx context.Context, bus *EventBus, handlers []*
 // handler reading its own result from ctx.Done().
 func (e *BaseEvent) cancelRemainingHandlers(bus *EventBus, results []*EventResult) {
 	for _, result := range results {
-		status, _, _, _ := result.snapshot()
-		var cancellation error
-		switch status {
-		case EventResultPending:
-			cancellation = &EventHandlerCancelledError{Message: "Cancelled pending handler due to first-completion mode"}
-		case EventResultStarted:
-			cancellation = &EventHandlerAbortedError{Message: "Aborted running handler due to first-completion mode"}
-		default:
-			continue
-		}
-		if result.markError(cancellation) {
+		if result.interrupt("first-completion mode") {
 			bus.notifyEventResultChange(e, result, "completed")
 		}
 	}
@@ -1385,7 +1359,7 @@ func runSingleHandler(ctx context.Context, bus *EventBus, event *BaseEvent, hand
 		}
 		if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
 			if ctx.Value(handlerCancelReasonContextKey{}) == "first-completion" {
-				if result.markError(&EventHandlerAbortedError{Message: "Aborted running handler due to first-completion mode"}) {
+				if result.interrupt("first-completion mode") {
 					bus.notifyEventResultChange(event, result, "completed")
 				}
 				return nil

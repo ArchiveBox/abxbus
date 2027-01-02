@@ -1406,7 +1406,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
         *,
         eventbus: 'EventBus',
     ) -> None:
-        if event_result.status in ('completed', 'error'):
+        if _core.interrupt_handler(event_result.status) is None:
             return
         event_result.update(error=EventHandlerCancelledError('Cancelled: first result resolved'))
         await eventbus.on_event_result_change(self, event_result, EventStatus.COMPLETED)
@@ -1835,7 +1835,7 @@ class BaseEvent(BaseModel, Generic[T_EventResultType]):
             if not child_event.event_blocks_parent_completion:
                 continue
             for result in child_event.event_results.values():
-                if result.status == 'pending':
+                if _core.interrupt_handler(result.status) == 'cancel':
                     result.update(error=error)
             child_event._cancel_pending_child_processing(error)
 

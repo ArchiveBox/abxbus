@@ -6,6 +6,7 @@ const moduleBytes = Uint8Array.from(atob(wasm), (byte) => byte.charCodeAt(0))
 export const core = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports as {
   abxbus_now_iso: (epoch_ns: bigint) => number
   abxbus_handler_transition: (current: number, next: number, epoch_ns: bigint) => number
+  abxbus_interrupt_handler: (current: number) => 0 | 1 | 2
   abxbus_canonical_utc: () => number
   abxbus_history: (size: number) => number
   abxbus_trim_history: (limit: number) => number

@@ -3898,14 +3898,15 @@ impl EventBus {
     // An awaited child can be polled before the parent's timer wakes. Use
     // exactly the same error and notifications whichever driver wins.
     fn cancel_child(&self, child: &Arc<BaseEvent>, reason: &str) {
+        use crate::dispatch::{interrupt_handler, HandlerInterruption};
         self.cancel_children(child, reason);
         for result in child.inner.lock().event_results.values_mut() {
-            let message = match result.status {
-                EventResultStatus::Pending => {
+            let message = match interrupt_handler(result.status) {
+                HandlerInterruption::Cancel => {
                     "EventHandlerCancelledError: Cancelled pending handler"
                 }
-                EventResultStatus::Started => "EventHandlerAbortedError: Aborted running handler",
-                _ => continue,
+                HandlerInterruption::Abort => "EventHandlerAbortedError: Aborted running handler",
+                HandlerInterruption::None => continue,
             };
             result.interrupt();
             result.release_queue_jump_pauses();
@@ -4017,6 +4018,7 @@ impl EventBus {
         handlers: &[EventHandler],
         winner_id: &str,
     ) -> Vec<String> {
+        use crate::dispatch::{interrupt_handler, HandlerInterruption};
         // The caller holds the event lock from committing this winner until
         // every loser is terminal. Earlier successes on forwarded buses
         // belong to separate dispatches and must never decide this race.
@@ -4028,17 +4030,17 @@ impl EventBus {
             let Some(result) = inner.event_results.get_mut(&handler.id) else {
                 continue;
             };
-            if result.status == EventResultStatus::Pending {
-                result.error = Some(
-                    "EventHandlerCancelledError: Cancelled: first result resolved".to_string(),
-                );
-            } else if result.status == EventResultStatus::Started {
-                children.extend(result.event_children.iter().cloned());
-                result.error =
-                    Some("EventHandlerAbortedError: Aborted: first result resolved".to_string());
-            } else {
-                continue;
-            }
+            let error = match interrupt_handler(result.status) {
+                HandlerInterruption::Cancel => {
+                    "EventHandlerCancelledError: Cancelled: first result resolved"
+                }
+                HandlerInterruption::Abort => {
+                    children.extend(result.event_children.iter().cloned());
+                    "EventHandlerAbortedError: Aborted: first result resolved"
+                }
+                HandlerInterruption::None => continue,
+            };
+            result.error = Some(error.to_string());
             result.status = EventResultStatus::Error;
             result.result = None;
             result.interrupt();
@@ -4179,11 +4181,17 @@ impl EventBus {
         }
         // A start hook may await durable I/O. Only the callback gets a
         // fresh handler budget; neither event nor ancestor deadlines move.
+        let started = Instant::now();
         let remaining =
-            deadline.map(|(end, _)| end.saturating_duration_since(Instant::now()).as_secs_f64());
+            deadline.map(|(end, _)| end.saturating_duration_since(started).as_secs_f64());
         let handler_deadline = crate::dispatch::handler_deadline(result_timeout, remaining);
         let handler_timeout_won_on_timeout = handler_deadline.is_some();
         let call_timeout = handler_deadline.or(remaining);
+        // Scheduling a warning or submitting work can itself take time.
+        // Neither operation should give the callback a fresh budget.
+        let call_deadline = handler_deadline
+            .and_then(|seconds| started.checked_add(Duration::from_secs_f64(seconds)))
+            .or_else(|| deadline.map(|(end, _)| end));
         let (event_type_for_slow_warning, event_handler_slow_timeout) = {
             let inner = event.inner.lock();
             (inner.event_type.clone(), inner.event_handler_slow_timeout)
@@ -4234,7 +4242,7 @@ impl EventBus {
             .expect("handler callable missing")
             .clone();
         let runloop_pause = self.locks.request_runloop_pause();
-        let call_result = if call_timeout.is_some_and(|timeout| timeout <= 0.0) {
+        let call_result = if call_deadline.is_some_and(|end| Instant::now() >= end) {
             Err("timeout".to_string())
         } else if self.runtime.host_callbacks {
             // Session::invoke only enqueues and awaits the remote outcome.
@@ -4242,8 +4250,8 @@ impl EventBus {
             // cannot lose to a timer while waiting for another worker.
             let mut pending = HostCall(Some(call(event.clone())));
             let reply = pending.0.as_mut().unwrap();
-            let result = if let Some(seconds) = call_timeout {
-                let timer = Delay::new(Duration::from_secs_f64(seconds));
+            let result = if let Some(end) = call_deadline {
+                let timer = Delay::new(end.saturating_duration_since(Instant::now()));
                 match futures::future::select(reply, timer).await {
                     futures::future::Either::Left((outcome, _)) => Ok(outcome),
                     futures::future::Either::Right(_) => Err("timeout".to_string()),
@@ -4293,18 +4301,27 @@ impl EventBus {
                 // before an await and resume on a different worker.
                 let result =
                     dcontext::ContextFutureExt::attach(work, context.unwrap_or_default()).await;
-                let _ = tx.send(result.unwrap_or_else(|_| Err("handler panicked".into())));
+                // Both the timer and the reply can be ready by the time
+                // the receiver runs. Judge the callback at its completion,
+                // not when the executor next schedules the receiving task.
+                let outcome = if call_deadline.is_some_and(|end| Instant::now() >= end) {
+                    flag.store(true, Ordering::Release);
+                    Err("timeout".to_string())
+                } else {
+                    Ok(result.unwrap_or_else(|_| Err("handler panicked".into())))
+                };
+                let _ = tx.send(outcome);
             };
             Self::handler_call_executor().spawn_ok(work);
 
             // A sync callback may sleep past its deadline. The timer must
             // be polled independently, and late emits must stay suppressed
             // even if the timed-out event has already left history.
-            if let Some(seconds) = call_timeout {
-                let timer = Delay::new(Duration::from_secs_f64(seconds));
+            if let Some(end) = call_deadline {
+                let timer = Delay::new(end.saturating_duration_since(Instant::now()));
                 match futures::future::select(rx, timer).await {
                     futures::future::Either::Left((result, _)) => {
-                        result.map_err(|_| "handler channel closed".to_string())
+                        result.unwrap_or_else(|_| Err("handler channel closed".to_string()))
                     }
                     futures::future::Either::Right(_) => {
                         expired.store(true, Ordering::Release);
@@ -4312,7 +4329,8 @@ impl EventBus {
                     }
                 }
             } else {
-                rx.await.map_err(|_| "handler channel closed".to_string())
+                rx.await
+                    .unwrap_or_else(|_| Err("handler channel closed".to_string()))
             }
         };
         drop(runloop_pause);

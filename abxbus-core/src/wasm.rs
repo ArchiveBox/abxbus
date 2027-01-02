@@ -31,6 +31,11 @@ fn result_status(value: u32) -> Option<types::EventResultStatus> {
 }
 
 #[no_mangle]
+pub extern "C" fn abxbus_interrupt_handler(current: u32) -> u32 {
+    result_status(current).map_or(0, |state| dispatch::interrupt_handler(state) as u32)
+}
+
+#[no_mangle]
 pub extern "C" fn abxbus_handler_transition(current: u32, next: u32, epoch_ns: u64) -> *const u8 {
     // The caller holds the live result until this returns. Issue a stamp
     // only on acceptance, in the same WASM crossing as the decision.
