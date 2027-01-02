@@ -31,8 +31,14 @@ try {
   console.log(bus.id)
   const [command] = await once(process.stdin, 'data')
   process.stdin.pause()
-  assert.equal(command.toString().trim(), 'typescript')
+  const mode = command.toString().trim()
+  assert(mode === 'typescript' || mode === 'first_result')
   const outbound = bus.emit(new PyTsIntResultEvent({ value: 11, label: 'typescript' }))
+  if (mode === 'first_result') {
+    assert.equal(await outbound.now({ first_result: true, timeout: 10 }), outbound)
+    assert.equal(await outbound.eventResult({ raise_if_any: false }), 12)
+    console.log(outbound.event_id)
+  }
   assert.equal(await outbound.wait({timeout: 10}), outbound)
   assert.deepEqual(await outbound.eventResultsList(), [12,33,22,44])
   console.log(outbound.event_id)

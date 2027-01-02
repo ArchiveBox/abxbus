@@ -53,11 +53,22 @@ func main() {
 		return payload.Value * 2, nil
 	}, nil)
 	fmt.Println(bus.ID)
-	var label string
-	if _, err := fmt.Scanln(&label); err != nil || label != "go" {
+	var mode string
+	if _, err := fmt.Scanln(&mode); err != nil || (mode != "go" && mode != "first_result") {
 		panic("missing Go emit command")
 	}
-	outbound := bus.Emit(PyTsIntResultEvent{Value: 13, Label: label})
+	outbound := bus.Emit(PyTsIntResultEvent{Value: 13, Label: "go"})
+	if mode == "first_result" {
+		first, err := outbound.Now(&abxbus.EventWaitOptions{FirstResult: true, Timeout: &timeout})
+		if err != nil || first != outbound {
+			panic(fmt.Sprintf("Go first result wait failed: %v", err))
+		}
+		number, err = first.EventResult(&abxbus.EventResultOptions{RaiseIfAny: false})
+		if err != nil || number != float64(14) {
+			panic(fmt.Sprintf("unexpected first result: %v (%T), %v", number, number, err))
+		}
+		fmt.Println(outbound.EventID)
+	}
 	done, err = outbound.Wait(&abxbus.EventWaitOptions{Timeout: &timeout})
 	if err != nil || done != outbound {
 		panic(fmt.Sprintf("Go wait failed: %v", err))

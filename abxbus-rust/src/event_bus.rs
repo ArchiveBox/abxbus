@@ -2667,7 +2667,16 @@ impl EventBus {
         event: Arc<BaseEvent>,
         pruned: Option<&mut HashMap<String, PrunedResults>>,
     ) -> Result<(), EmitError> {
-        let event_id = event.inner.lock().event_id.clone();
+        // A replay or history import may already be terminal. Enqueue its
+        // deadline before trimming, without nesting history and event locks.
+        let (event_id, completed) = {
+            let data = event.inner.lock();
+            (
+                data.event_id.clone(),
+                (self.runtime.host_callbacks && data.event_status == EventStatus::Completed)
+                    .then(|| event.clone()),
+            )
+        };
         self.trim_event_history(false, None);
 
         let (size, drop_old) = *self.runtime.history_options.lock();
@@ -2716,6 +2725,9 @@ impl EventBus {
         history_order.push_back(event_id);
         drop(history_order);
         drop(events);
+        if let Some(event) = completed {
+            self.track_event_ttl_deadline(&event);
+        }
         self.trim_event_history(true, pruned);
         Ok(())
     }
@@ -2985,7 +2997,13 @@ impl EventBus {
         // TTL cleanup is tied to normal bus cleanup points rather than a timer,
         // but it must only remove due candidates. Retracking first keeps runtime
         // TTL edits observable without storing serialized TTL state on the event.
-        self.retrack_completed_history_ttl_deadlines();
+        // Only native Rust callers can edit an event in place without
+        // notifying the bus. Host edits go through update_ttl/update_handler,
+        // which already reschedule the affected deadlines. Walking the
+        // entire shared history here makes bursts quadratic.
+        if !self.runtime.host_callbacks {
+            self.retrack_completed_history_ttl_deadlines();
+        }
         if self.runtime.ttl_deadlines.lock().is_empty() {
             return;
         }
@@ -3828,15 +3846,15 @@ impl EventBus {
         }
 
         if should_complete {
+            // A waiter can emit again immediately. Make TTL=0 observable
+            // on that next admission, even if it races the completion wake.
+            event.begin_completion_hooks();
             if observed {
-                event.begin_completion_hooks();
                 self.notify_middleware(&event, None, EventStatus::Completed)
                     .await;
-                event.end_completion_hooks();
-            } else {
-                event.mark_completed();
             }
             self.track_completed_event_ttl_deadlines_across_buses(&event);
+            event.end_completion_hooks();
         }
     }
 
@@ -3866,8 +3884,9 @@ impl EventBus {
         // TTL pruning is intentionally deferred to normal trim calls so
         // completion hooks can observe the event.
         if should_complete {
-            event.mark_completed();
+            event.begin_completion_hooks();
             self.track_completed_event_ttl_deadlines_across_buses(event);
+            event.end_completion_hooks();
         }
     }
 
@@ -3914,7 +3933,9 @@ impl EventBus {
             result.error = Some(format!("{message} due to parent error: {reason}"));
             result.completed_at = Some(now_iso());
         }
-        child.mark_completed();
+        child.begin_completion_hooks();
+        self.track_completed_event_ttl_deadlines_across_buses(child);
+        child.end_completion_hooks();
     }
 
     fn create_pending_handler_results(

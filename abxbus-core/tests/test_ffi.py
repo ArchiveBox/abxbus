@@ -415,7 +415,8 @@ def test_shared_dispatch(runtime: str):
     run(args)
 
 
-async def test_python_typescript_go_rust_tachyon():
+@pytest.mark.parametrize('first_result', [False, True])
+async def test_python_typescript_go_rust_tachyon(first_result: bool):
     with TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         path = Path(tmp) / 'abxbus'
         go = Path(tmp) / 'handler'
@@ -467,12 +468,16 @@ async def test_python_typescript_go_rust_tachyon():
         assert worker.stdout is not None
         assert worker.stdout.readline().strip() == bus['bus_id']
         seen: dict[str, str] = {}
+        entered, release = asyncio.Event(), asyncio.Event()
 
         async def quadruple(event: PyTsIntResultEvent) -> int:
             assert isinstance(event, PyTsIntResultEvent)
             assert event.bus is emitter
             assert event.label not in seen
             seen[event.label] = event.event_id
+            entered.set()
+            if first_result:
+                await release.wait()
             return event.value * 4
 
         emitter.on(PyTsIntResultEvent, quadruple)
@@ -480,7 +485,17 @@ async def test_python_typescript_go_rust_tachyon():
         # off-loop so Python can run its own handler for remote emissions.
         for child, label, value in ((ts, 'typescript', 11), (worker, 'go', 13), (rust, 'rust', 19)):
             assert child.stdin is not None and child.stdout is not None
-            print(label, file=child.stdin, flush=True)
+            entered.clear()
+            release.clear()
+            print('first_result' if first_result else label, file=child.stdin, flush=True)
+            # Each emitter must obtain its first result before we allow
+            # the final handler to finish. No scheduler timing assumptions.
+            if first_result:
+                first_id = (await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), timeout=15)).strip()
+                assert first_id
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                assert first_id == seen[label]
+                release.set()
             event_id = (await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), timeout=15)).strip()
             assert event_id and event_id == seen[label]
             found = await emitter.find(PyTsIntResultEvent, event_id=event_id)
@@ -488,7 +503,17 @@ async def test_python_typescript_go_rust_tachyon():
             assert (found.label, found.value) == (label, value)
             assert await found.event_results_list() == [value + 1, value * 3, value * 2, value * 4]
         event = PyTsIntResultEvent(value=7, label='parent', event_handler_concurrency=EventHandlerConcurrencyMode.PARALLEL)
-        completed = await emitter.emit(event).wait(timeout=10)
+        entered.clear()
+        release.clear()
+        if first_result:
+            assert await emitter.emit(event).now(timeout=10, first_result=True) is event
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            assert await event.event_result(raise_if_any=False) in (8, 21, 14)
+            assert event.event_status != EventStatus.COMPLETED
+            release.set()
+            completed = await event.wait(timeout=10)
+        else:
+            completed = await emitter.emit(event).wait(timeout=10)
         assert completed is event
         assert seen['parent'] == event.event_id
         assert len(set(seen.values())) == 4

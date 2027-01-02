@@ -1,4 +1,8 @@
-use abxbus::{event, event_bus::EventBus};
+use abxbus::{
+    base_event::{EventResultOptions, EventWaitOptions},
+    event,
+    event_bus::EventBus,
+};
 use futures::executor::block_on;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -71,13 +75,33 @@ fn main() {
     bus.locks.wait_until_runloop_resumed();
     command.clear();
     std::io::stdin().read_line(&mut command).unwrap();
-    assert_eq!(command.trim(), "rust");
+    assert!(matches!(command.trim(), "rust" | "first_result"));
     block_on(async {
         let outbound = bus.emit(PyTsIntResultEvent {
             value: 19,
             label: "rust".into(),
             ..Default::default()
         });
+        if command.trim() == "first_result" {
+            let first = outbound
+                .now_with_options(EventWaitOptions {
+                    timeout: Some(10.0),
+                    first_result: true,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                first
+                    .event_result_with_options(EventResultOptions {
+                        raise_if_any: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap(),
+                Some(20)
+            );
+            println!("{}", first.event_id);
+        }
         let event = outbound.wait().await.unwrap();
         assert_eq!(event.event_results_list().await.unwrap(), [20, 57, 38, 76]);
         println!("{}", event.event_id);
