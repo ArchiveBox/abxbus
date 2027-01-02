@@ -1,0 +1,39 @@
+abxbus-core/src/wasm.rs
+  s_13875c652141e9::t_f627d50858f62e 435,444-449,489-492,495-500,514-520,528-534,548-552
+  s_13875c652141e9::t_7806c66a245b93 111-112,121,460,472-475,485-488,494,504,506-507,512,522,524,526-527,536-541,543-547,639
+  s_13875c652141e9::t_dc285f646b4d02 113,456,493,505,508,525,542,553-554
+abxbus-go/dispatch.go
+  s_13875c652141e9::t_dc285f646b4d02 40-41,108,114,117,122,124,144,155
+abxbus-go/lock_manager.go
+  s_13875c652141e9::t_dc285f646b4d02 162-168
+abxbus-go/event_bus.go
+  s_13875c652141e9::t_747eba1edb5bed 855,1063,1072-1086,1093-1095,1451,1457,1501,1508
+abxbus-ts/src/LockManager.ts
+  s_13875c652141e9::t_dbf6eba3c86ca1 69
+abxbus-ts/src/core.ts
+  s_13875c652141e9::t_dbf6eba3c86ca1 24-34,135-136,142,276,279-280,282-283,285-288
+abxbus-go/tests/eventbus_admission_test.go
+  s_13875c652141e9::t_fba456ea0723a5 7,9,14-15,17-26,29-33,35-71
+  s_13875c652141e9::t_d0af9fd85a4c69 16,27-28,34
+  s_13875c652141e9::t_287aa85808bbe1 72
+abxbus-ts/src/EventBus.ts
+  s_13875c652141e9::t_dbf6eba3c86ca1 1344-1351,1353-1355
+abxbus-ts/src/dispatch_wasm.ts
+  s_13875c652141e9::t_50827a061fe16d 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b566baec9c32d1de533054bd92fad55026429ecb",
+  "prompts": {},
+  "sessions": {
+    "s_13875c652141e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019e0db9-b5f1-78a0-9a25-34f77a94022b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
